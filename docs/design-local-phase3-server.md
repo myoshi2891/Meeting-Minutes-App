@@ -397,7 +397,7 @@ class Thresholds:
     llm_connect_timeout_s: float = 10.0
     llm_read_timeout_s: float = 600.0
     llm_ctx_fill_ratio: float = 0.6
-    # Phase 3：話者分離の待ち時間の上限（handle_diarize）。全 Chunk の長さ × 係数、下限 diarize_timeout_min_s。
+    # Phase 3：話者分離の待ち時間の上限（handle_diarize）。全 Chunk の長さ × 係数（Provider の実行デバイスで選ぶ）、下限 diarize_timeout_min_s。
     # 係数は §24 の実機確認で 60 分・2 source の所要時間を測って見直す（それまでは大きめに取り、正常な分離を断たない）
     diarize_timeout_factor_gpu: float = 1.0
     diarize_timeout_factor_cpu: float = 5.0
@@ -1703,6 +1703,8 @@ class DiarizationResult:
 
 
 class DiarizationProvider(Protocol):
+    device: str   # "cuda" | "cpu"。時間切れの係数を選ぶ（handle_diarize の _diarize_timeout_s）
+
     def diarize(self, req: DiarizationRequest) -> DiarizationResult: ...
 
 
@@ -1755,6 +1757,7 @@ from .provider import DiarizationProvider, DiarizationRequest, DiarizationResult
 
 class FakeDiarizationProvider(DiarizationProvider):
     def __init__(self, fail_with: JobError | None = None) -> None:
+        self.device = "cpu"
         self.fail_with = fail_with
         self.calls: list[DiarizationRequest] = []
 
@@ -4209,7 +4212,8 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
         guess = await asyncio.to_thread(ctx.language.detect, pcm)
     language, _reason = resolve_chunk_language(ctx.settings.language, guess, primary, th.language_min_prob)
 
-    factor = th.stt_timeout_factor_cpu if ctx.models.tier == "cpu_only" else th.stt_timeout_factor_gpu
+    # 係数は実行デバイス（STTRequest.device）で選ぶ。区分で選ぶと、gpu_* でも CPU で走る Apple Silicon を GPU の上限で切る
+    factor = th.stt_timeout_factor_cpu if device == "cpu" else th.stt_timeout_factor_gpu
     timeout_s = max(30.0, chunk.duration_ms / 1000 * factor)
     req = STTRequest(pcm=stt_input, model_name=model_name, compute_type=compute, device=device, models_dir=str(ctx.settings.models_dir),
                      language=language, beam_size=1 if ctx.models.tier == "cpu_only" else 5)
@@ -4449,13 +4453,15 @@ def _start_diarize_thread(fn: Callable[[], DiarizationResult]) -> asyncio.Future
 
 
 def _diarize_timeout_s(ctx: AppContext, targets: list[AudioChunk]) -> float:
-    """分離を待つ時間の上限（秒）。全 Chunk の長さ × 段（GPU / CPU）の係数、下限 diarize_timeout_min_s。
+    """分離を待つ時間の上限（秒）。全 Chunk の長さ × 分離の実行デバイス（Provider の device）の係数、下限 diarize_timeout_min_s。
 
     分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離（返らない provider.diarize）は lease 切れでは
     見つからない。この上限で見つける（STT の stt_timeout_factor と同じ考え方）
     """
     th = ctx.settings.thresholds
-    factor = th.diarize_timeout_factor_cpu if ctx.models.tier == "cpu_only" else th.diarize_timeout_factor_gpu
+    # 区分（ctx.models.tier）では選ばない。Apple Silicon は区分が gpu_* でも分離は CPU で走る（§22 build_context）
+    on_cpu = ctx.diarization is None or ctx.diarization.device == "cpu"
+    factor = th.diarize_timeout_factor_cpu if on_cpu else th.diarize_timeout_factor_gpu
     audio_s = sum(c.duration_ms for c in targets) / 1000
     return max(th.diarize_timeout_min_s, audio_s * factor)
 
@@ -5731,6 +5737,7 @@ import hashlib
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -6309,6 +6316,7 @@ class _BlockingDiarization:
         self.calls = 0
         self.running = 0
         self.max_running = 0
+        self.device = "cpu"
         self._lock = threading.Lock()
 
     def diarize(self, req: DiarizationRequest) -> DiarizationResult:
@@ -6464,6 +6472,19 @@ async def test_ready_diarize_is_leased_before_a_replenished_vad_queue(client3: h
     # Assert: 届いている vad_chunk より先に分離を lease する
     assert types == ["diarize_meeting"]
     assert leased is not None and leased.id == diarize_id
+
+
+@pytest.mark.parametrize(("tier", "device", "factor"), [("gpu_medium", "cpu", 5.0), ("gpu_medium", "cuda", 1.0), ("cpu_only", "cpu", 5.0)])
+def test_diarize_timeout_follows_provider_device_not_tier(ctx3: AppContext, tier: Any, device: str, factor: float) -> None:
+    """時間切れの係数は Provider の device で選ぶ。Apple Silicon は区分が gpu_* でも分離は CPU で走る（§21 _diarize_timeout_s）。"""
+    # Arrange: 60 分 × 2 source（下限 600 秒より長い）
+    ctx3.models.tier = tier
+    ctx3.diarization = PyannoteDiarizationProvider(device=device)
+    targets: Any = [SimpleNamespace(duration_ms=3_600_000)] * 2
+    # Act
+    timeout_s = handlers_module._diarize_timeout_s(ctx3, targets)
+    # Assert
+    assert timeout_s == 7200 * factor
 
 
 async def test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits(client3: httpx.AsyncClient, ctx3: AppContext,
@@ -8113,6 +8134,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 分離が failed で確定して作った merge ジョブ（`on_job_failed` の戻り値）は、Runner の失敗時も Sweeper の回数切れも、コミット後に流す（完了時の後続ジョブと同じ。§8 `on_job_failed`・§9 `_on_failure`・Phase 2 §14 `sweep_once`） | `test_failed_diarize_publishes_the_merge_job_it_creates`、`test_exhausted_diarize_publishes_the_merge_job_it_creates` |
 | lease できる分離が待っていれば、ライブ STT が絶えず届いても新しい STT を lease せず、実行中の STT が抜けたら次の 1 件を分離に予約する（vad_chunk が絶えず届いても分離が先）。待つ分離が無い（再試行の待ち時間中を含む）なら従来の優先度の順（§9 `allowed_types`・`repo_phase3.has_ready_job`） | `test_pending_diarize_is_admitted_despite_a_replenished_live_queue`、`test_stt_keeps_priority_when_no_diarize_is_ready`、`test_ready_diarize_is_leased_before_a_replenished_vad_queue` |
 | 固まった分離は時間切れで見放し、ジョブは再試行せず failed にして話者分離なしで merge・要約へ進む。枠はスレッドが抜けるまで返さず、見放したスレッドは STT と要約の排他で数えない（§21 `handle_diarize`・§9 `_on_failure`・`allowed_types`） | `test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits` |
+| STT と分離の時間切れの係数は、区分ではなく実行デバイスで選ぶ（Apple Silicon は `gpu_*` でも CPU。§21 `handle_transcribe`・`_diarize_timeout_s`） | `test_stt_timeout_follows_device_not_tier`（Phase 2）、`test_diarize_timeout_follows_provider_device_not_tier` |
 | 分離の読み込みは、Chunk ごとにその source の残りの上限を渡し、上限を超える音声は全量を PCM にする前に断る（読む量を WAV はヘッダ + PCM、圧縮ファイルは最悪の符号化の大きさ `max_encoded_bytes` で止め、圧縮ファイルはさらに上限 + 1 サンプルで止めた復号で判定。§16 `read_pcm`・§21 `_load_and_diarize`） | `test_read_pcm_rejects_audio_longer_than_limit_before_decoding_all`、`test_read_pcm_bounds_compressed_file_read_before_decoding`、`test_flac_worst_case_bound_admits_incompressible_audio`、`test_diarize_reads_each_chunk_within_remaining_timeline_budget` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§8 `rerun_merge_for_staged`。Phase 2 のテストを Phase 3 の pipeline で実行） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`（Phase 2 §23） |
 | 分離失敗 / モデル未配置 / プロセスごと落ち続けても merge へ | `test_diarize_failure_does_not_block_merge`、`test_diarize_model_missing_does_not_wait`、`test_diarize_that_keeps_crashing_does_not_block_merge` |
