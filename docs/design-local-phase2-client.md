@@ -2359,6 +2359,14 @@ export type NotesSyncStatus = "idle" | "dirty" | "saving" | "saved" | "offline" 
  */
 export type HeldImportResult = "removed" | "kept" | "unsent";
 
+/**
+ * dispose() の戻り値。新しいインスタンスの load() に渡す。
+ * pendingRestore は退避先へ戻せなかった取り込みの項目（NotesStore.pendingRestore）。下書きには書かない（load() が外す）
+ */
+export interface DraftCarry extends Draft {
+  readonly pendingRestore?: { readonly tabId: string; readonly draft: Draft };
+}
+
 export interface NotesState {
   readonly meetingId: string;
   readonly json: unknown;
@@ -2627,6 +2635,9 @@ function withHeld(list: NotesState["heldDrafts"], entry: HeldEntry): NotesState[
   return list.map((h) => (h.tabId === entry.tabId ? entry : h));
 }
 
+/** 書かずに持った編集（writeDraft の hold）を書き直すまでの待ち時間。この回数で止める（以後は次の編集か dispose() の引き継ぎに任せる） */
+const HELD_EDIT_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000];
+
 export class NotesStore {
   private state: NotesState;
   private timer: unknown = null;
@@ -2652,6 +2663,9 @@ export class NotesStore {
    * 書くと、書き込みが失敗し続ける間、失敗 → onError → setDraft → 書き込み → 失敗 … の連鎖が止まらない
    */
   private reportingWriteFailure: "first" | "retry" | null = null;
+  /** 書かずに持った編集の書き直しの予約と、予約した回数（scheduleHeldRetry）。書けたとき・dispose() で予約を消す */
+  private heldRetryTimer: unknown = null;
+  private heldRetries = 0;
   /**
    * importHeldDraft が退避先の項目を消して確かめ直し、必要なら戻すまでの間（consumeHeld の呼び出しから restoreHeld の決着まで）。
    * 間に並んだ下書きの書き込みは、これが決着するまで書き始めない（writeDraft の run）。IndexedDB は先に作ったトランザクションから
@@ -2661,7 +2675,9 @@ export class NotesStore {
   private heldSettling: Promise<void> | null = null;
   /**
    * importHeldDraft が退避先へ戻せなかった項目（戻せていれば null）。取り込んだ内容は、まだこのタブの下書き（IndexedDB）に残っている。
-   * 次の下書きの書き込みは、上書きする前に戻し直し、戻せなければ書かずに失敗として扱う（取り込んだ内容を下書きに残す）
+   * 次の下書きの書き込みは、上書きする前に戻し直し、戻せなければ書かずに失敗として扱う（取り込んだ内容を下書きに残す）。
+   * 戻せないまま作り直すときは dispose() の戻り値で引き継ぐ（DraftCarry）。引き継がないと、新しいインスタンスの load(carry) が
+   * このタブの下書き（取り込んだ内容）を退避せずに上書きする
    */
   private pendingRestore: { readonly tabId: string; readonly draft: Draft } | null = null;
   /**
@@ -2773,7 +2789,14 @@ export class NotesStore {
    * 起動時：IndexedDB の下書きとサーバーの両方を見て、新しい方を採用する。
    * carry は作り直す前のインスタンスの dispose() の戻り値。IndexedDB に書けなかった最新の内容なので、IndexedDB の下書きより優先する
    */
-  async load(carry: Draft | null = null): Promise<void> {
+  async load(handoff: DraftCarry | null = null): Promise<void> {
+    let carry: Draft | null = null;
+    if (handoff !== null) {
+      const { pendingRestore, ...draftOnly } = handoff;
+      carry = draftOnly;
+      // 下の writeDraft(carry) より前に入れる。carry の書き込みも、戻せなかった項目を戻してから上書きする
+      if (pendingRestore !== undefined) this.pendingRestore = pendingRestore;
+    }
     // 読み込み中（下の await の間）に setDraft が入ったら、読んだ内容で上書きしない。set() は毎回新しい state を作るので参照で比べる。
     // 入った編集は setDraft が下書き（saved: false）に書いて保存を予約済み。revision が古ければ 409 → 差分 UI になり、編集は失われない
     const loadingFrom = this.state;
@@ -2890,9 +2913,10 @@ export class NotesStore {
       this.editedWhileDisposing = true;
     }
     // 書き込みの失敗が続いている（前の失敗の onError の中の編集の書き込みも失敗した）ときの onError の中の編集は、書かずに
-    // unwrittenDraft に持つ（dispose() が引き継ぐ）。書くと失敗 → onError → setDraft の連鎖が止まらない。onError の外の後の編集は書く
+    // unwrittenDraft に持つ（dispose() が引き継ぐ）。書くと失敗 → onError → setDraft の連鎖が止まらない。onError の外の後の編集は書く。
+    // 持った編集は、onError を呼ばない書き直しを回数を限って予約する（scheduleHeldRetry）。一時的な失敗なら次の編集を待たずに書ける
     const hold = this.reportingWriteFailure === "retry";
-    const written = this.writeDraft({ json: content, revision: this.state.revision, lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false }, hold);
+    const written = this.writeDraft({ json: content, revision: this.state.revision, lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false }, hold ? "hold" : "write");
     this.deps.onChange(this.state);
     if (this.state.sync !== "conflict") this.schedule();
     return written;
@@ -2986,13 +3010,19 @@ export class NotesStore {
    * 空いている別の項目（vacantHoldId。後から書いた内容を上書きしない）。別の項目へ置いたら、一覧（heldDrafts）の元の項目を
    * その項目へ移す（元の項目の今の内容は別タブが書いたもので、次の load() の一覧に出る）。
    * 戻せなければ reject する。呼び出し側（importHeldDraft・writeDraft の run）は pendingRestore に残し、取り込んだ内容が残っている
-   * このタブの下書きを上書きしない
+   * このタブの下書きを上書きしない。作り直しで引き継いだ項目（DraftCarry）は一覧に無いことがあるので、戻したら一覧にも出す
    */
   private async restoreHeld(entry: { readonly tabId: string; readonly draft: Draft }): Promise<void> {
     const placed = await this.deps.drafts.restoreHeld(this.heldKey(), entry.draft, (held) => vacantHoldId(entry.tabId, entry.draft, held));
-    if (placed === entry.tabId) return;
-    const others = this.state.heldDrafts.filter((h) => h.tabId !== entry.tabId);
-    this.set({ heldDrafts: withHeld(others, { tabId: placed, draft: entry.draft }) });
+    const selected = identityOf(entry.draft);
+    // 読み込み中の一覧は load() が組み立てる（showHeld が貯める）。作り直した後は、元の項目に別タブの新しい内容が出ていることがあるので、
+    // 元の項目を一覧から除くのは、戻した下書きそのもののときだけ
+    const listed = this.state.heldDrafts.some((h) => h.tabId === entry.tabId && sameDraft(h.draft, selected));
+    if (listed) {
+      if (placed === entry.tabId) return;
+      this.state = { ...this.state, heldDrafts: this.state.heldDrafts.filter((h) => h.tabId !== entry.tabId) };
+    }
+    this.showHeld({ tabId: placed, draft: entry.draft });
   }
 
   /**
@@ -3070,14 +3100,18 @@ export class NotesStore {
    * load(carry) で引き継いだ内容を、まだ一度も書けていなければ（別タブの新しい下書きがあって書かなかった場合も）、それも返す。
    * 呼んだ後（返すまで）の setDraft は書き込みを鎖に足して待ち（待機中に閉じても IndexedDB に残る）、最新の状態として戻り値でも引き継ぐ。
    * 返した後の setDraft は受け付けない。
+   * 退避先へ戻せなかった取り込みの項目があれば、戻り値に付けて引き継ぐ（DraftCarry.pendingRestore）。戻せないまま書けなかった編集が
+   * 必ず残っている（書けていれば戻せている）ので、戻り値が null で項目だけが残ることは、編集が無いときしかない。そのときは、
+   * このタブの下書き（取り込んだ内容）を新しいインスタンスの load() が採用する。
    * 呼び出し側は戻り値を新しいインスタンスの load(carry) に渡す。渡さないと、debounce の保存は止めたので最新の編集を失う。
    * 送信中の PUT と、発行済みの下書き・控えの書き込みの完了を待って返る。新しいインスタンスの load() はこの完了を待ってから呼ぶ。
    * 待たずに load() すると、古い PUT が確定する前の revision と下書きを読み、確定後に送った編集が 409 で競合になる。
    */
-  async dispose(): Promise<Draft | null> {
+  async dispose(): Promise<DraftCarry | null> {
     this.disposed = true;
     if (this.timer !== null) this.deps.clearTimer(this.timer);
     this.timer = null;
+    this.clearHeldRetry();
     // doSave は失敗を Result で扱い reject しない。控え（新しい revision）の書き込みの完了まで待つ
     if (this.inflight !== null) await this.inflight;
     // 編集の下書きの書き込みは doSave の控えの後ろに並ぶことがあるので、鎖が空になるまで待つ（reject しない）。
@@ -3087,6 +3121,7 @@ export class NotesStore {
       ? { json: this.state.json, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false }
       : this.unwrittenDraft;
     this.handedOff = true;
+    if (carry !== null && this.pendingRestore !== null) return { ...carry, pendingRestore: this.pendingRestore };
     return carry;
   }
 
@@ -3094,10 +3129,11 @@ export class NotesStore {
    * 下書き・控えを書く。内容は呼んだ時点で確定させ、書き込みは発行順に 1 本ずつ流す。
    * 前の書き込みがなければ、この呼び出しの中で書き始める（IndexedDB のトランザクションを直後の load() より先に作る。
    * then で 1 回遅らせると、待たずに作り直したインスタンスの load() が書き込み前の下書きを読む）
-   * hold は IndexedDB に書かず、鎖の順番が来たら unwrittenDraft に持つだけにする（書き込みの失敗が続くときの onError の中の編集。
-   * 鎖に並べるのは、先に並んだ書き込みの成功・失敗が、後から入ったこの編集を unwrittenDraft から消さないようにするため）
+   * mode の "hold" は IndexedDB に書かず、鎖の順番が来たら unwrittenDraft に持つだけにする（書き込みの失敗が続くときの onError の中の編集。
+   * 鎖に並べるのは、先に並んだ書き込みの成功・失敗が、後から入ったこの編集を unwrittenDraft から消さないようにするため）。書き直しを予約する（scheduleHeldRetry）。
+   * "retry" はその書き直し。失敗しても onError を呼ばない（最初の失敗で知らせてある。呼ぶと onError の中の編集が連鎖を再開する）
    */
-  private writeDraft(draft: Draft, hold = false): Promise<boolean> {
+  private writeDraft(draft: Draft, mode: "write" | "hold" | "retry" = "write"): Promise<boolean> {
     const key = this.draftKey();
     // 書き込みの失敗を知らせている間（onError の中）に並んだ書き込みか。これも失敗したら、その onError の中の編集は書かない
     const queuedOnFailure = this.reportingWriteFailure !== null;
@@ -3123,8 +3159,10 @@ export class NotesStore {
     };
     // 戻り値はこの下書きを下書きのキーに書けたか（書かなかった・失敗したら false）
     const run = async (): Promise<boolean> => {
-      if (hold) {
+      if (mode === "hold") {
         this.unwrittenDraft = draft;
+        this.heldRetries = 0;
+        this.scheduleHeldRetry();
         return false;
       }
       // 取り込みの項目を消して確かめ直している間（importHeldDraft）に並んだ書き込みは、それが決着してから書き始める。
@@ -3142,9 +3180,11 @@ export class NotesStore {
         for (const entry of relocated) this.showHeld(entry);
         // 別タブの新しい下書きがあって書かなかった（未送信なら退避先には書いた）。メモリ上の最新として dispose() が返せるように持つ
         if (written === false) {
+          this.clearHeldRetry();
           this.unwrittenDraft = draft;
           return false;
         }
+        this.clearHeldRetry();
         this.unwrittenDraft = null;
         // 下書きのキーにはこのインスタンスの内容が入った。読めなかった・採用していない下書きは、あれば上の evict で退避先へ移した
         this.draftUnread = false;
@@ -3155,6 +3195,10 @@ export class NotesStore {
       } catch (error) {
         // dispose() が返して新しいインスタンスへ引き継ぐ。後ろの書き込みが成功すれば null に戻る
         this.unwrittenDraft = draft;
+        if (mode === "retry") {
+          this.scheduleHeldRetry();
+          return false;
+        }
         // onError の中の setDraft が見る。前の失敗の onError の中で並んだ書き込みの失敗なら "retry"（その中の編集は書かない）
         const outer = this.reportingWriteFailure;
         this.reportingWriteFailure = queuedOnFailure ? "retry" : "first";
@@ -3183,6 +3227,35 @@ export class NotesStore {
     const next = startNow ? run() : prev.then(run);
     void next.then(release);
     return next;
+  }
+
+  /**
+   * 書かずに持った編集の書き直しを予約する。回数は HELD_EDIT_RETRY_DELAYS_MS まで（編集を持つたびに数え直す）。
+   * 書くのは発火した時点の unwrittenDraft（予約の後に入った編集の書き込みも失敗していれば、その編集）を、revision・要約の版・
+   * writeId ごとそのまま。発行済みの書き込みを先に終わらせ、それが書けていれば何もしない
+   */
+  private scheduleHeldRetry(): void {
+    if (this.heldRetryTimer !== null) this.deps.clearTimer(this.heldRetryTimer);
+    this.heldRetryTimer = null;
+    const delay = HELD_EDIT_RETRY_DELAYS_MS[this.heldRetries];
+    if (this.disposed || delay === undefined) return;
+    this.heldRetries++;
+    this.heldRetryTimer = this.deps.setTimer(() => {
+      this.heldRetryTimer = null;
+      void this.retryHeldEdit();
+    }, delay);
+  }
+
+  private async retryHeldEdit(): Promise<void> {
+    while (this.pendingDraftWrites > 0) await this.draftWrites;
+    // 待つ間に編集を持ち直していれば、その予約（heldRetryTimer）に任せる
+    if (this.disposed || this.unwrittenDraft === null || this.heldRetryTimer !== null) return;
+    await this.writeDraft(this.unwrittenDraft, "retry");
+  }
+
+  private clearHeldRetry(): void {
+    if (this.heldRetryTimer !== null) this.deps.clearTimer(this.heldRetryTimer);
+    this.heldRetryTimer = null;
   }
 
   /**
@@ -5768,6 +5841,90 @@ describe("NotesStore", () => {
     expect(b.drafts.get("notes:m")).toMatchObject({ json: ["edited again"] });
   });
 
+  it("戻せなかった項目は作り直しでも引き継ぎ、carry の書き込みは取り込んだ下書きを上書きせず、戻せた後に書く", async () => {
+    // Arrange: 判定の後に編集が入り、退避先へ戻す書き込みは失敗し続ける
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    let restoreFails = true;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      onError: () => undefined,
+      drafts: {
+        ...b.deps.drafts,
+        restoreHeld: async (k, value, place) => {
+          if (restoreFails) throw new Error("restore failed");
+          return b.deps.drafts.restoreHeld(k, value, place);
+        },
+      },
+    };
+    const store: NotesStore = new NotesStore({
+      ...deps,
+      drafts: {
+        ...deps.drafts,
+        consumeHeld: (k, id, matches) =>
+          b.deps.drafts.consumeHeld(k, id, (current) => {
+            const ok = matches(current);
+            if (ok) store.setDraft(["edited after the check"]);
+            return ok;
+          }),
+      },
+    }, "m");
+    await store.load();
+    await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Act: 戻せないまま 2 回作り直す（§15.1 W8）
+    const first = await store.dispose();
+    const middle = new NotesStore(deps, "m");
+    await middle.load(first);
+    const second = await middle.dispose();
+    // Assert: 取り込んだ内容はこのタブの下書きに残り、最新の編集は引き継がれる
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["b"] });
+    expect(b.drafts.get("notes:m:held")).toEqual({});
+    expect(second).toMatchObject({ json: ["edited after the check"], saved: false });
+    // Act: 戻せるようになってから、もう一度作り直す
+    restoreFails = false;
+    const last = new NotesStore(deps, "m");
+    await last.load(second);
+    const carry = await last.dispose();
+    // Assert: 項目を戻して一覧に出し、それから編集を書く。下書きに退避分（引き継ぎ用の情報）を混ぜない
+    expect(carry).toBeNull();
+    expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": fromB });
+    expect(last.current.heldDrafts).toEqual([{ tabId: "tab-B", draft: fromB }]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["edited after the check"] });
+    expect(b.drafts.get("notes:m")).not.toHaveProperty("pendingRestore");
+  });
+
+  it("作り直した後に項目を戻せるようになったら、読み込み直さずに一覧にも出す", async () => {
+    // Arrange: 引き継いだ項目を、load() の間は戻せない
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    let restoreFails = true;
+    const store = new NotesStore({
+      ...b.deps,
+      onError: () => undefined,
+      drafts: {
+        ...b.deps.drafts,
+        restoreHeld: async (k, value, place) => {
+          if (restoreFails) throw new Error("restore failed");
+          return b.deps.drafts.restoreHeld(k, value, place);
+        },
+      },
+    }, "m");
+    await store.load({
+      json: ["edit"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 6, writer: "tab-A", writeId: "tab-A:1", saved: false,
+      pendingRestore: { tabId: "tab-B", draft: fromB },
+    });
+    const listedBefore = store.current.heldDrafts;
+    // Act
+    restoreFails = false;
+    store.setDraft(["edit 2"]);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    // Assert
+    expect(listedBefore).toEqual([]);
+    expect(store.current.heldDrafts).toEqual([{ tabId: "tab-B", draft: fromB }]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["edit 2"] });
+  });
+
   it("取り込んだ後の編集が要約の版だけを置き換えたら、内容が同じでも項目を消さない", async () => {
     // Arrange: 取り込みを知らせた onChange の中で、エディタが同じ内容を別の要約の版で一度だけ書き直す
     const b = build();
@@ -6392,6 +6549,100 @@ describe("NotesStore", () => {
     expect(await store.dispose()).toBeNull();
   });
 
+  /** 書き込みが失敗し続け、onError のたびに編集が入る NotesStore。保存の予約と書き直しの予約を ms で見分ける */
+  const buildHeldEdit = async () => {
+    const b = build();
+    const state = { failing: true, calls: 0, errors: 0 };
+    const retries: Array<{ fn: () => void; ms: number; id: object }> = [];
+    let store: NotesStore | null = null;
+    store = new NotesStore({
+      ...b.deps,
+      debounceMs: 7,
+      setTimer: (fn, ms) => {
+        if (ms === 7) return b.deps.setTimer(fn, ms);
+        const id = {};
+        retries.push({ fn, ms, id });
+        return id;
+      },
+      clearTimer: (h) => {
+        const i = retries.findIndex((r) => r.id === h);
+        if (i >= 0) retries.splice(i, 1);
+        else b.deps.clearTimer(h);
+      },
+      drafts: {
+        ...b.deps.drafts,
+        set: (k, v, g) => {
+          state.calls++;
+          return state.failing ? Promise.reject(new Error("quota exceeded")) : b.deps.drafts.set(k, v, g);
+        },
+      },
+      onError: () => store?.setDraft([`e${++state.errors}`], 3),
+    }, "m");
+    await store.load();
+    store.setDraft(["a"]);
+    const settle = async () => {
+      for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    };
+    await settle();
+    const fireRetry = async () => {
+      retries.shift()?.fn();
+      await settle();
+    };
+    return { b, store, state, retries, fireRetry };
+  };
+
+  it("書かずに持った編集は、IndexedDB が直れば次の編集を待たずに書き直す", async () => {
+    // Arrange
+    const h = await buildHeldEdit();
+    h.state.failing = false;
+    // Act
+    await h.fireRetry();
+    // Assert: 最後に持った編集を要約の版ごと書き、onError は増えない。引き継ぐ内容も、残る予約も無い
+    expect(h.b.drafts.get("notes:m")).toMatchObject({ json: ["e2"], lastAppliedSummaryVersion: 3, saved: false });
+    expect(h.state.errors).toBe(2);
+    expect(h.retries).toHaveLength(0);
+    expect(await h.store.dispose()).toBeNull();
+  });
+
+  it("書かずに持った編集の書き直しは失敗が続いても上限の回数で止まり、onError を呼ばない", async () => {
+    // Arrange
+    const h = await buildHeldEdit();
+    const callsBefore = h.state.calls;
+    const delays: number[] = [];
+    // Act: 上限が無ければ 20 回まで続く
+    for (let i = 0; i < 20 && h.retries.length > 0; i++) {
+      delays.push(h.retries[0]?.ms ?? 0);
+      await h.fireRetry();
+    }
+    // Assert: 編集は引き継ぎ用に持ったまま
+    expect(delays).toEqual([1_000, 5_000, 30_000]);
+    expect(h.state.calls - callsBefore).toBe(3);
+    expect(h.state.errors).toBe(2);
+    expect(await h.store.dispose()).toMatchObject({ json: ["e2"], lastAppliedSummaryVersion: 3 });
+  });
+
+  it("書き直しの前に次の編集が書けたら予約を消し、作り直したら書き直さない", async () => {
+    // Arrange
+    const edited = await buildHeldEdit();
+    const disposed = await buildHeldEdit();
+    const pending = disposed.retries[0];
+    // Act
+    edited.state.failing = false;
+    edited.store.setDraft(["later"]);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    const carry = await disposed.store.dispose();
+    disposed.state.failing = false;
+    pending?.fn();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    // Assert
+    expect(edited.retries).toHaveLength(0);
+    expect(edited.b.drafts.get("notes:m")).toMatchObject({ json: ["later"] });
+    expect(pending).toBeDefined();
+    expect(disposed.retries).toHaveLength(0);
+    expect(carry).toMatchObject({ json: ["e2"] });
+    expect(disposed.b.drafts.get("notes:m")).toBeUndefined();
+  });
+
   it("下書きの書き込みが失敗し続けたまま作り直すと、onError の中の最新の編集を引き継ぐ", async () => {
     // Arrange
     const b = build();
@@ -6848,12 +7099,12 @@ describe("UI reducer", () => {
 | W5 | drain（サーバー復帰・`setToken`・確定再試行）と破棄・WAV 書き出しを Mic と System の両方の Controller に行う | `app.ts`・`main.ts` | §4 の 4、Phase 1 §31 | 確定中止後の書き出しに System の WAV も入る。破棄で両方が空になりロックが外れる |
 | W6 | 起動時復旧（Phase 1 §23）。`recovery.ts` が `listByMeeting(id, "mic")` で読むのは `audioFrameCount` を補うためで、Mic の時計の値なので **mic のままでよい**。未送信 Chunk の再投入は保存状態の索引で拾うので source を問わない | 変更なし（テストを追加） | Phase 1 §23 | System の未送信 Chunk も再送される。`audioFrameCount` は System の Chunk の `endFrame` では補われない |
 | W7 | 確定に成功した会議で `MeetingEvents`（§8）を開始し、`UiAction` に変換して `reduce`（§11）へ渡す。画面を離れたら `stop()` | `app.ts` | §8・§11 | `transcript_version` を受けて `GET /transcript` を取り直す。初回接続でも `GET /meetings/{id}` と `GET /jobs` で状態を補完し（確定から購読開始までのイベントを失わない）、再接続でも同じく補完する |
-| W8 | `Phase2Client`（§9）と `NotesStore`（§10）を、トークン・`baseUrl` を共有して生成する。`NotesStore` の `tabId` はページを開いたときに 1 回作り（`crypto.randomUUID()`）、作り直しても同じ値を渡す（変えると、前のインスタンスの下書きを別タブのものとみなして上書きしない）。`drafts` は §10.1 の `IdbDraftStore`。`setToken` で作り直す。作り直す前に古い `NotesStore` の `dispose()` で保留中の debounce を `deps.clearTimer` で止め（古いトークンの PUT を新しいインスタンスと競合させない）、`dispose()` の完了（送信中の PUT と、発行済みの下書き・控えの書き込みの完了）を待ってから新しいインスタンスの `load()` を呼ぶ（待たないと古い PUT の確定前の revision を読み、保存中の編集が競合になる）。`dispose()` の戻り値（IndexedDB に書けなかった最新の下書き。書けていれば `null`）を `load(carry)` に渡す（渡さないと、下書きの書き込みが失敗した編集は止めた debounce の保存でも送られず失われる）。新しいインスタンスは `load()` を終えてから編集を受け付ける（未送信の編集は IndexedDB の下書き、または `carry` から引き継ぐ）。`setToken` の作り直しは直列に行い、前の作り直し（`dispose()` → 生成 → `load()`）が終わってから次を始める。作り直しの間に届いたトークンは最新の 1 つだけを持ち（新しいものが勝つ）、前の作り直しが終わったら最新のトークンで作り直す。途中のトークンではインスタンスを作らない。要求を送れるのは最新の `NotesStore` だけで、古いインスタンスは `dispose()` 済みで送らない（重ねて作り直すと、2 つのインスタンスが同じ `carry` を `load()` して送る）。`dispose()` は読み込み中の `load()` を待たない。`load()` が最後の await の後に `disposed` を見て、立っていれば読んだ内容を適用せず `onChange` も呼ばずに戻る（初回の `load()` の途中でトークンが変わっても、古いインスタンスの状態が画面に届かない）。UI も、`onChange` を受けたインスタンスが今の `NotesStore` かを比べ（生成時の参照と、作り直しで差し替えた最新の参照）、置き換えた後のインスタンスからの通知は無視する | `app.ts` | §9・§10 | トークン変更後の要求が新しいトークンで出る。変更前の未送信の編集が 1 回だけ送られる。`setToken` が続けて呼ばれても、引き継いだ編集は最新のトークンで 1 回だけ送られる。初回の `load()` の途中でトークンが変わっても、古いインスタンスは状態を変えず通知もしない（`notes-store.test.ts`「初回の load の途中でトークン変更で作り直しても…」） |
+| W8 | `Phase2Client`（§9）と `NotesStore`（§10）を、トークン・`baseUrl` を共有して生成する。`NotesStore` の `tabId` はページを開いたときに 1 回作り（`crypto.randomUUID()`）、作り直しても同じ値を渡す（変えると、前のインスタンスの下書きを別タブのものとみなして上書きしない）。`drafts` は §10.1 の `IdbDraftStore`。`setToken` で作り直す。作り直す前に古い `NotesStore` の `dispose()` で保留中の debounce を `deps.clearTimer` で止め（古いトークンの PUT を新しいインスタンスと競合させない）、`dispose()` の完了（送信中の PUT と、発行済みの下書き・控えの書き込みの完了）を待ってから新しいインスタンスの `load()` を呼ぶ（待たないと古い PUT の確定前の revision を読み、保存中の編集が競合になる）。`dispose()` の戻り値（`DraftCarry`。IndexedDB に書けなかった最新の下書き。書けていれば `null`。退避先へ戻せなかった取り込みの項目 `pendingRestore` があれば付く）をそのまま `load(carry)` に渡す（渡さないと、下書きの書き込みが失敗した編集は止めた debounce の保存でも送られず失われる）。新しいインスタンスは `load()` を終えてから編集を受け付ける（未送信の編集は IndexedDB の下書き、または `carry` から引き継ぐ）。`setToken` の作り直しは直列に行い、前の作り直し（`dispose()` → 生成 → `load()`）が終わってから次を始める。作り直しの間に届いたトークンは最新の 1 つだけを持ち（新しいものが勝つ）、前の作り直しが終わったら最新のトークンで作り直す。途中のトークンではインスタンスを作らない。要求を送れるのは最新の `NotesStore` だけで、古いインスタンスは `dispose()` 済みで送らない（重ねて作り直すと、2 つのインスタンスが同じ `carry` を `load()` して送る）。`dispose()` は読み込み中の `load()` を待たない。`load()` が最後の await の後に `disposed` を見て、立っていれば読んだ内容を適用せず `onChange` も呼ばずに戻る（初回の `load()` の途中でトークンが変わっても、古いインスタンスの状態が画面に届かない）。UI も、`onChange` を受けたインスタンスが今の `NotesStore` かを比べ（生成時の参照と、作り直しで差し替えた最新の参照）、置き換えた後のインスタンスからの通知は無視する | `app.ts` | §9・§10 | トークン変更後の要求が新しいトークンで出る。変更前の未送信の編集が 1 回だけ送られる。`setToken` が続けて呼ばれても、引き継いだ編集は最新のトークンで 1 回だけ送られる。初回の `load()` の途中でトークンが変わっても、古いインスタンスは状態を変えず通知もしない（`notes-store.test.ts`「初回の load の途中でトークン変更で作り直しても…」） |
 | W9 | 同期誤差（`MultiSourceRecorder` の集計と `GET /meetings/{id}` の `syncDriftMs`）をヘッダに出す | `main.ts` | 基本設計 §16.3・§18 | 表示文言の純関数をテストする（Phase 1 の `recording-view.ts` と同じ方式） |
 | W10 | System Audio の取得ボタンと、取得できなかったとき（拒否・音声トラックなし）の Mic のみへの切り替え表示 | `main.ts`・`index.html` | §5、基本設計 §16.1 | `DegradedReason` の 2 値（§2）ごとの文言 |
 | W11 | 確定待ちの内訳（`main.ts` の `listByMeeting(id, "mic")` → `pendingCountsText`）に System の Chunk も含める | `main.ts`・`recording-view.ts` | Phase 1 §31.4 | System の未送信が残る会議で件数に出る。欠番・末尾の判定は source ごと |
 | W12 | 要約欄の描画で `citationNotice(state)`（§11。中で `unresolvedCitations` を呼ぶ）を使う。`pending` が true（表示中の transcript が要約より古い・まだ無い）の間は、どの項目にも根拠リンクを出さない（照合できず、飛び先が要約の版の行か分からない）。transcript を取り直して `pending` が false になってから、下の規則でリンクを出す。`banner` が null でなければ要約欄の先頭に出す。項目ごとに `kind`・`index` で `items` を引き、該当する項目は根拠リンク（transcript へ飛ぶ）の代わりに `text` を出す（決定事項・アクションは保存した `quote`、話題は「根拠の行は作り直されました」）。該当しない項目は従来どおりリンクを出す | `main.ts` | 基本設計 §12.7、§11 | 文言は `ui-state.test.ts`（§12.6）で確かめる。描画は、transcript が要約と同じ版か進んだ版で引用先が消えた状態を `reduce` で作り、`main.ts` の要約欄の描画関数の出力に案内・`quote`・話題の文言が出て、該当項目に根拠リンクが無いことを `app.test.ts` で確かめる。transcript が要約より古い状態（`pending`）では、どの項目にも根拠リンクが無いことも確かめる |
-| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
+| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる。戻せないまま作り直しても `dispose()` の戻り値で引き継ぎ、`load(carry)` の書き込みも先に戻す）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く。作り直しをまたいでも同じ）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
 
 Phase 1 のソースで source を `"mic"` に固定している箇所は、`recording-controller.ts` のメタデータ（§4 で引数化）、`finalizer.ts`（§7）、`recovery.ts`（W6。変更不要）、`main.ts`（W11）の 4 つである。実装の最後に `grep -rn '"mic"' src` で、これ以外に増えていないことを確かめる。
 

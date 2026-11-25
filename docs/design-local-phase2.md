@@ -751,7 +751,7 @@ stateDiagram-v2
 | `condition_on_previous_text` | `False` | Chunk 独立性を保つ。前 Chunk の幻覚が伝播するのを防ぐ |
 | `initial_prompt` | 会議設定の用語リスト（任意） | 固有名詞の認識補助。利用者入力のみ、AI 生成しない |
 | `compute_type` | §7.2 の区分による | — |
-| タイムアウト | Chunk 実時間（30 秒）× 係数（`gpu_*`=10、`cpu_only`=60）。超過は `TIMEOUT` retryable | 無限待ちを避ける。係数は設定値 |
+| タイムアウト | Chunk 実時間（30 秒）× 係数（実行デバイスが `cuda` なら 10、`cpu` なら 60。区分では選ばない。Apple Silicon は `gpu_*` でも CPU で走る）。超過は `TIMEOUT` retryable | 無限待ちを避ける。係数は設定値 |
 
 ## 10.3 Overlap の扱い
 

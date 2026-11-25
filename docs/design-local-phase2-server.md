@@ -114,7 +114,7 @@ testpaths = ["tests"]
 | SQLite 書き込みは 1 接続 | `Database.write()` のみが `BEGIN IMMEDIATE` を発行。`asyncio.Lock` で直列化 | `grep -r "BEGIN" minutes_local/` が `db/connection.py` のみ |
 | ワーカーは DB を触らない | `stt/worker.py` は `minutes_local.db` を import しない。結果は dataclass で返す | import 検査テスト（§23.1） |
 | Provider 抽象 + Fake | STT / VAD / LLM は `Protocol` で定義し、実 Provider と Fake Provider を差し替え可能にする | テストは Fake のみ使う |
-| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py`。どちらも外へ接続しない） | import 検査テスト（§23.2） |
+| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py` で、起動するコマンドも `whoami.exe`・`icacls.exe`・`nvidia-smi` に限る。どちらも外へ接続しない） | import 検査テスト（§23.2） |
 | 例外を握りつぶさない | ジョブハンドラの例外は `JobError` 階層に正規化して `processing_jobs.error_class` に記録。`except Exception: pass` を書かない | コードレビュー |
 | 早期リターン | 判定の入れ子を避ける | — |
 
@@ -4553,7 +4553,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     th = ctx.settings.thresholds
     stt_input, prefix_ms = build_input(prev_pcm, pcm, th.overlap_ms)
     language = None if ctx.settings.language == "auto" else ctx.settings.language
-    factor = th.stt_timeout_factor_cpu if ctx.models.tier == "cpu_only" else th.stt_timeout_factor_gpu
+    # 係数は実行デバイス（STTRequest.device）で選ぶ。区分で選ぶと、gpu_* でも CPU で走る Apple Silicon を GPU の上限で切る
+    factor = th.stt_timeout_factor_cpu if device == "cpu" else th.stt_timeout_factor_gpu
     timeout_s = max(30.0, chunk.duration_ms / 1000 * factor)
     req = STTRequest(pcm=stt_input, model_name=model_name, compute_type=compute, device=device, models_dir=str(ctx.settings.models_dir),
                      language=language, beam_size=1 if ctx.models.tier == "cpu_only" else 5)
@@ -6077,6 +6078,8 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
 import minutes_local
 
 ROOT = Path(minutes_local.__file__).parent
@@ -6105,13 +6108,14 @@ def test_httpx_only_in_allowed_modules() -> None:
 
 
 # httpx 以外の通信手段も、許可したモジュールだけが使う（外へ出る経路を httpx の 2 モジュールに絞る規則を、別の手段ですり抜けない）。
-# socket は待ち受けのソケットを作るだけ（bootstrap.bind_listen_socket）、subprocess は icacls・whoami・GPU の検出で、どちらも外へ接続しない。
+# socket は待ち受けのソケットを作るだけ（bootstrap.bind_listen_socket）、subprocess は icacls・whoami・nvidia-smi（GPU の検出）の起動だけで、どちらも外へ接続しない。
 # 足すときは、外へ接続しないことを確かめてからここに書く
 NETWORK_ALLOWED: dict[str, set[str]] = {
     "httpx": HTTPX_ALLOWED,
     "socket": {"bootstrap.py"},
     # socket の実体（C 実装）。socket と同じ接続を作れるので、どのモジュールにも許さない（bootstrap も socket だけを使う）
     "_socket": set(),
+    # 起動してよいコマンドは SUBPROCESS_COMMANDS に限る（_subprocess_offenders）
     "subprocess": {"bootstrap.py", "hw/detect.py"},
     "urllib.request": set(), "http.client": set(), "ftplib": set(), "smtplib": set(),
     "requests": set(), "aiohttp": set(), "urllib3": set(), "websockets": set(),
@@ -6125,6 +6129,16 @@ NETWORK_ALLOWED: dict[str, set[str]] = {
 NETWORK_CALLS = {"open_connection", "open_unix_connection", "create_connection", "create_datagram_endpoint",
                  "create_subprocess_exec", "create_subprocess_shell", "urlopen",
                  "connect_ex", "sock_connect", "sock_sendto", "sendto", "sendmsg"}
+# subprocess で起動してよいコマンド（モジュール → argv[0] の式）。import の許可だけでは「subprocess.run(["curl", ...])」で外へ通信できる。
+# argv[0] は式の形で照合し、式に出る変数の束縛もこの値に固定する（別の値を代入した「icacls」を通さない）
+_SYSTEM32 = "Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'"
+SUBPROCESS_COMMANDS: dict[str, set[str]] = {
+    "bootstrap.py": {"str(system32 / 'whoami.exe')", "icacls"},
+    "hw/detect.py": {"smi"},
+}
+SUBPROCESS_BINDINGS = {"system32": _SYSTEM32, "icacls": "str(system32 / 'icacls.exe')", "smi": "shutil.which('nvidia-smi')"}
+# 「executable=」「shell=」と「**」は argv[0] と別のものを起動できるので、使ってよい引数を列挙する
+SUBPROCESS_KEYWORDS = {"check", "capture_output", "text", "timeout"}
 OS_PROCESS_CALLS = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*")
 
 
@@ -6186,6 +6200,45 @@ def _network_calls(path: Path) -> set[str]:
     return found
 
 
+def _subprocess_offenders(rel: str, path: Path) -> list[str]:
+    """subprocess の使い方が「subprocess.run([許可したコマンド, ...])」と例外クラスの参照だけかを調べ、それ以外を列挙する。
+
+    別名・名前での import、Popen などの他の関数、関数の持ち出し（「r = subprocess.run」「getattr(subprocess, ...)」）も違反にする
+    （起動するコマンドを式から読めなくなる）。
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes = list(ast.walk(tree))
+    found: list[str] = []
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            found.extend(f"import {a.name} as {a.asname}" for a in node.names if a.name == "subprocess" and a.asname is not None)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
+            found.append("from subprocess import")
+    # 許可した形の中の「subprocess」を除いた残りの参照は、すべて違反
+    accepted: set[int] = set()
+    commands = SUBPROCESS_COMMANDS.get(rel, set())
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and node.attr in {"SubprocessError", "CalledProcessError", "TimeoutExpired"}:
+            accepted.add(id(node.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+              and len(node.args) == 1 and isinstance(node.args[0], ast.List) and node.args[0].elts
+              and ast.unparse(node.args[0].elts[0]) in commands
+              and all(k.arg in SUBPROCESS_KEYWORDS for k in node.keywords)):
+            accepted.add(id(node.func.value))
+    uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == "subprocess"]
+    found.extend(f"subprocess (line {n.lineno})" for n in uses if id(n) not in accepted)
+    if uses:
+        # argv[0] に出る変数は、決めた式の代入だけ（for・引数・with などの束縛も違反）
+        bound = {id(n.targets[0]) for n in nodes if isinstance(n, ast.Assign) and len(n.targets) == 1
+                 and isinstance(n.targets[0], ast.Name) and SUBPROCESS_BINDINGS.get(n.targets[0].id) == ast.unparse(n.value)}
+        for n in nodes:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in SUBPROCESS_BINDINGS and id(n) not in bound:
+                found.append(f"{n.id} (line {n.lineno})")
+            elif isinstance(n, ast.arg) and n.arg in SUBPROCESS_BINDINGS:
+                found.append(f"{n.arg} (line {n.lineno})")
+    return [f"{rel}: {f}" for f in found]
+
+
 def _network_offenders(rel: str, path: Path) -> list[str]:
     """rel（ROOT からの相対パス）のモジュールが、許可されていない通信手段を import・呼び出ししていれば列挙する。"""
     offenders: list[str] = []
@@ -6194,6 +6247,7 @@ def _network_offenders(rel: str, path: Path) -> list[str]:
             if (name == module or name.startswith(module + ".")) and rel not in allowed:
                 offenders.append(f"{rel}: {name}")
     offenders.extend(f"{rel}: {call}" for call in sorted(_network_calls(path)))
+    offenders.extend(_subprocess_offenders(rel, path))
     return offenders
 
 
@@ -6261,6 +6315,48 @@ def test_network_calls_detects_datagram_send_in_allowed_socket_module(tmp_path: 
     offenders = _network_offenders("bootstrap.py", src)
     # Assert: socket の import そのものは許可のまま（違反に出ない）
     assert sorted(offenders) == ["bootstrap.py: sendmsg", "bootstrap.py: sendto"]
+
+
+@pytest.mark.parametrize("body", [
+    "import subprocess\nsubprocess.run(['curl', 'https://example.com'])\n",
+    "import subprocess as sp\nsp.run(['curl', 'https://example.com'])\n",
+    "from subprocess import run\nrun(['curl', 'https://example.com'])\n",
+    "import subprocess\nsubprocess.Popen(['curl', 'https://example.com'])\n",
+    "import subprocess\nr = subprocess.run\nr(['curl', 'https://example.com'])\n",
+    "import subprocess\ngetattr(subprocess, 'run')(['curl', 'https://example.com'])\n",
+    "import subprocess\nsubprocess.run('curl https://example.com', shell=True)\n",
+    # 許可したコマンドの名前・変数を使っても、別の実体を起動できる形は違反
+    "import subprocess\nsubprocess.run([str(system32 / 'whoami.exe')], executable='curl')\n",
+    "import subprocess\nsubprocess.run([str(system32 / 'whoami.exe')], **opts)\n",
+    "import subprocess\nicacls = 'curl'\nsubprocess.run([icacls, 'https://example.com'])\n",
+    "import subprocess\nfor icacls in ['curl']:\n    subprocess.run([icacls, 'https://example.com'])\n",
+    "import subprocess\ndef f(icacls):\n    subprocess.run([icacls, 'https://example.com'])\n",
+])
+def test_subprocess_rejects_unlisted_commands_in_allowed_module(tmp_path: Path, body: str) -> None:
+    """subprocess の import を許した bootstrap.py でも、許可したコマンド以外（curl など外へ通信できるもの）の起動は違反。"""
+    # Arrange
+    src = tmp_path / "bootstrap.py"
+    src.write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders("bootstrap.py", src) != []
+
+
+def test_subprocess_accepts_listed_commands(tmp_path: Path) -> None:
+    """許可したコマンドの起動は、書いたモジュールでだけ通る（whoami・icacls は bootstrap.py、nvidia-smi は hw/detect.py）。"""
+    # Arrange
+    win = tmp_path / "win.py"
+    win.write_text("import os\nimport subprocess\nfrom pathlib import Path\n"
+                   "system32 = Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'\n"
+                   "subprocess.run([str(system32 / 'whoami.exe'), '/user'], check=True)\n"
+                   "icacls = str(system32 / 'icacls.exe')\nsubprocess.run([icacls, 'p', *rest], check=True)\n", encoding="utf-8")
+    gpu = tmp_path / "gpu.py"
+    gpu.write_text("import shutil\nimport subprocess\nsmi = shutil.which('nvidia-smi')\ntry:\n    subprocess.run([smi], timeout=5)\n"
+                   "except subprocess.SubprocessError:\n    pass\n", encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders("bootstrap.py", win) == []
+    assert _network_offenders("hw/detect.py", gpu) == []
+    assert _network_offenders("bootstrap.py", gpu) != []
+    assert _network_offenders("hw/detect.py", win) != []
 
 
 def test_stt_worker_does_not_import_db() -> None:
@@ -6940,6 +7036,7 @@ import pytest
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
+from minutes_local.hw.tiers import SttCandidate
 from minutes_local.jobs import handlers, sweeper
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.retry import JobError, OOMError, decide, InvalidAudioError, ModelMissingError, normalize_exception
@@ -7046,6 +7143,28 @@ def test_retry_decisions() -> None:
     assert d.next_status == "retrying" and not d.consume_attempt and d.next_run_at == now + 300_000
     assert normalize_exception(RuntimeError("CUDA error: out of memory")).error_class == "OOM"
     assert normalize_exception(ValueError("boom")).error_class == "INTERNAL"
+
+
+@pytest.mark.parametrize(("device", "expected_s"), [("cpu", 1800.0), ("cuda", 300.0)])
+async def test_stt_timeout_follows_device_not_tier(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                   device: str, expected_s: float) -> None:
+    """時間切れの係数は STTRequest.device で選ぶ。Apple Silicon は区分が gpu_* でも CPU で走る（§9）。"""
+    # Arrange: 区分は gpu_medium。30 秒の Chunk（係数は CPU 60・GPU 10）
+    await _seed(client, 1)
+    ctx.models.tier = "gpu_medium"
+    ctx.models.stt = SttCandidate("small", "int8", 0, device)
+    seen: list[tuple[str, float]] = []
+    original = ctx.stt.transcribe
+
+    async def record(req: STTRequest, timeout_s: float) -> Any:
+        seen.append((req.device, timeout_s))
+        return await original(req, timeout_s)
+
+    monkeypatch.setattr(ctx.stt, "transcribe", record)
+    # Act
+    await JobRunner(ctx, handlers.HANDLERS).run_until_idle()
+    # Assert
+    assert seen == [(device, expected_s)]
 
 
 async def test_oom_downgrades_model_per_meeting(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider) -> None:
