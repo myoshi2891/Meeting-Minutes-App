@@ -95,7 +95,7 @@ testpaths = ["tests"]
 * ジョブ種別 `diarize_meeting`（`priority=150`：全 `transcribe_chunk` 完了後、`merge_transcript`(200) の前）。依存関係は `transcribe 完了 → diarize → merge → summary` に変わる
 * `DiarizationProvider` 抽象 + pyannote 実 Provider（遅延 import）+ Fake。モデルは利用者が `{dataDir}/models/diarization/` に配置する。Phase 2 §7.4 のような取得の経路は用意しない（配置の規約と理由は §12）
 * 実 Provider に渡す音声は、source ごとに Chunk を絶対時刻の位置へ置いて連続させる（`assemble_timeline()`）。話者分離に渡すのは STT が完了した Chunk だけなので、無音で STT を省いた Chunk の区間は無音で埋める。単純に連結すると、省いた Chunk 1 つにつき後ろの話者区間が 30 秒ずつ前へずれ、別の人の発言にラベルが付く
-* 話者分離はサーバーのプロセス内（デーモンスレッド。§21 `_start_diarize_thread`）で走らせる。STT のようなプロセスプールには入れない（1 会議 1 回で、ワーカーにモデルを持たせておく利点がない）。その代わり、メモリ不足で OS に止められるとサーバーごと落ちる。この場合も、lease 切れの回数上限（Phase 2 §14）で `failed` になり、話者分離なしで merge へ進む（落ち続けて会議が止まったままにはならない）。同時に走らせる分離は `MAX_CONCURRENT_DIARIZE`（1）本までに絞る（`AppContext.diarize_slots`。§7）。1 本分のピーク（全 Chunk の PCM とモデル。§3 の表）しか見積もっておらず、2 本分が載ることは確かめていないため。上げるのは §24 の実機確認で最大メモリを測ってから。`requeue_running_job` で `pending` に戻した分離の次の試行も、旧い試行のスレッド（スレッドは止められない）が抜けて枠を返すまで分離を始めない。分離を待つハンドラがキャンセルされたとき（サーバーの終了など）も、枠はスレッドが抜けるまで返さない（§21 `handle_diarize` の `_release_when_done`）。分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離は lease 切れでは見つからない。待つ時間に上限（全 Chunk の長さ × 係数、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたらスレッドを見放す：ジョブは再試行せず `failed`（`TIMEOUT`）にして話者分離なしで merge へ進み、枠はスレッドが抜けるまで持つ（次の分離は始めない）。見放したスレッドは STT と要約の排他では数えない（`AppContext.diarize_abandoned`。固まったまま STT・要約まで止め続けない。VRAM を抱えていれば STT は OOM の扱いに任せる）。スレッドは結果を返せば捨てられて枠を返し、返さなければプロセスの終了で止まる（分離は既定の executor ではなくデーモンスレッドで走らせる。既定の executor のスレッドはインタープリタの終了時に join され、固まっているとサーバーを止められない）。抜けないまま枠が空かなければ、分離はサーバーを再起動するまで始まらない（ログに出す）。
+* 話者分離はサーバーのプロセス内（デーモンスレッド。§21 `_start_diarize_thread`）で走らせる。STT のようなプロセスプールには入れない（1 会議 1 回で、ワーカーにモデルを持たせておく利点がない）。その代わり、メモリ不足で OS に止められるとサーバーごと落ちる。この場合も、lease 切れの回数上限（Phase 2 §14）で `failed` になり、話者分離なしで merge へ進む（落ち続けて会議が止まったままにはならない）。同時に走らせる分離は `MAX_CONCURRENT_DIARIZE`（1）本までに絞る（`AppContext.diarize_slots`。§7）。1 本分のピーク（全 Chunk の PCM とモデル。§3 の表）しか見積もっておらず、2 本分が載ることは確かめていないため。上げるのは §24 の実機確認で最大メモリを測ってから。`requeue_running_job` で `pending` に戻した分離の次の試行も、旧い試行のスレッド（スレッドは止められない）が抜けて枠を返すまで分離を始めない。分離を待つハンドラがキャンセルされたとき（サーバーの終了など）も、枠はスレッドが抜けるまで返さない（§21 `handle_diarize` の `_release_when_done`）。分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離は lease 切れでは見つからない。待つ時間に上限（source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたらスレッドを見放す：ジョブは再試行せず `failed`（`TIMEOUT`）にして話者分離なしで merge へ進み、枠はスレッドが抜けるまで持つ（次の分離は始めない）。見放したスレッドは STT と要約の排他では数えない（`AppContext.diarize_abandoned`。固まったまま STT・要約まで止め続けない。VRAM を抱えていれば STT は OOM の扱いに任せる）。スレッドは結果を返せば捨てられて枠を返し、返さなければプロセスの終了で止まる（分離は既定の executor ではなくデーモンスレッドで走らせる。既定の executor のスレッドはインタープリタの終了時に join され、固まっているとサーバーを止められない）。抜けないまま枠が空かなければ、分離はサーバーを再起動するまで始まらない（ログに出す）。その間に来た分離は待たせず、lease してすぐ `failed`（`TIMEOUT`）にし、話者分離なしで merge へ進む（§9 `allowed_types`・§21 `_acquire_diarize_slot`）。
 * mic と system は**別々に**ダイアライズし、ラベルに source 接頭辞を付けない代わりに `meeting_speakers` で `(label → 名前)` を利用者が割り当てる。mic 側は通常 1 話者（利用者本人）だが、会議室のマイクで複数人が話す場合もあるため固定しない
 * ラベルは `S1..Sn`。名前は AI に推定させない（v4.0 §63、Invariant 9）
 * 分離失敗（モデル未配置・OOM 上限到達・プロセスごと落ちる失敗の繰り返し）は `merge` を止めない。`speaker_id=NULL` のまま続行し、UI に「話者分離なし」を表示
@@ -397,7 +397,7 @@ class Thresholds:
     llm_connect_timeout_s: float = 10.0
     llm_read_timeout_s: float = 600.0
     llm_ctx_fill_ratio: float = 0.6
-    # Phase 3：話者分離の待ち時間の上限（handle_diarize）。全 Chunk の長さ × 係数（Provider の実行デバイスで選ぶ）、下限 diarize_timeout_min_s。
+    # Phase 3：話者分離の待ち時間の上限（handle_diarize）。source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数（Provider の実行デバイスで選ぶ）、下限 diarize_timeout_min_s。
     # 係数は §24 の実機確認で 60 分・2 source の所要時間を測って見直す（それまでは大きめに取り、正常な分離を断たない）
     diarize_timeout_factor_gpu: float = 1.0
     diarize_timeout_factor_cpu: float = 5.0
@@ -858,9 +858,11 @@ Phase 3 の Provider（話者分離・言語判定・コーデック）と LAN �
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from dataclasses import dataclass, field
 
 from ..config import Settings
+from ..db import repo
 from ..db.connection import Database
 from ..diarization.provider import DiarizationProvider
 from ..hw.detect import Hardware
@@ -878,6 +880,7 @@ from .events import EventBroker
 # WAV 化でその倍。上限は 1 source 4 時間 = 約 461 MB）とモデルを同じプロセスに載せる（§3 の表）。2 本分が載る余裕は確かめていない
 # （§24 の実機確認で 60 分・2 source の最大メモリを測る）。上げるのは、その実測で 2 本分のピークがメモリに収まると確かめてから
 MAX_CONCURRENT_DIARIZE = 1
+STT_TYPES = ("transcribe_chunk", "live_transcribe_chunk")
 
 
 @dataclass
@@ -924,6 +927,15 @@ class AppContext:
     @property
     def diarization_active(self) -> bool:
         return self.diarization is not None and self.settings.diarization_enabled
+
+
+def count_running_stt(conn: sqlite3.Connection, ctx: AppContext) -> int:
+    """実行中の STT の数（分離と重ねない判定。JobRunner.allowed_types と handle_diarize）。
+
+    行に加えて実行中のハンドラ（ctx.stt_in_flight）も数える。STT の再実行（request_rerun_stt）が行を消した旧い試行は
+    行に出ないが、推論が終わってハンドラが抜けるまで GPU を使う。行だけで判定すると、その推論と並んで分離を始める
+    """
+    return sum(repo.count_jobs(conn, None, t, ["leased", "processing"]) for t in STT_TYPES) + ctx.stt_in_flight
 ```
 
 ---
@@ -1064,6 +1076,10 @@ def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
     """failed で確定した merge の後に、入れ替え待ちの撮り直しを公開する merge を作る（Phase 2 §12 rerun_merge_for_staged と同じ規則）。
 
     この merge が終わる前に置いた撮り直し（stage_replacement が控えた merge の id）があるときだけ作る（書き込みの前に落ち続ける merge を際限なく作り直さない）。
+    作り直した行も回数切れになったら、自動では作り直さない（has_replacements_staged_during が一致しない）。入れ替え待ちは staged に
+    残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開するのは、利用者による failed の merge の再試行か、後の
+    撮り直し・手動 STT の完了が作る merge（どちらも控えた id を問わず、会議の入れ替え待ちをすべて入れ替える。promote_replacements）。
+    作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。
     作るのは merge で、分離はやり直さない（Runner が merge の完了で作り直す merge と同じ。分離は終端なので ensure_merge_job も merge を作る）。
     分離の有効・無効（Runner の diarization_active）はここでは持たない（Sweeper からも呼ばれる）ので、on_diarize_finished と同じく
     全 Chunk が終端のときだけ merge を直接作る。分離が終わっていなければ（作り直した分離が待っている・実行中）作らない
@@ -1197,7 +1213,7 @@ def job_of_chunk(conn: sqlite3.Connection, job: Job) -> AudioChunk:
 
 # 9. Runner `jobs/runner.py`（変更）
 
-変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後フックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）。
+変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後フックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）。
 
 ```python
 # minutes_local/jobs/runner.py
@@ -1214,7 +1230,7 @@ from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import Job
 from . import pipeline
-from .context import MAX_CONCURRENT_DIARIZE, AppContext
+from .context import MAX_CONCURRENT_DIARIZE, STT_TYPES, AppContext, count_running_stt
 from .retry import JobError, RetryDecision, decide, normalize_exception
 
 log = logging.getLogger(__name__)
@@ -1225,7 +1241,6 @@ Handler = Callable[[AppContext, Job], Awaitable[str | None]]
 HEARTBEAT_INTERVAL_S = 60.0
 LEASE_MS = 300_000
 GPU_HEAVY = ("transcribe_chunk", "live_transcribe_chunk", "diarize_meeting")
-STT_TYPES = ("transcribe_chunk", "live_transcribe_chunk")
 
 
 class JobRunner:
@@ -1240,22 +1255,25 @@ class JobRunner:
     def allowed_types(self) -> list[str]:
         types = ["vad_chunk", "merge_transcript", "compress_chunk"]
         with self.ctx.db.read() as conn:
-            stt_rows = sum(repo.count_jobs(conn, None, t, ["leased", "processing"]) for t in STT_TYPES)
+            stt_running = count_running_stt(conn, self.ctx)
             diarize_rows = repo.count_jobs(conn, None, "diarize_meeting", ["leased", "processing"])
             # lease できる状態で待っている分離。再試行の待ち時間中（next_run_at が先）は数えない（待つ間に STT を止めない）
             diarize_ready = repo_phase3.has_ready_job(conn, "diarize_meeting", now_ms())
-        # 行に加えて実行中のハンドラ（ctx.stt_in_flight）も数える。STT の再実行（request_rerun_stt）が行を消した旧い試行は
-        # 行に出ないが、推論が終わってハンドラが抜けるまで GPU を使う。行だけで判定すると、その推論と並んで分離を lease する
-        stt_running = stt_rows + self.ctx.stt_in_flight
         # 実行枠（ctx.diarize_slots）が埋まっていれば分離が走っている。pending に戻した分離（requeue_running_job）の旧い試行は
         # 行を見ても分からないが、スレッドが抜けるまで枠を持つ。行だけで判定すると、そのスレッドと並んで次の分離や要約を lease する
         diarize_slots_full = self.ctx.diarize_slots.locked()
         diarize_running = diarize_rows > 0 or diarize_slots_full
+        # 見放したスレッドが枠を埋めている間、待っている分離は始められない。待たせると、その会議の merge と要約がサーバーの再起動まで
+        # 止まる。1 件ずつ lease し、handle_diarize がその場で時間切れと同じ failed にして、話者分離なしで merge へ進む。
+        # GPU を使わずすぐ終わるので、STT の実行中でも lease し、新しい STT を待たせるのもその 1 件の間だけ。予約しないと、
+        # 優先度の高い STT・vad_chunk が絶えず届く間は lease されない
+        if diarize_ready and self.ctx.diarize_abandoned >= MAX_CONCURRENT_DIARIZE:
+            return ["diarize_meeting"]
         # GPU を使っている分離。時間切れで見放したスレッド（ctx.diarize_abandoned。handle_diarize）だけが枠を埋めているなら数えない。
         # 枠は抜けるまで返さない（次の分離は始めない）が、固まったスレッドで STT と要約まで止め続けない（止まる上限を時間切れで切る）。
         # 固まったスレッドが VRAM を抱えていれば STT は OOM になりうる。そのときは STT の OOM の扱い（再試行とモデルの格下げ）に任せる
         diarize_live = diarize_rows > 0 or (diarize_slots_full and self.ctx.diarize_abandoned < MAX_CONCURRENT_DIARIZE)
-        # lease できる分離が待っていても、枠が埋まっていれば（見放したスレッドを含む）始められない。そのときは STT を止めない
+        # lease できる分離が待っていても、枠が埋まっていれば始められない。そのときは STT を止めない
         diarize_waiting = diarize_ready and not diarize_running
         # STT と分離は GPU で重ねない（双方向の排他）。STT と分離を合わせた VRAM の最大値は実測しておらず、予算を決められないため。
         # 分離の実行中（行または枠）は STT（ライブを含む）を lease しない。引き換えに、ライブ文字起こしと他の会議の STT は
@@ -1350,24 +1368,35 @@ class JobRunner:
         duration = int((time.monotonic() - started) * 1000)
         removed: Job | None = None   # 下で消した完了済みの行の控え（消した後は読み直せない）
         followup: str | None = None  # この完了処理で作った・作り直したジョブの id
-        async with self.ctx.db.write() as conn:
-            ok = repo.finish_job(conn, job.id, self.owner, job.attempts, "completed", duration_ms=duration)
-            if ok and model_used is not None:
-                conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (model_used, job.id))
-            if ok and job.job_type in ("vad_chunk", "transcribe_chunk"):
-                # 自分自身が processing のままではハンドラ内の ensure_merge_job が成立しないため、完了確定後に再判定する。
-                # 作ったジョブは下で流す（流さないと lease されるまで pending の行がイベントに出ない）
-                followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
-            if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
-                # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
-                # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
-                # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
-                # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
-                removed = repo.get_job(conn, job.id)
-                repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
-                followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
-            if ok and job.job_type == "diarize_meeting":
-                followup = pipeline.on_diarize_finished(conn, job.meeting_id)
+        try:
+            async with self.ctx.db.write() as conn:
+                ok = repo.finish_job(conn, job.id, self.owner, job.attempts, "completed", duration_ms=duration)
+                if ok and model_used is not None:
+                    conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (model_used, job.id))
+                if ok and job.job_type in ("vad_chunk", "transcribe_chunk"):
+                    # 自分自身が processing のままではハンドラ内の ensure_merge_job が成立しないため、完了確定後に再判定する。
+                    # 作ったジョブは下で流す（流さないと lease されるまで pending の行がイベントに出ない）
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
+                if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
+                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
+                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
+                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
+                    removed = repo.get_job(conn, job.id)
+                    repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
+                if ok and job.job_type == "diarize_meeting":
+                    followup = pipeline.on_diarize_finished(conn, job.meeting_id)
+        except Exception:
+            # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
+            # 流すのは読み直した行だけ（このトランザクションはロールバックした）。失敗は隠さず、そのまま送出する
+            if job.job_type == "synthesize_minutes":
+                try:
+                    self._publish_job(job.id)
+                except Exception:  # noqa: BLE001  元の失敗を配信の失敗で置き換えない
+                    log.exception("publishing the committed summary job failed")
+            raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
         self._publish_job(job.id, removed=removed)
         if followup is not None:
@@ -1393,7 +1422,7 @@ class JobRunner:
         d = decide(err, job.attempts, job.max_attempts, now)
         if job.job_type == "diarize_meeting" and (not err.counts_attempt or err.error_class == "TIMEOUT"):
             # モデル未配置等の無期限 retry では待たず failed にし、merge へ進める（§2.2）。時間切れ（handle_diarize）も再試行しない。
-            # 固まったスレッドが抜けるまで枠が空かず、再試行は lease されないまま待ち続け、その間 merge も要約も進まない
+            # 固まったスレッドが抜けるまで枠が空かず、再試行しても分離は始められない（_acquire_diarize_slot）。merge と要約へ進める
             d = RetryDecision("failed", None, True)
         followup: str | None = None  # 失敗の後続処理で作ったジョブの id（分離の失敗で作った merge）
         removed: Job | None = None   # 後続処理が消した failed の行の控え（消した後は読み直せない）
@@ -1482,7 +1511,7 @@ class JobRunner:
             self.ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
 ```
 
-`diarize_meeting` が `MODEL_MISSING` / `PROVIDER_UNREACHABLE` で無期限 retry になる場合、Phase 2 の規則では 5 分ごとに待ち続け、その間 merge も summary も進まない。話者分離はプレビュー性の機能なので、`_on_failure` の冒頭で `RetryDecision("failed")` に置き換え、merge へ進める（§2.2「分離失敗は merge を止めない」の具体化）。時間切れ（`TIMEOUT`。§21 `handle_diarize` が固まった分離を見放したとき）も同じく再試行せず `failed` にする。見放したスレッドが枠を持ったままなので、再試行は lease されずに待ち続ける。
+`diarize_meeting` が `MODEL_MISSING` / `PROVIDER_UNREACHABLE` で無期限 retry になる場合、Phase 2 の規則では 5 分ごとに待ち続け、その間 merge も summary も進まない。話者分離はプレビュー性の機能なので、`_on_failure` の冒頭で `RetryDecision("failed")` に置き換え、merge へ進める（§2.2「分離失敗は merge を止めない」の具体化）。時間切れ（`TIMEOUT`。§21 `handle_diarize` が固まった分離を見放したとき）も同じく再試行せず `failed` にする。見放したスレッドが枠を持ったままなので、再試行しても分離は始められない。その間に待っている別の会議の分離も、lease してその場で同じ `TIMEOUT` の `failed` にする（GPU を使わないので STT の実行中でも lease する。新しい STT を待たせるのはその 1 件の間だけ。lease の直後に枠が空き、STT が走っていれば `pending` に戻す）。入れ替え待ちを公開する merge を作り直しても回数切れになったときの扱い（自動では作り直さず、merge の再試行か後の merge まで待つ）は Phase 2 §14 と同じ。
 
 ---
 
@@ -1730,6 +1759,15 @@ def assemble_timeline(chunks: list[tuple[int, bytes]], max_ms: int = MAX_TIMELIN
     return base_ms, bytes(buf)
 
 
+def timeline_bounds(spans: list[tuple[str, int, int]]) -> dict[str, tuple[int, int]]:
+    """(source, 開始 ms, 終了 ms) の並びから、source ごとのタイムラインの (先頭, 末尾)。"""
+    bounds: dict[str, tuple[int, int]] = {}
+    for source, start_ms, end_ms in spans:
+        lo, hi = bounds.get(source, (start_ms, end_ms))
+        bounds[source] = (min(lo, start_ms), max(hi, end_ms))
+    return bounds
+
+
 def check_timeline_span(spans: list[tuple[str, int, int]], max_ms: int = MAX_TIMELINE_MS) -> None:
     """(source, 開始 ms, 終了 ms) の並びから、assemble_timeline が組み立てる長さを PCM を読む前に確かめる。超えれば InvalidAudioError。
 
@@ -1737,11 +1775,7 @@ def check_timeline_span(spans: list[tuple[str, int, int]], max_ms: int = MAX_TIM
     長さは Chunk の行の時刻で決め、ファイルの大きさは使わない（圧縮済みの Chunk はファイルが小さい）。
     行の時刻より長く復号される Chunk は、handle_diarize のスレッド（_load_and_diarize）の読み込み中の上限と assemble_timeline が弾く。
     """
-    bounds: dict[str, tuple[int, int]] = {}
-    for source, start_ms, end_ms in spans:
-        lo, hi = bounds.get(source, (start_ms, end_ms))
-        bounds[source] = (min(lo, start_ms), max(hi, end_ms))
-    for source, (lo, hi) in sorted(bounds.items()):
+    for source, (lo, hi) in sorted(timeline_bounds(spans).items()):
         if hi - lo > max_ms:
             raise InvalidAudioError(f"diarization timeline too long: {source} {hi - lo} ms > {max_ms} ms")
 ```
@@ -4054,7 +4088,7 @@ from pathlib import Path
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job, Segment, SummaryVersion
-from ..diarization.provider import MAX_TIMELINE_MS, DiarizationProvider, DiarizationRequest, DiarizationResult, SpeakerTurn, check_timeline_span
+from ..diarization.provider import MAX_TIMELINE_MS, DiarizationProvider, DiarizationRequest, DiarizationResult, SpeakerTurn, check_timeline_span, timeline_bounds
 from ..llm.caveats import caveats_for
 from ..llm.map_reduce import synthesize
 from ..llm.prompts import MIXED_NOTE_EN, MIXED_NOTE_JA, PROMPT_VERSION
@@ -4068,7 +4102,7 @@ from ..stt.overlap import build_input, to_absolute
 from ..stt.provider import STTRequest, STTResult
 from ..storage.files import InvalidWavError, PcmTooLongError, build_wav, read_pcm, sha256_hex, write_atomic
 from . import pipeline
-from .context import AppContext
+from .context import MAX_CONCURRENT_DIARIZE, AppContext, count_running_stt
 from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, normalize_exception
 from .selection import refresh_llm, refresh_stt
 
@@ -4400,6 +4434,22 @@ def _align_labels(segments: list[Segment], turns: tuple[SpeakerTurn, ...], taken
     return tuple(SpeakerTurn(t.source, t.start_ms, t.end_ms, mapping[t.label], t.confidence) for t in turns)
 
 
+DIARIZE_SLOT_POLL_S = 1.0
+
+
+async def _acquire_diarize_slot(ctx: AppContext) -> None:
+    """分離の実行枠を取る。見放したスレッドが枠を埋めていれば、待たずに JobTimeoutError（話者分離なしで merge へ進む）。
+
+    スレッドは止められず、いつ枠が空くか分からない。待つ間は行が processing のままで STT も止める。待っている間に見放されたときも
+    諦める。acquire をタイムアウトで打ち切ると、取れた枠を漏らしうるので、空くのを見てから取る（空いていれば acquire は待たない）
+    """
+    while ctx.diarize_slots.locked():
+        if ctx.diarize_abandoned >= MAX_CONCURRENT_DIARIZE:
+            raise JobTimeoutError("diarization slot is held by an abandoned thread; restart the server to free it")
+        await asyncio.sleep(DIARIZE_SLOT_POLL_S)
+    await ctx.diarize_slots.acquire()
+
+
 def _release_when_done(slots: asyncio.Semaphore, worker: asyncio.Future[DiarizationResult]) -> None:
     """分離のスレッドが抜けたら実行枠を返す（handle_diarize がキャンセル・時間切れで先に抜けたとき）。
 
@@ -4453,7 +4503,7 @@ def _start_diarize_thread(fn: Callable[[], DiarizationResult]) -> asyncio.Future
 
 
 def _diarize_timeout_s(ctx: AppContext, targets: list[AudioChunk]) -> float:
-    """分離を待つ時間の上限（秒）。全 Chunk の長さ × 分離の実行デバイス（Provider の device）の係数、下限 diarize_timeout_min_s。
+    """分離を待つ時間の上限（秒）。source ごとのタイムラインの長さ（間の無音を含む）の合計 × 分離の実行デバイス（Provider の device）の係数、下限 diarize_timeout_min_s。
 
     分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離（返らない provider.diarize）は lease 切れでは
     見つからない。この上限で見つける（STT の stt_timeout_factor と同じ考え方）
@@ -4462,7 +4512,9 @@ def _diarize_timeout_s(ctx: AppContext, targets: list[AudioChunk]) -> float:
     # 区分（ctx.models.tier）では選ばない。Apple Silicon は区分が gpu_* でも分離は CPU で走る（§22 build_context）
     on_cpu = ctx.diarization is None or ctx.diarization.device == "cpu"
     factor = th.diarize_timeout_factor_cpu if on_cpu else th.diarize_timeout_factor_gpu
-    audio_s = sum(c.duration_ms for c in targets) / 1000
+    # 分離に渡すのは Chunk の間を無音で埋めた音声（assemble_timeline）。Chunk の長さの合計では、無音で STT を省いた分だけ短く見積もる
+    bounds = timeline_bounds([(c.source, c.start_offset_ms, c.end_offset_ms) for c in targets])
+    audio_s = sum(hi - lo for lo, hi in bounds.values()) / 1000
     return max(th.diarize_timeout_min_s, audio_s * factor)
 
 
@@ -4508,11 +4560,18 @@ async def handle_diarize(ctx: AppContext, job: Job) -> str | None:
     # 枠は async with で持たない。分離を待つハンドラがキャンセルされる（サーバーの終了など）と、async with はスレッドが走ったまま
     # 枠を返し、次の試行が並んで分離を始める。スレッドを待つ間に抜けたときは、スレッドが抜けた時点で枠を返す（_release_when_done）
     provider = ctx.diarization
-    await ctx.diarize_slots.acquire()
+    await _acquire_diarize_slot(ctx)
     worker: asyncio.Future[DiarizationResult] | None = None
     try:
         with ctx.db.read() as conn:
+            stt_running = count_running_stt(conn, ctx)
             chunks = repo.list_chunks(conn, job.meeting_id)
+        if stt_running > 0:
+            # 見放したスレッドを見て STT の実行中に lease し（JobRunner.allowed_types）、ここまでの間に枠が空いた。GPU で STT と
+            # 重ねないよう pending に戻す（試行回数も戻す）。通常の lease は STT が無いときだけで、この行がある間は STT も lease されない
+            async with ctx.db.write() as conn:
+                repo.requeue_job(conn, job.id, job.lease_owner or "", job.attempts)
+            return None
         targets = [c for c in chunks if c.stt_status == "completed"]
         # PCM を読む前に、行の時刻で 1 source のタイムラインの長さを確かめる（assemble_timeline と同じ上限。§9 の表）。
         # 超えれば InvalidAudioError（再試行しない）で、話者分離なしで merge へ進む（§2.2）
@@ -5755,7 +5814,7 @@ from minutes_local.jobs.context import AppContext
 from minutes_local.jobs import handlers as handlers_module
 from minutes_local.jobs.handlers import handle_diarize
 from minutes_local.jobs.pipeline import on_diarize_finished, request_rerun_stt
-from minutes_local.jobs.retry import InvalidAudioError, ModelMissingError
+from minutes_local.jobs.retry import InvalidAudioError, JobTimeoutError, ModelMissingError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import sweep_once
 from minutes_local.merge.merger import format_for_llm, render_lines, run_merge
@@ -6480,11 +6539,23 @@ def test_diarize_timeout_follows_provider_device_not_tier(ctx3: AppContext, tier
     # Arrange: 60 分 × 2 source（下限 600 秒より長い）
     ctx3.models.tier = tier
     ctx3.diarization = PyannoteDiarizationProvider(device=device)
-    targets: Any = [SimpleNamespace(duration_ms=3_600_000)] * 2
+    targets: Any = [SimpleNamespace(source=s, start_offset_ms=0, end_offset_ms=3_600_000, duration_ms=3_600_000) for s in ("mic", "system")]
     # Act
     timeout_s = handlers_module._diarize_timeout_s(ctx3, targets)
     # Assert
     assert timeout_s == 7200 * factor
+
+
+def test_diarize_timeout_counts_gaps_in_each_source_timeline(ctx3: AppContext) -> None:
+    """時間切れは、分離に渡す音声の長さ（source ごとのタイムライン。間の無音を含む）で決める。Chunk の長さの合計では足りない。"""
+    # Arrange: mic は 0〜30 秒と 3570〜3600 秒だけ（間は無音）、system は 600〜2400 秒
+    ctx3.diarization = PyannoteDiarizationProvider(device="cpu")
+    targets: Any = [SimpleNamespace(source=s, start_offset_ms=a, end_offset_ms=b, duration_ms=b - a) for s, a, b in
+                    (("mic", 3_570_000, 3_600_000), ("mic", 0, 30_000), ("system", 600_000, 2_400_000))]
+    # Act
+    timeout_s = handlers_module._diarize_timeout_s(ctx3, targets)
+    # Assert: (3600 + 1800) 秒 × CPU の係数 5
+    assert timeout_s == 5400 * 5.0
 
 
 async def test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits(client3: httpx.AsyncClient, ctx3: AppContext,
@@ -6521,6 +6592,81 @@ async def test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits(
         await asyncio.sleep(0.01)
     # Assert: 枠を返し、見放した数も戻る
     assert not ctx3.diarize_slots.locked() and ctx3.diarize_abandoned == 0
+
+
+async def test_pending_diarize_fails_over_to_merge_while_an_abandoned_thread_holds_the_slot(
+        client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner, diarization_provider: FakeDiarizationProvider) -> None:
+    """見放したスレッドが枠を持ったままでも、後から来た会議の分離は待ち続けず時間切れと同じ failed になり、話者分離なしで
+    merge・要約へ進む（§9 allowed_types・§21 _acquire_diarize_slot）。別の会議の STT は止めない。"""
+    # Arrange: 見放したスレッドが枠を持っている。別の STT も実行中
+    await ctx3.diarize_slots.acquire()
+    ctx3.diarize_abandoned = 1
+    await _two_source_meeting(client3)
+    for _ in range(50):
+        with ctx3.db.read() as conn:
+            if repo.count_jobs(conn, "m-1", "diarize_meeting", ["pending"]) > 0:
+                break
+        assert await runner3.run_once()
+    ctx3.stt_in_flight = 1
+    waiting_types = runner3.allowed_types()
+    # Act
+    assert await runner3.run_once()
+    types_after = set(runner3.allowed_types())
+    ctx3.stt_in_flight = 0
+    await runner3.run_until_idle()
+    # Assert
+    with ctx3.db.read() as conn:
+        m = repo.get_meeting(conn, "m-1")
+        jobs = {j.job_type: (j.status, j.error_class) for j in repo.list_jobs(conn, "m-1")
+                if j.job_type in ("diarize_meeting", "merge_transcript")}
+    assert waiting_types == ["diarize_meeting"]
+    assert jobs == {"diarize_meeting": ("failed", "TIMEOUT"), "merge_transcript": ("completed", None)}
+    assert m is not None and m.status == "completed"
+    assert diarization_provider.calls == []
+    assert {"transcribe_chunk", "live_transcribe_chunk"} <= types_after
+    assert ctx3.diarize_slots.locked()   # 枠はスレッドが抜けるまで返さない
+
+
+async def test_diarize_waiting_for_the_slot_gives_up_when_its_holder_is_abandoned(
+        client3: httpx.AsyncClient, ctx3: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """枠を待っている分離も、枠を持つスレッドが見放されたら待ち続けない（待つ間は行が processing のままで STT を止める）。"""
+    # Arrange
+    monkeypatch.setattr(handlers_module, "DIARIZE_SLOT_POLL_S", 0.01)
+    await _two_source_meeting(client3)
+    await ctx3.diarize_slots.acquire()
+    async with ctx3.db.write() as conn:
+        assert repo.insert_job(conn, "m-1", "diarize_meeting") is not None
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["diarize_meeting"], now_ms())
+    assert job is not None
+    waiting = asyncio.create_task(handle_diarize(ctx3, job))
+    await asyncio.sleep(0.03)
+    assert not waiting.done()
+    # Act
+    ctx3.diarize_abandoned = 1
+    done, _ = await asyncio.wait([waiting], timeout=2)
+    # Assert
+    waiting.cancel()
+    assert done == {waiting} and isinstance(waiting.exception(), JobTimeoutError)
+    assert ctx3.diarize_slots.locked()
+
+
+async def test_diarize_returns_to_pending_when_the_slot_frees_up_while_stt_is_running(
+        client3: httpx.AsyncClient, ctx3: AppContext, diarization_provider: FakeDiarizationProvider) -> None:
+    """見放したスレッドを見て STT の実行中に lease した分離は、始める前に枠が空いていれば pending に戻す（GPU で STT と重ねない）。"""
+    # Arrange
+    await _two_source_meeting(client3)
+    async with ctx3.db.write() as conn:
+        job_id = repo.insert_job(conn, "m-1", "diarize_meeting")
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["diarize_meeting"], now_ms())
+    assert job_id is not None and job is not None
+    ctx3.stt_in_flight = 1
+    # Act
+    await handle_diarize(ctx3, job)
+    # Assert: 試行回数も戻す
+    with ctx3.db.read() as conn:
+        after = repo.get_job(conn, job_id)
+    assert after is not None and (after.status, after.attempts) == ("pending", 0)
+    assert diarization_provider.calls == [] and not ctx3.diarize_slots.locked()
 
 
 async def test_stt_keeps_priority_when_no_diarize_is_ready(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
@@ -8134,7 +8280,8 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 分離が failed で確定して作った merge ジョブ（`on_job_failed` の戻り値）は、Runner の失敗時も Sweeper の回数切れも、コミット後に流す（完了時の後続ジョブと同じ。§8 `on_job_failed`・§9 `_on_failure`・Phase 2 §14 `sweep_once`） | `test_failed_diarize_publishes_the_merge_job_it_creates`、`test_exhausted_diarize_publishes_the_merge_job_it_creates` |
 | lease できる分離が待っていれば、ライブ STT が絶えず届いても新しい STT を lease せず、実行中の STT が抜けたら次の 1 件を分離に予約する（vad_chunk が絶えず届いても分離が先）。待つ分離が無い（再試行の待ち時間中を含む）なら従来の優先度の順（§9 `allowed_types`・`repo_phase3.has_ready_job`） | `test_pending_diarize_is_admitted_despite_a_replenished_live_queue`、`test_stt_keeps_priority_when_no_diarize_is_ready`、`test_ready_diarize_is_leased_before_a_replenished_vad_queue` |
 | 固まった分離は時間切れで見放し、ジョブは再試行せず failed にして話者分離なしで merge・要約へ進む。枠はスレッドが抜けるまで返さず、見放したスレッドは STT と要約の排他で数えない（§21 `handle_diarize`・§9 `_on_failure`・`allowed_types`） | `test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits` |
-| STT と分離の時間切れの係数は、区分ではなく実行デバイスで選ぶ（Apple Silicon は `gpu_*` でも CPU。§21 `handle_transcribe`・`_diarize_timeout_s`） | `test_stt_timeout_follows_device_not_tier`（Phase 2）、`test_diarize_timeout_follows_provider_device_not_tier` |
+| 見放したスレッドが枠を持つ間に来た・待っている分離は、待たずに `failed` にして merge へ進む。STT は止めず、枠が空いて STT と重なるなら `pending` に戻す（§9 `allowed_types`・§21 `_acquire_diarize_slot`） | `test_pending_diarize_fails_over_to_merge_while_an_abandoned_thread_holds_the_slot`、`test_diarize_waiting_for_the_slot_gives_up_when_its_holder_is_abandoned`、`test_diarize_returns_to_pending_when_the_slot_frees_up_while_stt_is_running` |
+| STT と分離の時間切れの係数は、区分ではなく実行デバイスで選ぶ（Apple Silicon は `gpu_*` でも CPU。§21 `handle_transcribe`・`_diarize_timeout_s`） | `test_stt_timeout_follows_device_not_tier`（Phase 2）、`test_diarize_timeout_follows_provider_device_not_tier`、長さは `test_diarize_timeout_counts_gaps_in_each_source_timeline` |
 | 分離の読み込みは、Chunk ごとにその source の残りの上限を渡し、上限を超える音声は全量を PCM にする前に断る（読む量を WAV はヘッダ + PCM、圧縮ファイルは最悪の符号化の大きさ `max_encoded_bytes` で止め、圧縮ファイルはさらに上限 + 1 サンプルで止めた復号で判定。§16 `read_pcm`・§21 `_load_and_diarize`） | `test_read_pcm_rejects_audio_longer_than_limit_before_decoding_all`、`test_read_pcm_bounds_compressed_file_read_before_decoding`、`test_flac_worst_case_bound_admits_incompressible_audio`、`test_diarize_reads_each_chunk_within_remaining_timeline_budget` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§8 `rerun_merge_for_staged`。Phase 2 のテストを Phase 3 の pipeline で実行） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`（Phase 2 §23） |
 | 分離失敗 / モデル未配置 / プロセスごと落ち続けても merge へ | `test_diarize_failure_does_not_block_merge`、`test_diarize_model_missing_does_not_wait`、`test_diarize_that_keeps_crashing_does_not_block_merge` |
