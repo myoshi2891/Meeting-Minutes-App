@@ -2103,7 +2103,10 @@ def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
     has_replacements_staged_during）。前後は時刻ではなく id で決める（同じミリ秒・時計の巻き戻しでも取り違えない）。
     書き込みの前に落ち続けて回数切れになった merge もこれに当たり 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、
     作り直した行も落ちて回数切れになれば作らない（落ち続ける merge を際限なく作り直さない。§8 fail_exhausted_expired の意図）。
-    撮り直しは失敗した行の再試行を待つ。
+    作り直した行も回数切れになったら、自動では作り直さない（has_replacements_staged_during が一致しない）。入れ替え待ちは staged に
+    残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開するのは、利用者による failed の merge の再試行か、後の
+    撮り直し・手動 STT の完了が作る merge（どちらも控えた id を問わず、会議の入れ替え待ちをすべて入れ替える。promote_replacements）。
+    作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。
     作るのは ensure_merge_job で、必要な Chunk が pending のまま・vad が残る・未承認の failed transcribe があれば作らない
     （消した行の代わりは、それらが片付いたときの ensure_merge_job が作る）
     """
@@ -2483,22 +2486,33 @@ class JobRunner:
         duration = int((time.monotonic() - started) * 1000)
         removed: Job | None = None   # 下で消した完了済みの行の控え（消した後は読み直せない）
         followup: str | None = None  # この完了処理で作った・作り直したジョブの id
-        async with self.ctx.db.write() as conn:
-            ok = repo.finish_job(conn, job.id, self.owner, job.attempts, "completed", duration_ms=duration)
-            if ok and model_used is not None:
-                conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (model_used, job.id))
-            if ok and job.job_type in ("vad_chunk", "transcribe_chunk"):
-                # 自分自身が processing のままではハンドラ内の ensure_merge_job が成立しないため、完了確定後に再判定する。
-                # 作った merge は下で流す（流さないと lease されるまで pending の行がイベントに出ない）
-                followup = pipeline.ensure_merge_job(conn, job.meeting_id)
-            if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
-                # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
-                # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
-                # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
-                # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
-                removed = repo.get_job(conn, job.id)
-                repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
-                followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+        try:
+            async with self.ctx.db.write() as conn:
+                ok = repo.finish_job(conn, job.id, self.owner, job.attempts, "completed", duration_ms=duration)
+                if ok and model_used is not None:
+                    conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (model_used, job.id))
+                if ok and job.job_type in ("vad_chunk", "transcribe_chunk"):
+                    # 自分自身が processing のままではハンドラ内の ensure_merge_job が成立しないため、完了確定後に再判定する。
+                    # 作った merge は下で流す（流さないと lease されるまで pending の行がイベントに出ない）
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+                if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
+                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
+                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
+                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
+                    removed = repo.get_job(conn, job.id)
+                    repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+        except Exception:
+            # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
+            # 流すのは読み直した行だけ（このトランザクションはロールバックした）。失敗は隠さず、そのまま送出する
+            if job.job_type == "synthesize_minutes":
+                try:
+                    self._publish_job(job.id)
+                except Exception:  # noqa: BLE001  元の失敗を配信の失敗で置き換えない
+                    log.exception("publishing the committed summary job failed")
+            raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
         self._publish_job(job.id, removed=removed)
         if followup is not None:
@@ -2617,9 +2631,9 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | `merge_transcript` | 変えない | 変えない（`transcribing`。ただし書き込みをコミット済みなら進んだまま。下記） | 要約ジョブを作らない。この merge が終わる前に置いた入れ替え待ちの撮り直し（控えた merge の id で判定）があれば、merge を作り直す（`rerun_merge_for_staged`。下記） | 失敗したジョブの再試行。除外の対象ではない |
 | `synthesize_minutes` | 変えない | `failed`（transcript は閲覧できる。Invariant 2）。ただし既に `completed` なら変えない（下記） | なし | 再試行、または要約の再生成 |
 
-transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk がまだ `completed` でなければ、同じ書き込みトランザクションで segments を消してから入れる。`completed` なら前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。置き換えた Chunk が既に `completed` だった場合は、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。
+transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk がまだ `completed` でなければ、同じ書き込みトランザクションで segments を消してから入れる。`completed` なら前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。置き換えた Chunk が既に `completed` だった場合は、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。
 
-VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で回収されうる。ハンドラの結果とジョブの完了を 1 トランザクションにはせず（Runner とハンドラの契約が変わる）、後続処理の側で書き込み済みの結果を認める。要約だけは結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。回収して戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
+VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で回収されうる。ハンドラの結果とジョブの完了を 1 トランザクションにはせず（Runner とハンドラの契約が変わる）、後続処理の側で書き込み済みの結果を認める。要約だけは結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。その後の `finish_job` が失敗しても、Runner は読み直した行の `job` と `meeting_status` を流してから失敗を送出する（Sweeper が拾わない行なので、流さないと完了が届かない。§13 `_execute`）。回収して戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
 
 * 要約：コミット済みの試行は `completed` なので回収されない。`on_summary_failed` は念のため `completed` の会議を変えない。ハンドラの失敗（Runner の `_on_failure`）では、`mark_processing` の時点で `on_summary_started` が会議を `summarizing` にしているので、ここに `completed` は来ない。
 * VAD：`on_vad_completed` は Chunk が `pending` のときだけ結果を適用し、それ以外（既に `queued` / `completed` / `skipped` / `failed`）では `ensure_merge_job` だけを呼ぶ（`handle_vad` は VAD の値も書き換えない）。合わせて `POST /jobs/{id}/retry` は、`queued` に戻す対象を `transcribe_chunk` に限る。どちらかが欠けると、`failed` の vad ジョブの再試行が完了済みの Chunk を `queued` に戻し、transcribe ジョブは既存（一意制約）で作り直されないので、Chunk が `queued` のまま merge を止める。再試行した vad の完了後は Runner が `ensure_merge_job` を呼ぶので merge へ進む。
@@ -7509,6 +7523,28 @@ async def test_committed_summary_is_not_requeued_when_transcript_advanced_before
     assert meeting is not None and meeting.status == "completed"
     assert n == 1
 
+
+async def test_committed_summary_publishes_completion_even_when_finish_job_raises(
+        client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """要約のコミット後に Runner の完了の記録が失敗しても、job（completed）と meeting_status を流す（§13）。行は completed なので
+    Sweeper も拾わず、ここで流さないと画面は summarizing のまま止まる。"""
+    # Arrange
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "synthesize_minutes")
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+
+    def locked(*_args: Any, **_kwargs: Any) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(repo, "finish_job", locked)
+    # Act: 失敗は隠さない（run_forever が記録して続ける）
+    with pytest.raises(sqlite3.OperationalError):
+        await runner.run_once()
+    # Assert
+    events = [(e["type"], e["job"]["status"] if e["type"] == "job" else e.get("status")) for e in published]
+    assert events[-3:] == [("summary_version", None), ("job", "completed"), ("meeting_status", "completed")]
+
+
 async def test_publish_created_job_logs_instead_of_raising_after_commit(
         client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """コミット後の配信で例外が出ても Runner へ伝えない。伝えると、書き込みを終えた試行が失敗として記録・再試行される（§13）。"""
@@ -9845,7 +9881,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | ワーカークラッシュ → Sweeper → 再 lease | `test_sweeper_recovers_expired_lease_and_ignores_stale_owner`、`test_pool_is_rebuilt_after_a_worker_crash`、`test_pool_is_rebuilt_after_a_timeout` |
 | 落ち続けるジョブを永久に実行しない（lease 切れの回数上限） | `test_sweeper_fails_job_whose_lease_keeps_expiring` |
 | 合成の途中で落ちた要約は、控えた版から transcript が進んでいれば回数切れでも failed にせず戻す。版が同じ・控える前に落ちたときは回数を数える（§14・§12.7） | `test_sweep_requeues_expired_summary_only_when_transcript_advanced` |
-| 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired` |
+| 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired`、完了のイベントは `test_committed_summary_publishes_completion_even_when_finish_job_raises` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。書き込みの前に落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
 | 常駐ループが 1 周の失敗で終わらない | `test_runner_loop_survives_failed_iteration`、`test_sweeper_loop_survives_failed_iteration` |
 | invalid audio no-retry | `test_failed_chunk_blocks_until_excluded`、`test_retry_decisions` |

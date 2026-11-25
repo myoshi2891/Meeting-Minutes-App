@@ -643,7 +643,8 @@ SET status = 'leased',
     lease_until = :now + 300000,
     lease_owner = :owner,
     attempts = attempts + 1,
-    updated_at = :now
+    updated_at = :now,
+    input_transcript_version = NULL       -- 前の試行が控えた版を引き継がない（§12.7）
 WHERE id = (
   SELECT id FROM processing_jobs
   WHERE status IN ('pending', 'retrying')
