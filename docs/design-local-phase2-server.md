@@ -5861,9 +5861,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from .jobs.handlers import HANDLERS
     from .jobs.runner import JobRunner
 
-    s = settings_from_env()
+    # TLS が無いので 127.0.0.1 以外は、ロックもトークンも触る前に拒否する（トークンと録音が平文で LAN を流れる）。
+    # LAN 共有は Phase 3 の --tls で許す。localhost などの名前も、解決先が loopback とは限らないので受けない
     if args.bind != "127.0.0.1":
-        print("WARNING: binding to a non-loopback address is a Phase 3 feature; TLS and per-user tokens are not implemented.", file=sys.stderr)
+        print(f"ERROR: --bind {args.bind} is refused; only 127.0.0.1 is allowed (LAN sharing with TLS is a Phase 3 feature). "
+              "The token was not changed.", file=sys.stderr)
+        return 2
+    s = settings_from_env()
 
     async def main() -> int:
         # 同じデータディレクトリの serve は 1 つだけ。migrate より前に取り、取れなければ何も変えずに終わる
@@ -5929,7 +5933,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` が最初にデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7018,6 +7022,36 @@ def test_bind_listen_socket_fails_while_port_is_in_use() -> None:
         port = first.getsockname()[1]
         with pytest.raises(OSError):
             bind_listen_socket("127.0.0.1", port)
+
+
+@pytest.mark.parametrize("bind", ["0.0.0.0", "::", "192.168.1.10", "fd00::10", "minutes.example"])
+def test_serve_refuses_non_loopback_bind_before_touching_anything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  capsys: pytest.CaptureFixture[str], bind: str) -> None:
+    """TLS の無い serve は、ワイルドカードも特定の非 loopback アドレス・ホスト名も拒否する（セキュリティ確認項目 SE-01）。"""
+    # Arrange: ロックの取得で止める（拒否されずに進んでも、実際に待ち受けない）
+    from minutes_local import __main__ as cli
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(tmp_path))
+    (tmp_path / "token").write_text("existing", encoding="ascii")
+    locked: list[Path] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda data_dir: locked.append(data_dir))
+    # Act
+    code = cli.main(["serve", "--bind", bind])
+    # Assert: ロックも取らずに終わり、トークンを書き換えない
+    assert code == 2 and locked == []
+    assert "ERROR" in capsys.readouterr().err
+    assert (tmp_path / "token").read_text(encoding="ascii") == "existing"
+
+
+def test_serve_accepts_loopback_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Arrange
+    from minutes_local import __main__ as cli
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(tmp_path))
+    locked: list[Path] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda data_dir: locked.append(data_dir))
+    # Act: 既定と明示のどちらも、bind の検査を通ってロックの取得まで進む
+    codes = [cli.main(["serve"]), cli.main(["serve", "--bind", "127.0.0.1"])]
+    # Assert
+    assert codes == [1, 1] and len(locked) == 2
 
 
 async def test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api(ctx: AppContext, tmp_path: Path) -> None:
