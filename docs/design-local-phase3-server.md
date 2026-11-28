@@ -147,7 +147,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * 単一利用者と複数利用者の切り替えは**起動時に決まる**（`AppContext.multi_user`）。最初の利用者を追加した後・最後の利用者を削除した後は、サーバーの再起動で反映する。複数利用者の間の追加・削除は再起動なしで効く（トークンは要求ごとに `users` を引く）。複数利用者に切り替えると `token` ファイルは使えなくなり、それまでに録音した会議（所有者 `local`）は誰からも見えなくなる（利用者を全員削除して単一利用者に戻すと見える）。既存の会議を特定の利用者へ引き継ぐ手段は本書の範囲外（§3）
 * 所有者の居ない会議の復元：rebuild（§2.4）は所有者を `recordings/{userId}/` の階層で決めるので、DB をバックアップなしで作り直して `users` が空になると、複数利用者のときの会議（所有者は各利用者の ID）は残るが、サーバーは単一利用者（`local`）で動き、どのトークンからも見えない（404）。`user add` は新しい ID を振るので、同じ ID の利用者は作り直せない。付け替えの手段も設けない（上の項目と同じ。所有者を変えるコマンドは認可の境界を動かすので、別に設計する）。rebuild は `users` に行の無い所有者 ID（`local` を除く）を `RebuildReport.owners_without_user` に入れ、起動時の復旧の警告と `doctor --rebuild` の出力がその ID・見えないこと・取る手順を表示する（`_warn_unowned`）。手順は、サーバーを止め、まず今の DB を `{dataDir}` の直下で別名へ移して残し（例：`minutes.sqlite.before-restore-<epoch>`。WAL なので `minutes.sqlite-wal`・`minutes.sqlite-shm` があれば、同じ名前の後ろに `-wal`・`-shm` を付けて一緒に移す。コピーではなく移すのは、落ちた serve の WAL が `minutes.sqlite` の隣に残ったままだと、置いたバックアップを開いたときにその WAL が適用されて壊れるため。`backups/` の下に置くと世代管理や復元元の候補に、`tmp/` の下に置くと serve の起動で消され、`recordings/` の下は rebuild が走査する）、`{dataDir}/backups/` のうちその利用者を含むバックアップで DB を置き換え、`doctor --rebuild` でバックアップの後の会議を足すこと。rebuild が戻すのは録音から作れる会議と Chunk だけなので、選んだバックアップの後に作られたノートと要約（とバックアップの後の会議の文字起こしの結果。会議はもう一度文字起こしされる）は置き換えで失われる。置き換える前の状態に戻すときは、サーバーを止め、置き換えに使った `minutes.sqlite` と、あれば `minutes.sqlite-wal`・`minutes.sqlite-shm` を同じく `{dataDir}` の直下で別名へ移してから（例：`minutes.sqlite.replaced-<epoch>`。戻すファイルの隣に置き換え後の WAL が残ると、戻した DB を開いたときに適用されて壊れる）、移しておいた 3 つのファイルを元の名前に戻す（そのときは所有者の居ない会議もまた見えなくなる）。置き換えると、そのバックアップの後に `user remove` した利用者のトークンも戻るので、`user list` で確かめて消し直す。そのバックアップが無ければ会議は API から開けない（音声は `recordings/{userId}/` に残る）。`user remove` した利用者の会議も録音を消さないので同じく報告されるが、これは想定どおりで、戻さない（警告もそう書く）。既知の制限とする
 * 認可：認証ミドルウェアが `/v1/meetings/{id}/...` と `/v1/jobs/{id}/...` の所有者を照合し、他人の会議は `404`（存在を漏らさない）。`GET /v1/meetings` は自分の会議のみ
-* ファイル階層：`recordings/{userId}/{meetingId}/{source}/{seq}.wav`。マイグレーション 012 が既存の `recordings/{meetingId}/` を `recordings/local/{meetingId}/` へ移動し `local_path` を更新する。旧ディレクトリは新しい階層を作る前に `{dataDir}/.migrate-012/` へ退避してから統合する（会議 ID が `local` だと旧ディレクトリと新しい階層の親が重なるため）
+* ファイル階層：`recordings/{userId}/{meetingId}/{source}/{seq}.wav`。マイグレーション 012 が既存の `recordings/{meetingId}/` を `recordings/local/{meetingId}/` へ移動し `local_path` を更新する。旧ディレクトリは新しい階層を作る前に `{dataDir}/.migrate-012/` へ退避してから統合する（会議 ID が `local` だと旧ディレクトリと新しい階層の親が重なるため）。移し終えたら `{dataDir}/.recordings-012` を置き（DB の外。消さない）、012 より前のバックアップを復元して 012 を当て直すときは、録音を動かさずに `local_path` だけを書き換える（録音の階層は移行済みで、`recordings/local/` は利用者の階層の親。退避すると他の会議の録音ごと入れ子にする）。Phase 3 は未実装で、印の無い移行済みの階層は無いので、印の無いときの判定は設けない
 * ジョブの公平性：`lease_job` を「利用者ごとの実行中ジョブ数が少ない利用者を優先」に変更（`ORDER BY running_per_user, priority, created_at`）。GPU は依然 1 台なので、同時実行数の上限は Phase 2 と同じ
 * CSP と origin：**API origin はページ origin と同一とする**（前提契約）。サーバーが `/` でアプリ自身を配信するので `connect-src 'self'` で吸収され変更不要、同一 origin なので CORS 設定も不要。LAN モードとは「ページ自体を LAN の https origin から開く」ことであり、loopback から開いたページが別ホストの API を叩く構成ではない。**別オリジン配信は対象外**で、ブラウザ側 `validateConnection()` がページ origin 以外を `NOT_PAGE_ORIGIN` で拒否して実装レベルでも強制する（クライアント側 §7.3）。将来対象化する場合は CSP `connect-src` への対象 origin 追加と、`Authorization` ヘッダを伴う preflight に対応した CORS 設定の両方が必要になる
 * インターネット公開・リバースプロキシ・OS ログイン連携は対象外
@@ -160,7 +160,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 | --- | --- | --- |
 | pyannote の話者数推定と精度、必要 VRAM | 会議の話者数・音質・重なり発話で大きく変わる。VRAM は 2〜4 GiB 程度が報告されるが環境依存 | `usage_metrics(diarize_duration_ms, diarize_speakers)` を記録。STT と分離を合わせた VRAM の最大値は実測していないので、GPU では重ねない：`diarize_meeting` は STT の実行中に lease せず、分離の実行中（行または実行枠）は STT（ライブを含む）を lease しない（`JobRunner.allowed_types`）。引き換えに、ライブ文字起こしと他の会議の STT は分離が終わるまで待つ。合算の最大値を実測し、VRAM の予算に収まると確かめるまで、重ねる設定は設けない |
 | pyannote のモデルの配置と API（版による違い） | 配布形態・`config.yaml` の書式・Pipeline の戻り値は pyannote.audio の版で変わる。本書は pyannote 本体を実行していない | 本書が固定するのは Provider の外側の契約だけ（§12：`config.yaml` の場所、通信させない、連続した WAV を渡す、区間を絶対時刻で返す）。実物の配置手順と戻り値の形は Step 3-h で確かめ、§12 の表を実測で更新する |
-| 話者分離の所要時間とメモリ（CPU） | 会議の長さに比例し、CPU では実時間に近い時間がかかりうる。全 Chunk の PCM をメモリに載せる（60 分で 1 source あたり約 115 MB、WAV 化でその倍） | 実行中は heartbeat が lease を延ばす（Phase 2 §13）。タイムアウトは設けない。1 source のタイムラインが 4 時間（`MAX_TIMELINE_MS`、約 461 MB）を超える会議は、PCM を読む前に `INVALID_AUDIO` で話者分離なしにする（§12 `handle_diarize` が Chunk の行の時刻で確かめ（`check_timeline_span`）、読み込み中の量と `assemble_timeline` の確保前にも確かめる。開始時刻の壊れた Chunk で際限なく読み込み・確保しない）。プロセスごと落ちた場合は lease 切れの回数上限で `failed` → 話者分離なしで続行（§2.2） |
+| 話者分離の所要時間とメモリ（CPU） | 会議の長さに比例し、CPU では実時間に近い時間がかかりうる。全 Chunk の PCM をメモリに載せる（60 分で 1 source あたり約 115 MB、WAV 化でその倍） | 実行中は heartbeat が lease を延ばす（Phase 2 §13）。待つ時間には上限（source ごとのタイムラインの長さ（間の無音を含む）の合計 × 実行デバイスの係数（CPU 5.0・GPU 1.0）、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたら固まった分離のスレッドを見放してジョブを再試行せず `failed`（`TIMEOUT`）にし、話者分離なしで merge へ進む（§2.2・§21 `handle_diarize` の `_diarize_timeout_s`）。係数は実測で見直す。1 source のタイムラインが 4 時間（`MAX_TIMELINE_MS`、約 461 MB）を超える会議は、PCM を読む前に `INVALID_AUDIO` で話者分離なしにする（§12 `handle_diarize` が Chunk の行の時刻で確かめ（`check_timeline_span`）、読み込み中の量と `assemble_timeline` の確保前にも確かめる。開始時刻の壊れた Chunk で際限なく読み込み・確保しない）。プロセスごと落ちた場合は lease 切れの回数上限で `failed` → 話者分離なしで続行（§2.2） |
 | 複数利用者への切り替え時の既存会議 | 所有者 `local` の会議をどの利用者に引き継ぐかは運用の判断 | 引き継ぎの手段は設けない。`user add` が切り替えの影響を表示する（§22） |
 | `users` を失った後に復元した会議 | バックアップなしで DB を作り直すと、利用者の ID の階層から復元した会議の所有者が `users` に居ない | 付け替えの手段は設けない。警告で ID と手順（今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移して残す → その利用者を含むバックアップを置く → `doctor --rebuild` → `user list` で消し直し）を示し、選んだバックアップの後のノートと要約は、移したファイルを戻さない限り失われることも示す。`user remove` した利用者の会議も報告され、それは戻さない（§2.5） |
 | Whisper の言語判定精度（短い Chunk・混在） | `detect_language` は先頭 30 秒の特徴量で判定し、確信度が低いことがある | 確信度をセグメントごとに `usage_metrics(language_prob)` に記録。< 0.6 のフォールバック率を監視 |
@@ -273,6 +273,9 @@ LATEST_SCHEMA_VERSION = 12
 
 
 MIGRATE_012_STAGING = ".migrate-012"
+# 録音の階層を移し終えた印（{dataDir} の直下。DB の外に置き、消さない）。012 より前のバックアップを復元して 012 を当て直すとき
+# （storage/backup.usable_backup は古い版も通す）、復元した DB は移行前の local_path を持つが、録音はもう移行後の階層にある
+MIGRATE_012_DONE = ".recordings-012"
 
 
 def _merge_tree(src: Path, dst: Path) -> None:
@@ -295,12 +298,17 @@ def _migrate_012_move_recordings(conn: sqlite3.Connection, data_dir: Path) -> in
     途中で落ちたら apply_phase3 が 012 を記録しないので再実行される。退避を終えた印（.staged）があれば退避を飛ばし、
     新しい階層を旧ディレクトリと取り違えない。local_path の書き換えは 012 の記録と同じトランザクションで行い、
     作業場所（印を含む）は apply_phase3 が 012 の記録をコミットした後に片付ける。
+    移し終えたら、記録のコミットより前に {dataDir}/.recordings-012 を置く（MIGRATE_012_DONE）。それがあれば録音の階層は移行済みなので、
+    退避を飛ばし、local_path だけを書き換える（012 より前のバックアップを復元した DB）。recordings/{会議 ID} は移行後の階層では
+    利用者のディレクトリでありうる（会議 ID "local"）ので、旧ディレクトリとして退避しない。退避済みの分（.staged の後に落ちた再実行）は
+    印より前に統合し終えているが、残っていれば統合する
     """
     staging = data_dir / MIGRATE_012_STAGING
     staged = staging / ".staged"
+    done = data_dir / MIGRATE_012_DONE
     recordings = data_dir / "recordings"
     meetings = conn.execute("SELECT id, local_user_id FROM meetings").fetchall()
-    if not staged.exists():
+    if not staged.exists() and not done.exists():
         staging.mkdir(parents=True, exist_ok=True)
         for m in meetings:
             old_dir = recordings / m["id"]
@@ -311,6 +319,9 @@ def _migrate_012_move_recordings(conn: sqlite3.Connection, data_dir: Path) -> in
         src = staging / m["id"]
         if src.is_dir():
             _merge_tree(src, recordings / m["local_user_id"] / m["id"])
+    # 記録のコミットより前に置く。コミットの前に落ちた再実行も、移し終えた階層を旧ディレクトリと取り違えない
+    data_dir.mkdir(parents=True, exist_ok=True)
+    done.touch()
     rows = conn.execute(
         "SELECT c.id, c.local_path, m.local_user_id FROM audio_chunks c JOIN meetings m ON m.id = c.meeting_id "
         "WHERE c.local_path LIKE 'recordings/%'").fetchall()
@@ -2637,7 +2648,8 @@ def usable_backup(path: Path) -> bool:
 
     空のファイルは integrity_check には通るが、会議が 1 件も入っていない。integrity_check は SQLite のファイルとしての健全さしか
     見ないので、表の無い DB や別のアプリの DB も通る。それを復元すると、起動時の migrate が空の DB と同じく表を作り、
-    会議の無い DB で始まる（より古い正しいバックアップがあっても使わない）。古い版は復元の後に migrate・apply_phase3 が上げるので通す。
+    会議の無い DB で始まる（より古い正しいバックアップがあっても使わない）。古い版は復元の後に migrate・apply_phase3 が上げるので通す
+    （012 より前の版でも、録音の階層は移し直さずに local_path だけを書き換える。migrations_phase3.MIGRATE_012_DONE）。
     このビルドより新しい版は、このビルドが知らない列・表を持つので断る。
     """
     try:
@@ -5695,6 +5707,46 @@ def test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id(tmp_
             assert (data_dir / f"recordings/local/{mid}/meeting.json").read_text() == mid
     assert not (data_dir / ".migrate-012").exists()
     db.close()
+
+
+def test_apply_phase3_on_restored_pre_012_backup_keeps_migrated_recordings(tmp_path: Path) -> None:
+    """012 を適用済みの録音の階層に、012 より前のバックアップ（Phase 2 の local_path）を復元して 012 を当て直しても、録音を動かさない。
+    会議 ID "local" の旧ディレクトリ recordings/local/ は、移行後は利用者の階層の親なので、退避すると他の会議の録音ごと入れ子にする。"""
+    # Arrange: Phase 2 の DB とファイル配置に 012 を当てる
+    data_dir = tmp_path / "data"
+    t = now_ms()
+
+    def phase2_db(path: Path) -> Database:
+        db = Database(path)
+        migrate(db)
+        with db.write_sync() as conn:
+            for mid in ("local", "m"):
+                repo.insert_meeting(conn, Meeting(id=mid, title="t", status="completed", session_start_epoch_ms=0, native_sample_rate=48000,
+                                                  consent_confirmed_at=1, created_at=t, updated_at=t))
+                repo.upsert_chunk(conn, AudioChunk(id=f"c-{mid}", meeting_id=mid, source="mic", sequence_no=0, start_offset_ms=0,
+                                                   end_offset_ms=1000, duration_ms=1000, sample_count=16000,
+                                                   local_path=f"recordings/{mid}/mic/000000.wav", size_bytes=1, sha256="x", created_at=t))
+        return db
+
+    first = phase2_db(data_dir / "minutes.sqlite")
+    for mid in ("local", "m"):
+        (data_dir / f"recordings/{mid}/mic").mkdir(parents=True)
+        (data_dir / f"recordings/{mid}/mic/000000.wav").write_bytes(build_wav(sine_pcm(1)))
+    apply_phase3(first, data_dir)
+    first.close()
+    # Act: DB を 012 より前のバックアップ（同じ会議・Phase 2 の local_path）に置き換えたものとして、もう一度 012 まで当てる
+    restored = phase2_db(tmp_path / "restored.sqlite")
+    applied = apply_phase3(restored, data_dir)
+    # Assert: 録音は移行後の場所のまま。local_path は移行後の階層を指す
+    assert applied == 4
+    with restored.read() as conn:
+        for mid in ("local", "m"):
+            chunk = repo.get_chunk(conn, f"c-{mid}")
+            assert chunk.local_path == f"recordings/local/{mid}/mic/000000.wav"
+            assert (data_dir / chunk.local_path).is_file()
+    assert not (data_dir / "recordings/local/local/local").exists()
+    assert not (data_dir / ".migrate-012").exists()
+    restored.close()
 ```
 
 ## 23.3 Live STT
@@ -8206,6 +8258,25 @@ def test_serve_refuses_lan_bind_without_tls(capsys: pytest.CaptureFixture[str]) 
     from minutes_local.__main__ import main
     assert main(["serve", "--bind", "0.0.0.0"]) == 2
     assert "requires --tls" in capsys.readouterr().err
+    # 特定の非 loopback アドレス（IPv4・IPv6）とホスト名も、ロックとトークンに触る前に拒否することは、
+    # Phase 2 の test_serve_refuses_non_loopback_bind_before_touching_anything（Phase 3 の _cmd_serve でも通る）が確かめる
+
+
+@pytest.mark.parametrize("bind", ["0.0.0.0", "192.168.1.10", "fd00::10", "minutes.example"])
+def test_serve_accepts_lan_bind_with_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind: str) -> None:
+    """拒否の対照：証明書と鍵があれば、非 loopback の bind も --tls 付きなら検査を通り、ロックの取得まで進む（TL-01）。"""
+    # Arrange: ロックの取得で止める（実際には待ち受けない）
+    from minutes_local import __main__ as cli
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(tmp_path))
+    (tmp_path / "tls").mkdir()
+    (tmp_path / "tls" / "cert.pem").write_text("cert", encoding="ascii")
+    (tmp_path / "tls" / "key.pem").write_text("key", encoding="ascii")
+    locked: list[Path] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda data_dir: locked.append(data_dir))
+    # Act
+    code = cli.main(["serve", "--bind", bind, "--tls"])
+    # Assert
+    assert code == 1 and len(locked) == 1
 
 
 def test_user_cli_rejects_duplicate_name_and_removes_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
