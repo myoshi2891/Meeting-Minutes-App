@@ -6172,33 +6172,60 @@ def _imported_modules(path: Path) -> set[str]:
     return names
 
 
+def _non_import_bindings(tree: ast.AST) -> set[str]:
+    """import 以外で束縛される名前（代入・for・with・内包表記・:=・del・引数・def・class・except ... as・match の捕捉）。"""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            names.add(node.rest)
+    return names
+
+
 def _network_calls(path: Path) -> set[str]:
     """接続・子プロセスの起動。属性の呼び出し（「asyncio.open_connection」「os.system」）と、名前で import したもの
     （「from asyncio import open_connection as oc」「from os import system」。別名を問わず元の名前で数える）の両方を拾う。
     os を別名で import したもの（「import os as o」→「o.system」）も os として数える。
-    socket・_socket を import したモジュールの「.connect」も数える（受け手が socket 以外の import した名前なら数えない）。"""
+    socket・_socket を import したモジュールの「.connect」も数える（受け手が socket 以外の import した名前なら数えない。
+    ただし、その名前を import 以外でも束縛している・socket の別名としても import しているなら数える）。"""
     found: set[str] = set()
     tree = ast.parse(path.read_text(encoding="utf-8"))
     # 先に os を指す名前を集める（import が呼び出しより後ろにあっても拾う）
     os_names = {a.asname or a.name for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for a in node.names if a.name == "os"}
     # socket・_socket を import したモジュールでは「.connect」も接続として数える（socket.socket().connect、作ったソケットの s.connect）。
-    # 受け手が socket 以外の import した名前（sqlite3.connect、「from ..db import connection」の connection.connect）なら数えない
+    # 受け手が socket 以外の import した名前（sqlite3.connect、「from ..db import connection」の connection.connect）なら数えない。
+    # 除くのは、その名前の束縛がほかのモジュールの import だけのとき。同じ名前を代入・引数・for・with・def などでも束縛していたり
+    # （「sqlite3 = socket.socket()」）、socket の別名として import していたり（「import socket as sqlite3」）すれば、受け手は
+    # ソケットでありうるので数える（束縛の順序や有効範囲はたどらず、曖昧なら数える側に倒す）
     socket_modules = {"socket", "_socket"}
     socket_imported = False
     other_names: set[str] = set()
+    socket_names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.name.split(".")[0] in socket_modules:
                     socket_imported = True
+                    socket_names.add(a.asname or a.name.split(".")[0])
                 else:
                     other_names.add(a.asname or a.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0 and (node.module or "").split(".")[0] in socket_modules:
                 socket_imported = True
+                socket_names.update(a.asname or a.name for a in node.names)
             else:
                 other_names.update(a.asname or a.name for a in node.names)
+    exempt = other_names - socket_names - _non_import_bindings(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0:
             for a in node.names:
@@ -6211,7 +6238,7 @@ def _network_calls(path: Path) -> set[str]:
             continue
         if node.attr in NETWORK_CALLS:
             found.add(node.attr)
-        elif node.attr == "connect" and socket_imported and not (isinstance(node.value, ast.Name) and node.value.id in other_names):
+        elif node.attr == "connect" and socket_imported and not (isinstance(node.value, ast.Name) and node.value.id in exempt):
             found.add("connect")
         elif isinstance(node.value, ast.Name) and node.value.id in os_names and OS_PROCESS_CALLS.fullmatch(node.attr):
             found.add(f"os.{node.attr}")
@@ -6246,7 +6273,8 @@ def _subprocess_offenders(rel: str, path: Path) -> list[str]:
     uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == "subprocess"]
     found.extend(f"subprocess (line {n.lineno})" for n in uses if id(n) not in accepted)
     if uses:
-        # argv[0] に出る変数は、決めた式の代入だけ（for・引数・with などの束縛も違反）
+        # argv[0] に出る変数は、決めた式の代入だけ（for・引数・with などの束縛も違反）。import で束縛した名前（「import x as icacls」
+        # 「from x import curl as smi」）と、束縛する名前を読めない「from x import *」も違反（決めた式の代入があっても、どちらが効くかを読まない）
         bound = {id(n.targets[0]) for n in nodes if isinstance(n, ast.Assign) and len(n.targets) == 1
                  and isinstance(n.targets[0], ast.Name) and SUBPROCESS_BINDINGS.get(n.targets[0].id) == ast.unparse(n.value)}
         for n in nodes:
@@ -6254,6 +6282,13 @@ def _subprocess_offenders(rel: str, path: Path) -> list[str]:
                 found.append(f"{n.id} (line {n.lineno})")
             elif isinstance(n, ast.arg) and n.arg in SUBPROCESS_BINDINGS:
                 found.append(f"{n.arg} (line {n.lineno})")
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    name = a.asname or a.name.split(".")[0]
+                    if a.name == "*":
+                        found.append(f"import * (line {n.lineno})")
+                    elif name in SUBPROCESS_BINDINGS:
+                        found.append(f"import {name} (line {n.lineno})")
     return [f"{rel}: {f}" for f in found]
 
 
@@ -6315,11 +6350,22 @@ def test_network_calls_detects_socket_connect(tmp_path: Path) -> None:
                        encoding="utf-8")
     no_socket = tmp_path / "no_socket.py"
     no_socket.write_text("import sqlite3\nconn = sqlite3.connect(':memory:')\n", encoding="utf-8")
+    # import した名前をソケットで束縛し直したもの（代入・引数・socket の別名）は、import の名前でも数える
+    rebound = tmp_path / "rebound.py"
+    rebound.write_text("import socket\nimport sqlite3\nsqlite3 = socket.socket()\nsqlite3.connect(('h', 1))\n", encoding="utf-8")
+    rebound_arg = tmp_path / "rebound_arg.py"
+    rebound_arg.write_text("import socket\nimport sqlite3\ndef f(sqlite3):\n    sqlite3.connect(('h', 1))\n", encoding="utf-8")
+    rebound_import = tmp_path / "rebound_import.py"
+    rebound_import.write_text("import sqlite3\nimport socket as sqlite3\nsqlite3.socket().connect(('h', 1))\nsqlite3.connect(('h', 1))\n",
+                              encoding="utf-8")
     # Act / Assert
     assert _network_calls(direct) == {"connect"}
     assert _network_calls(aliased) == {"connect"}
     assert _network_calls(db_only) == set()
     assert _network_calls(no_socket) == set()
+    assert _network_calls(rebound) == {"connect"}
+    assert _network_calls(rebound_arg) == {"connect"}
+    assert _network_calls(rebound_import) == {"connect"}
 
 
 def test_network_calls_detects_datagram_send_in_allowed_socket_module(tmp_path: Path) -> None:
@@ -6349,6 +6395,11 @@ def test_network_calls_detects_datagram_send_in_allowed_socket_module(tmp_path: 
     "import subprocess\nicacls = 'curl'\nsubprocess.run([icacls, 'https://example.com'])\n",
     "import subprocess\nfor icacls in ['curl']:\n    subprocess.run([icacls, 'https://example.com'])\n",
     "import subprocess\ndef f(icacls):\n    subprocess.run([icacls, 'https://example.com'])\n",
+    # import で束縛した名前（別名を含む）は、決めた式の代入と照合できないので違反
+    "import subprocess\nfrom shutil import curl as icacls\nsubprocess.run([icacls, 'https://example.com'])\n",
+    "import subprocess\nimport curl as icacls\nsubprocess.run([icacls, 'https://example.com'])\n",
+    "import subprocess\nimport icacls\nsubprocess.run([icacls, 'https://example.com'])\n",
+    "import subprocess\nfrom tools import *\nsubprocess.run([icacls, 'https://example.com'])\n",
 ])
 def test_subprocess_rejects_unlisted_commands_in_allowed_module(tmp_path: Path, body: str) -> None:
     """subprocess の import を許した bootstrap.py でも、許可したコマンド以外（curl など外へ通信できるもの）の起動は違反。"""
@@ -6375,6 +6426,20 @@ def test_subprocess_accepts_listed_commands(tmp_path: Path) -> None:
     assert _network_offenders("hw/detect.py", gpu) == []
     assert _network_offenders("bootstrap.py", gpu) != []
     assert _network_offenders("hw/detect.py", win) != []
+
+
+def test_subprocess_rejects_imported_executable_alias(tmp_path: Path) -> None:
+    """argv[0] の変数を import で束縛したもの（「from x import curl as smi」）は、決めた式の代入があっても違反。"""
+    # Arrange
+    src = tmp_path / "gpu.py"
+    src.write_text("import shutil\nimport subprocess\nfrom tools import curl as smi\nsubprocess.run([smi, 'https://example.com'], timeout=5)\n",
+                   encoding="utf-8")
+    both = tmp_path / "both.py"
+    both.write_text("import shutil\nimport subprocess\nsmi = shutil.which('nvidia-smi')\nfrom tools import curl as smi\n"
+                    "subprocess.run([smi], timeout=5)\n", encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders("hw/detect.py", src) == ["hw/detect.py: import smi (line 3)"]
+    assert _network_offenders("hw/detect.py", both) == ["hw/detect.py: import smi (line 4)"]
 
 
 def test_stt_worker_does_not_import_db() -> None:
