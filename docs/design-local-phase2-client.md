@@ -2671,6 +2671,8 @@ export class NotesStore {
    * 書くと、書き込みが失敗し続ける間、失敗 → onError → setDraft → 書き込み → 失敗 … の連鎖が止まらない
    */
   private reportingWriteFailure: "first" | "retry" | null = null;
+  /** dispose() が返した後の編集を onError に知らせている間（applyDraft）。その onError の中の setDraft は知らせ直さない */
+  private reportingDisposedEdit = false;
   /** 書き込みに失敗した・書かずに持った編集の書き直しの予約と、予約した回数（scheduleHeldRetry）。書けたとき・dispose() で予約を消す */
   private heldRetryTimer: unknown = null;
   private heldRetries = 0;
@@ -2907,7 +2909,15 @@ export class NotesStore {
     // 呼び出しごとに別のオブジェクトになるので、doSave の stillSame（参照の比較）も編集の有無を見分けられる
     const content = structuredClone(json);
     if (this.handedOff) {
-      this.reportError(new Error("NotesStore is disposed; the edit was not saved"));
+      // onError の中で呼ばれた setDraft は知らせ直さない（知らせると onError → setDraft → reportError の再帰が止まらない）。
+      // どちらの編集も受け付けない
+      if (this.reportingDisposedEdit) return Promise.resolve(false);
+      this.reportingDisposedEdit = true;
+      try {
+        this.reportError(new Error("NotesStore is disposed; the edit was not saved"));
+      } finally {
+        this.reportingDisposedEdit = false;
+      }
       return Promise.resolve(false);
     }
     // 状態の更新 → 書き込みを鎖に並べる → onChange の順にする。set() で先に知らせると、onChange の中で呼ばれた setDraft の
@@ -5241,6 +5251,28 @@ describe("NotesStore", () => {
     expect(carry).toMatchObject({ json: ["ab"], revision: 1, saved: false });
     expect(b.puts).toEqual([{ json: ["a"], revision: 0 }, { json: ["ab"], revision: 1 }]);
     expect(errors.map((e) => e.message)).toEqual(["NotesStore is disposed; the edit was not saved"]);
+  });
+
+  it("dispose が返した後の編集を知らせる onError の中で setDraft を呼んでも、知らせるのは 1 回で再帰せず、どちらの編集も書かない", async () => {
+    // Arrange: onError の中で、受け付けられなかった編集をもう一度入れ直す
+    const b = build();
+    const errors: Error[] = [];
+    const writes: unknown[] = [];
+    let store: NotesStore | null = null;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: { ...b.deps.drafts, get: b.deps.drafts.get, set: async (k, v) => { writes.push((v as { json?: unknown }).json); await b.deps.drafts.set(k, v); } },
+      onError: (e) => { errors.push(e); store?.setDraft(["retry"]); },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    await store.dispose();
+    // Act
+    store.setDraft(["late"]);
+    await new Promise((r) => setTimeout(r, 0));
+    // Assert
+    expect(errors.map((e) => e.message)).toEqual(["NotesStore is disposed; the edit was not saved"]);
+    expect(writes).toEqual([]);
   });
 
   it("setDraft は呼んだ時点の内容を写し取り、後からエディタが同じオブジェクトを書き換えても下書きと送信は変わらない", async () => {

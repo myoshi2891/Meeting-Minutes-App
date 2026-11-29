@@ -3889,8 +3889,8 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 挟んでよく、_hint_key が「金曜」にそろえる（「日」で切れると時刻が曜日から離れる）。
 # 相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現にする。月だけを切り出すと「20日」はどの候補にも当たらずに落ち、quote の
 # 「来月21日」が deadline の「来月20日」を裏付けてしまう。日の付いた quote は日の無い「来月」を裏付けない（年の無い月日と同じ扱い）。
-# 英語の「next friday」「this friday」も 1 つの表現にする。曜日だけを切り出すと、quote の「this friday」が deadline の「next friday」を
-# 裏付けてしまう（週の修飾が落ちる）。「next friday」と「friday next week」は言い方が違うので別の表現として比べる（通さない側に倒す）
+# 英語の「next friday」「this friday」「last friday」も 1 つの表現にする。曜日だけを切り出すと、quote の「this friday」が deadline の「next friday」を、
+# quote の「friday」が deadline の「last friday」（前の週の金曜）を裏付けてしまう（週の修飾が落ちる）。「next friday」と「friday next week」は言い方が違うので別の表現として比べる（通さない側に倒す）
 # 照合する文字列は normalize 済みで空白が無い（「next week」は「nextweek」）。英語の週と曜日の組は空白を任意にする。空白を必須にすると
 # 組が切り出されず、「next week friday」が「friday」だけに縮んで「this week friday」に通る。
 # 組でない「next week」「this week」「end of」は空白付きのまま（normalize 済みの文字列には当たらない）にし、文字列そのものが quote に
@@ -3915,7 +3915,7 @@ _TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}|{_TIME}))?"
 _WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
 # 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
 _EN_DAY = (
-    rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this) ?(?:{_WEEKDAYS_EN})|"
+    rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this|last) ?(?:{_WEEKDAYS_EN})|"
     rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow"
 )
 # 英語の日の後ろの時刻は、12 時間制（_TIME_EN）と 24 時間制（「17:00」）の両方を 1 つの表現にする（_TIME_EN を先に試す）。
@@ -3937,7 +3937,8 @@ _DATE = (
 )
 _DAY_JA = rf"(?:(?:再来週|今週|来週)の?)?(?:{_WEEKDAYS_JA})日?"
 # 日付の後ろの曜日（「11月20日金曜」「11月20日の金曜日」）も日付と 1 つの表現にする（時刻と同じ。後ろの時刻もさらに付けてよい）。
-# 別々に切り出すと、quote の「11月20日に確認し、金曜に提出」の別の句の日付と曜日を寄せ集めて deadline の「11月20日金曜」を裏付けてしまう
+# 別々に切り出すと、quote の「11月20日に確認し、金曜に提出」の別の句の日付と曜日を寄せ集めて deadline の「11月20日金曜」を裏付けてしまう。
+# 相対の月と日（「来月20日金曜」）の後ろの曜日も同じ
 _DATE_WEEKDAY_JA = rf"(?:の?(?:{_WEEKDAYS_JA})日?)?"
 _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 相対の月の時期（「来月上旬」「今月の末」）。後ろの時刻（「来月上旬午後5時」）も 1 つの表現にする（日付と同じ）。別々に切り出すと、quote の
@@ -3962,7 +3963,7 @@ _DEADLINE_HINTS = re.compile(
     rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
     rf"{_REL_YEAR_JA}{_TIME_SUFFIX}|"
     rf"{_DAY_JA}{_TIME_SUFFIX}|"
-    rf"{_MONTH_DAY_JA}{_TIME_SUFFIX}|"
+    rf"{_MONTH_DAY_JA}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|"
     rf"{_MONTH_PERIOD_JA}{_TIME_SUFFIX}|"
     rf"{_WEEK_END_JA}{_TIME_SUFFIX}|"
     rf"{_REL_DAY_JA}{_TIME_SUFFIX}|"
@@ -3989,8 +3990,9 @@ _ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_
 # 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
 # 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
 # 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
-# 日本語の助詞・語（「来週中に11月20日」の「中に」）は対象にしない（表現の間に挟まる語で、期限を変えない）
-_EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this)(?:week|month|year)|morning|afternoon|evening|night|noon")
+# 日本語の助詞・語（「来週中に11月20日」の「中に」）は対象にしない（表現の間に挟まる語で、期限を変えない）。
+# 「last」の週・月・年（「friday last week」）も組として切り出さないので、残れば deadline 全体を句として求める（曜日だけに縮めない）
+_EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this|last)(?:week|month|year)|morning|afternoon|evening|night|noon")
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -4086,7 +4088,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
     日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付と曜日（「11月20日金曜」）も同じで、
     quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
-    相対の月と日（「来月20日」）も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。英語の時刻も同じで、
+    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
+    英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
@@ -6143,10 +6146,13 @@ NETWORK_ALLOWED: dict[str, set[str]] = {
 # データグラムの送信（sendto・sendmsg）。待ち受けのために socket を許した bootstrap でも、UDP のソケットを作れば connect を通らずに
 # 外へ送れる（socket.socket(AF_INET, SOCK_DGRAM).sendto）。待ち受けのソケット（TCP）は sendto・sendmsg を使わない。
 # 「connect」は socket・_socket を import したモジュール（許可した bootstrap を含む）でだけ数える（_network_calls）。どこでも数えると
-# sqlite3.connect と区別できない。import の許可だけでは、待ち受けのために socket を許したモジュールの socket.socket().connect を塞げない
+# sqlite3.connect と区別できない。import の許可だけでは、待ち受けのために socket を許したモジュールの socket.socket().connect を塞げない。
+# 名前の解決（getaddrinfo・gethostbyname など。イベントループの getaddrinfo を含む）も数える。接続しなくても DNS の問い合わせが
+# 外へ出る（問い合わせる名前にデータを載せられる）。待ち受けの socket.create_server は名前を引く関数を直接呼ばないので数えない
 NETWORK_CALLS = {"open_connection", "open_unix_connection", "create_connection", "create_datagram_endpoint",
                  "create_subprocess_exec", "create_subprocess_shell", "urlopen",
-                 "connect_ex", "sock_connect", "sock_sendto", "sendto", "sendmsg"}
+                 "connect_ex", "sock_connect", "sock_sendto", "sendto", "sendmsg",
+                 "getaddrinfo", "getnameinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getfqdn"}
 # subprocess で起動してよいコマンド（モジュール → argv[0] の式）。import の許可だけでは「subprocess.run(["curl", ...])」で外へ通信できる。
 # argv[0] は式の形で照合し、式に出る変数の束縛もこの値に固定する（別の値を代入した「icacls」を通さない）
 _SYSTEM32 = "Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'"
@@ -6379,6 +6385,23 @@ def test_network_calls_detects_datagram_send_in_allowed_socket_module(tmp_path: 
     offenders = _network_offenders("bootstrap.py", src)
     # Assert: socket の import そのものは許可のまま（違反に出ない）
     assert sorted(offenders) == ["bootstrap.py: sendmsg", "bootstrap.py: sendto"]
+
+
+def test_network_calls_detects_name_resolution_in_allowed_socket_module(tmp_path: Path) -> None:
+    """socket の import を許した bootstrap.py でも、名前の解決（gethostbyname など。名前での import とイベントループのものを含む）は違反。
+    接続しなくても DNS の問い合わせが外へ出る。待ち受け（socket.create_server）は従来どおり違反にしない。"""
+    # Arrange
+    src = tmp_path / "bootstrap.py"
+    src.write_text("import socket\nfrom socket import getaddrinfo as ga\n"
+                   "s = socket.create_server(('127.0.0.1', 0), family=socket.AF_INET)\n"
+                   "socket.gethostbyname('data.example')\nsocket.gethostbyname_ex('data.example')\nsocket.gethostbyaddr('203.0.113.1')\n"
+                   "socket.getnameinfo(('203.0.113.1', 80), 0)\nsocket.getfqdn('data.example')\nga('data.example', 80)\n"
+                   "async def f(loop):\n    await loop.getaddrinfo('data.example', 80)\n", encoding="utf-8")
+    # Act
+    offenders = _network_offenders("bootstrap.py", src)
+    # Assert: socket の import と create_server は違反に出ない
+    assert sorted(offenders) == [f"bootstrap.py: {name}" for name in
+                                 ["getaddrinfo", "getfqdn", "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "getnameinfo"]]
 
 
 @pytest.mark.parametrize("body", [
@@ -9140,6 +9163,26 @@ def test_date_followed_by_weekday_is_one_hint() -> None:
     assert reasons_for("11月20日", "鈴木さんが11月20日金曜までに提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
+def test_relative_month_day_followed_by_weekday_is_one_hint() -> None:
+    """相対の月と日と曜日（「来月20日金曜」）も 1 つの表現。曜日が同じなら通り、違う曜日・別の句の寄せ集めは通さない（段 5）。"""
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        sid = "c3c3c3c3-1212-4000-8000-000000000016"
+        index = SegmentIndex({sid: quote})
+        evidence = {"quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        item = {"task": "提出", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ曜日なら「の」「曜日」・時刻の有無を問わず通る
+    assert reasons_for("来月20日金曜", "鈴木さんが来月20日金曜日までに提出します") == []
+    assert reasons_for("来月の20日の金曜", "鈴木さんが来月20日金曜までに提出します") == []
+    assert reasons_for("来月20日金曜午後5時", "鈴木さんが来月20日金曜の午後5時までに提出します") == []
+    # 曜日が違う・別の句の日と曜日の寄せ集めは通さない
+    assert reasons_for("来月20日金曜", "鈴木さんが来月20日木曜までに提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月20日金曜", "鈴木さんが来月20日に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 曜日の付いた quote は曜日の無い deadline を裏付けない
+    assert reasons_for("来月20日", "鈴木さんが来月20日金曜までに提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
 def test_next_or_this_weekday_keeps_the_week_qualifier() -> None:
     """「next friday」「this friday」は 1 つの表現。quote の「this friday」は deadline の「next friday」を裏付けない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:
@@ -9155,6 +9198,27 @@ def test_next_or_this_weekday_keeps_the_week_qualifier() -> None:
     assert reasons_for("Next Friday", "Suzuki will submit it next friday.") == []
     # 修飾の無い曜日も、修飾付きの quote では裏付けない（どの週の金曜かを deadline から言えない）
     assert reasons_for("friday", "Suzuki will submit it next Friday") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_last_weekday_keeps_the_prior_week_qualifier() -> None:
+    """「last friday」（前の週の金曜）も 1 つの表現。quote の「friday」「next friday」は裏付けず、同じ「last friday」なら通る（段 5）。"""
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        sid = "d4d4d4d4-1313-4000-8000-000000000015"
+        index = SegmentIndex({sid: quote})
+        evidence = {"quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        item = {"task": "submit", "assignee": "Suzuki", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 修飾の無い・別の修飾の曜日では通さない。同じ「last friday」（時刻付きも）なら通る
+    assert reasons_for("last friday", "Suzuki will submit it on Friday") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("last friday", "Suzuki will submit it next Friday") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("Last Friday", "Suzuki submitted it last friday.") == []
+    assert reasons_for("last friday 5pm", "Suzuki submitted it last Friday at 5pm") == []
+    # 修飾の無い曜日も、「last」の付いた quote では裏付けない
+    assert reasons_for("friday", "Suzuki submitted it last Friday") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 組にならない「friday last week」は、曜日だけに縮めず句として求める
+    assert reasons_for("friday last week", "Suzuki will submit it on Friday") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("friday last week", "Suzuki submitted it friday last week") == []
 
 
 def test_english_time_must_match_the_quote() -> None:
