@@ -284,17 +284,20 @@ _LEGACY_SOURCES = ("mic", "system")
 _CHUNK_FILE = re.compile(r"\d{6}\.(?:wav|flac)")
 
 
-def _legacy_parts(meeting_dir: Path) -> list[Path]:
+def _legacy_parts(meeting_dir: Path, staged_dir: Path) -> list[Path]:
     """recordings/D が旧階層の会議なら、その旧階層の部分（source のディレクトリと meeting.json）。旧階層でなければ空。
 
     旧階層は recordings/{meetingId}/{source}/{seq}.wav、移行後は recordings/{userId}/{meetingId}/{source}/{seq}.wav。移行後の
     recordings/{userId}/{会議 ID}/ の直下には Chunk のファイルが無い（会議 ID が mic・system でも source のディレクトリを挟む）ので、
     recordings/D/{mic|system}/ の直下に Chunk のファイル（6 桁の連番）があれば D は旧階層の会議と決まる。DB の行もマーカーも見ない。
     D は移行後の利用者のディレクトリを兼ねうる（会議 ID "local"）ので、D ごとではなく旧階層の部分だけを返す。
-    Chunk の無い旧階層の会議（meeting.json だけ）は見分けられないので対象外（rebuild も Chunk の無い会議を作らない）"""
+    Chunk の無い旧階層の会議（meeting.json だけ）は見分けられないので対象外（rebuild も Chunk の無い会議を作らない）。
+    ただし作業場所の同じ会議（staged_dir = {dataDir}/.migrate-012/D）に source のディレクトリが退避済みなら、D は旧階層の会議と決まる。
+    退避は source を meeting.json より先に移すので、その間に落ちた再実行では meeting.json だけが残る。見分けずに返すと
+    meeting.json が旧階層に取り残され、移行後の階層の会議から失われる"""
     sources = [meeting_dir / name for name in _LEGACY_SOURCES if (meeting_dir / name).is_dir()
                and any(p.is_file() and _CHUNK_FILE.fullmatch(p.name) for p in (meeting_dir / name).iterdir())]
-    if not sources:
+    if not sources and not any((staged_dir / name).is_dir() for name in _LEGACY_SOURCES):
         return []
     snapshot = meeting_dir / "meeting.json"
     return sources + ([snapshot] if snapshot.is_file() else [])
@@ -343,7 +346,7 @@ def _migrate_012_move_recordings(conn: sqlite3.Connection, data_dir: Path) -> in
     # DB に行の無い旧階層の会議と、印の後に残った旧階層の部分。ファイルの形だけで見分けるので、どの状態の再実行でも同じ結果になる
     if recordings.is_dir():
         for meeting_dir in sorted(p for p in recordings.iterdir() if p.is_dir()):
-            for part in _legacy_parts(meeting_dir):
+            for part in _legacy_parts(meeting_dir, staging / meeting_dir.name):
                 target = staging / meeting_dir.name / part.name
                 if not target.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -5832,6 +5835,38 @@ def test_apply_phase3_recovers_legacy_recording_missing_from_restored_db(tmp_pat
         assert repo.get_meeting(conn, "mic") is None
         assert repo.get_chunk(conn, "c-a").local_path == "recordings/local/a/mic/000000.wav"
     assert not (data_dir / ".migrate-012").exists()
+    db.close()
+
+
+@pytest.mark.parametrize("migrated_before", [False, True])
+def test_apply_phase3_resumes_legacy_snapshot_after_source_was_staged(tmp_path: Path, migrated_before: bool) -> None:
+    """DB に行の無い旧階層の会議 b の退避の途中（source を作業場所へ移した後・meeting.json を移す前）で落ちても、再実行で
+    meeting.json を移行後の階層へ移し、旧階層を残さない。012 の印（.recordings-012）が既にあっても同じ。"""
+    # Arrange: b の mic は作業場所に退避済み。meeting.json だけが旧階層に残っている
+    data_dir = tmp_path / "data"
+    db = Database(data_dir / "minutes.sqlite")
+    migrate(db)
+    staging = data_dir / ".migrate-012"
+    (staging / "b/mic").mkdir(parents=True)
+    (staging / "b/mic/000000.wav").write_bytes(build_wav(sine_pcm(1)))
+    if migrated_before:
+        (data_dir / ".recordings-012").touch()
+    else:
+        (staging / ".staged").touch()
+    (data_dir / "recordings/b").mkdir(parents=True)
+    (data_dir / "recordings/b/meeting.json").write_text("{}", encoding="utf-8")
+    # Act
+    apply_phase3(db, data_dir)
+    with db.write_sync() as conn:
+        rebuild(conn, data_dir, None)
+    # Assert: 録音と meeting.json はそろって移行後の階層にあり、旧階層も作業場所も残らない
+    assert (data_dir / "recordings/local/b/mic/000000.wav").is_file()
+    assert (data_dir / "recordings/local/b/meeting.json").is_file()
+    assert not (data_dir / "recordings/b").exists()
+    assert not staging.exists()
+    with db.read() as conn:
+        b = repo.get_meeting(conn, "b")
+        assert b is not None and b.local_user_id == "local"
     db.close()
 ```
 
