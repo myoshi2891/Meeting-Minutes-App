@@ -95,7 +95,7 @@ testpaths = ["tests"]
 * ジョブ種別 `diarize_meeting`（`priority=150`：全 `transcribe_chunk` 完了後、`merge_transcript`(200) の前）。依存関係は `transcribe 完了 → diarize → merge → summary` に変わる
 * `DiarizationProvider` 抽象 + pyannote 実 Provider（遅延 import）+ Fake。モデルは利用者が `{dataDir}/models/diarization/` に配置する。Phase 2 §7.4 のような取得の経路は用意しない（配置の規約と理由は §12）
 * 実 Provider に渡す音声は、source ごとに Chunk を絶対時刻の位置へ置いて連続させる（`assemble_timeline()`）。話者分離に渡すのは STT が完了した Chunk だけなので、無音で STT を省いた Chunk の区間は無音で埋める。単純に連結すると、省いた Chunk 1 つにつき後ろの話者区間が 30 秒ずつ前へずれ、別の人の発言にラベルが付く
-* 話者分離はサーバーのプロセス内（デーモンスレッド。§21 `_start_diarize_thread`）で走らせる。STT のようなプロセスプールには入れない（1 会議 1 回で、ワーカーにモデルを持たせておく利点がない）。その代わり、メモリ不足で OS に止められるとサーバーごと落ちる。この場合も、lease 切れの回数上限（Phase 2 §14）で `failed` になり、話者分離なしで merge へ進む（落ち続けて会議が止まったままにはならない）。同時に走らせる分離は `MAX_CONCURRENT_DIARIZE`（1）本までに絞る（`AppContext.diarize_slots`。§7）。1 本分のピーク（全 Chunk の PCM とモデル。§3 の表）しか見積もっておらず、2 本分が載ることは確かめていないため。上げるのは §24 の実機確認で最大メモリを測ってから。`requeue_running_job` で `pending` に戻した分離の次の試行も、旧い試行のスレッド（スレッドは止められない）が抜けて枠を返すまで分離を始めない。分離を待つハンドラがキャンセルされたとき（サーバーの終了など）も、枠はスレッドが抜けるまで返さない（§21 `handle_diarize` の `_release_when_done`）。分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離は lease 切れでは見つからない。待つ時間に上限（source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたらスレッドを見放す：ジョブは再試行せず `failed`（`TIMEOUT`）にして話者分離なしで merge へ進み、枠はスレッドが抜けるまで持つ（次の分離は始めない）。見放したスレッドは STT と要約の排他では数えない（`AppContext.diarize_abandoned`。固まったまま STT・要約まで止め続けない。VRAM を抱えていれば STT は OOM の扱いに任せる）。スレッドは結果を返せば捨てられて枠を返し、返さなければプロセスの終了で止まる（分離は既定の executor ではなくデーモンスレッドで走らせる。既定の executor のスレッドはインタープリタの終了時に join され、固まっているとサーバーを止められない）。抜けないまま枠が空かなければ、分離はサーバーを再起動するまで始まらない（ログに出す）。その間に来た分離は待たせず、lease してすぐ `failed`（`TIMEOUT`）にし、話者分離なしで merge へ進む（§9 `allowed_types`・§21 `_acquire_diarize_slot`）。
+* 話者分離はサーバーのプロセス内（デーモンスレッド。§21 `_start_diarize_thread`）で走らせる。STT のようなプロセスプールには入れない（1 会議 1 回で、ワーカーにモデルを持たせておく利点がない）。その代わり、メモリ不足で OS に止められるとサーバーごと落ちる。この場合も、lease 切れの回数上限（Phase 2 §14）で `failed` になり、話者分離なしで merge へ進む（落ち続けて会議が止まったままにはならない）。同時に走らせる分離は `MAX_CONCURRENT_DIARIZE`（1）本までに絞る（`AppContext.diarize_slots`。§7）。1 本分のピーク（全 Chunk の PCM とモデル。§3 の表）しか見積もっておらず、2 本分が載ることは確かめていないため。上げるのは §24 の実機確認で最大メモリを測ってから。`requeue_running_job` で `pending` に戻した分離の次の試行も、旧い試行のスレッド（スレッドは止められない）が抜けて枠を返すまで分離を始めない。分離を待つハンドラがキャンセルされたときも、枠はスレッドが抜けるまで返さない（§21 `handle_diarize` の `_release_when_done`）。キャンセルの後は待つ時間の上限（下記）は掛からず、スレッドを見放しにも数えない（走っているだけのスレッドを STT と要約の排他から外さない）。キャンセルの元はサーバーの終了（§21 `main` の終了処理）だけで、その後プロセスが終わってデーモンスレッドも止まるので、枠を持ったまま次の分離を待たせ続けることはない。分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離は lease 切れでは見つからない。待つ時間に上限（source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたらスレッドを見放す：ジョブは再試行せず `failed`（`TIMEOUT`）にして話者分離なしで merge へ進み、枠はスレッドが抜けるまで持つ（次の分離は始めない）。見放したスレッドは STT と要約の排他では数えない（`AppContext.diarize_abandoned`。固まったまま STT・要約まで止め続けない。VRAM を抱えていれば STT は OOM の扱いに任せる）。スレッドは結果を返せば捨てられて枠を返し、返さなければプロセスの終了で止まる（分離は既定の executor ではなくデーモンスレッドで走らせる。既定の executor のスレッドはインタープリタの終了時に join され、固まっているとサーバーを止められない）。抜けないまま枠が空かなければ、分離はサーバーを再起動するまで始まらない（ログに出す）。その間に来た分離は待たせず、lease してすぐ `failed`（`TIMEOUT`）にし、話者分離なしで merge へ進む（§9 `allowed_types`・§21 `_acquire_diarize_slot`）。
 * mic と system は**別々に**ダイアライズし、ラベルに source 接頭辞を付けない代わりに `meeting_speakers` で `(label → 名前)` を利用者が割り当てる。mic 側は通常 1 話者（利用者本人）だが、会議室のマイクで複数人が話す場合もあるため固定しない
 * ラベルは `S1..Sn`。名前は AI に推定させない（v4.0 §63、Invariant 9）
 * 分離失敗（モデル未配置・OOM 上限到達・プロセスごと落ちる失敗の繰り返し）は `merge` を止めない。`speaker_id=NULL` のまま続行し、UI に「話者分離なし」を表示
@@ -4676,7 +4676,12 @@ async def handle_diarize(ctx: AppContext, job: Job) -> str | None:
         if worker is None or worker.done():
             ctx.diarize_slots.release()   # スレッドを始める前に抜けた（タイムラインの上限など）か、スレッドが抜けている
         else:
-            _release_when_done(ctx.diarize_slots, worker)   # スレッドがまだ走っている（キャンセル・時間切れで抜けた）
+            # スレッドがまだ走っている（キャンセル・時間切れで抜けた）。枠はスレッドが抜けるまで持つ。
+            # キャンセルで抜けたときは、時間切れの上限はもう掛からず（wait_for ごとキャンセルされる）、見放しにも数えない
+            # （_abandon_until_done は時間切れのときだけ。走っているだけのスレッドを STT と要約の排他から外さない）。
+            # キャンセルの元はサーバーの終了（main の finally のタスクのキャンセル）だけで、その後 asyncio.run が抜けてプロセスが終わり、
+            # デーモンスレッドも止まる。枠を持ったまま次の分離を待たせ続けることはない
+            _release_when_done(ctx.diarize_slots, worker)
 
 
 # ---- merge / summary ----
@@ -6618,9 +6623,10 @@ async def test_cancelled_diarize_keeps_the_slot_until_its_thread_exits(client3: 
     attempt.cancel()
     with pytest.raises(asyncio.CancelledError):
         await attempt
-    # Assert: スレッドが走っている間は枠を持ち、Runner は分離を lease しない
+    # Assert: スレッドが走っている間は枠を持ち、Runner は分離を lease しない。キャンセルは見放しに数えない
     assert ctx3.diarize_slots.locked()
     assert "diarize_meeting" not in runner3.allowed_types()
+    assert ctx3.diarize_abandoned == 0
     # Act: スレッドが抜ける
     provider.gate.set()
     for _ in range(500):
