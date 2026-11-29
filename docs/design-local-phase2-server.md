@@ -3963,6 +3963,10 @@ _REL_YEAR_JA = (
     r"(?:再来年|来年|今年|去年)(?:の?(?:\d{1,2}月|度))?"
     r"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?"
 )
+# 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
+# 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
+# 時期・末の付いたもの（「来月上旬」「来週末」）は _MONTH_PERIOD_JA・_WEEK_END_JA が先に取る
+_REL_PERIOD_JA = r"(?:再来週|今週|来週|再来月|今月|来月|月末)"
 _DEADLINE_HINTS = re.compile(
     rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
     rf"{_REL_YEAR_JA}{_TIME_SUFFIX}|"
@@ -3971,7 +3975,8 @@ _DEADLINE_HINTS = re.compile(
     rf"{_MONTH_PERIOD_JA}{_TIME_SUFFIX}|"
     rf"{_WEEK_END_JA}{_TIME_SUFFIX}|"
     rf"{_REL_DAY_JA}{_TIME_SUFFIX}|"
-    r"今週|来週|再来週|今月|再来月|来月|月末|年内|初旬|上旬|中旬|下旬|"
+    rf"{_REL_PERIOD_JA}{_TIME_SUFFIX}|"
+    r"年内|初旬|上旬|中旬|下旬|"
     rf"{_EN_DEADLINE_ALTS})",
     re.IGNORECASE,
 )
@@ -3986,11 +3991,11 @@ _EN_DEADLINE_HINTS = re.compile(
 # 日付の後ろの英語の時刻（「11月20日5pm」の「5pm」）。_quote_hints が、日本語・数字の表現から英字を含むものを捨てるときに、
 # これだけは英字として数えない（日付と 1 つの表現なので、捨てると同じ日付・時刻の quote でも通らない）
 _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
-# 正規化前の quote（_spaced）で、日付・日本語の曜日・相対の月と日・相対の月の時期・週末・相対の日の後ろに付いた英語の時刻（「11/20 5pm」「金曜日の 5pm」「明日 5pm」）。
+# 正規化前の quote（_spaced）で、日付・日本語の曜日・相対の月と日・相対の月の時期・週末・相対の日・相対の年・相対の週と月の後ろに付いた英語の時刻（「11/20 5pm」「金曜日の 5pm」「明日 5pm」「来月 5pm」）。
 # 日本語・数字の表現を切り出す文字列（_hint_text）では日付と 1 つの表現（「11/20 5pm」）になるので、_quote_hints は英語の表現を切り出す前にこの時刻を
 # 落とす。落とさないと、同じ時刻が時刻だけの表現（「5pm」）としても数えられ、quote の「11/20 5pm」が deadline の「5pm」を裏付けてしまう。
 # 区切りは _spaced で空白 1 つになり、「の」は挟んでよい（_TIME_SUFFIX と同じ）。「at」を挟んだもの（「11/20 at 5pm」）は日付に付かない
-_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}) ?(?:の ?)?){_TIME_EN}")
+_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
 # 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
 # 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
 # 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
@@ -4107,8 +4112,9 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     英数字で始まる・終わる deadline は、quote の中でも英数字に挟まれない句全体として現れることを求める（_phrase_in）。
     期限の表現と、組にならない週・月・年・時間帯の修飾（「next week 5pm」「5pm next week」「next month 5pm」「friday afternoon」）を併せ持つ deadline は、表現のすべてに加えて
     deadline 全体が句として quote に現れることを求める（時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る）。
-    相対の月の時期・週末・相対の日・相対の年と時刻（「来月上旬午後5時」「来週末午後5時」「明日午後5時」「来年度末午後5時」）も 1 つの表現で、quote の「今月上旬午後5時」の時刻と別の句の「来月上旬」、
-    「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻では通らない。
+    相対の月の時期・週末・相対の日・相対の年・相対の週と月と時刻（「来月上旬午後5時」「来週末午後5時」「明日午後5時」「来年度末午後5時」「来月午後5時」）も 1 つの表現で、quote の「今月上旬午後5時」の時刻と別の句の「来月上旬」、
+    「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻、
+    「今月午後5時に確認し、来月に提出」の別の月の時刻では通らない。
     部分文字列で比べると、「next week」が「next weekend」の、「end of month」が「end of monthly」の先頭に当たる。
     quote は正規化前のもの（正規化は空白を落とし、語の境目が分からなくなる）。
 
@@ -8946,6 +8952,31 @@ def test_month_period_and_time_are_one_expression() -> None:
     # 月の時期に付いた英語の時刻は、時刻だけの deadline を裏付けない（日付に付いた時刻と同じ。_ATTACHED_TIME_EN）
     assert reasons_for("5pm", "鈴木さんが来月上旬 5pm に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来月上旬5pm", "鈴木さんが来月上旬 5pm に見積もりを出します") == []
+
+
+def test_relative_week_or_month_and_time_are_one_expression() -> None:
+    """「来月午後5時」は相対の月と時刻で 1 つの表現。quote の別の月・週に付いた時刻を寄せ集めても裏付けない（段 5）。"""
+    # Arrange
+    sid = "d9d9d9d9-4747-4000-8000-000000000047"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ組（「の」の有無は問わない）なら通る
+    assert reasons_for("来月午後5時", "鈴木さんが来月の午後5時までに見積もりを出します") == []
+    assert reasons_for("来週17時", "鈴木さんが来週17時に見積もりを出します") == []
+    # 別の月・週に付いた時刻と、時刻の無い「来月」「来週」を寄せ集めても通さない
+    assert reasons_for("来月午後5時", "鈴木さんが今月午後5時に確認し、来月に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来週午後5時", "鈴木さんが今週午後5時に確認し、来週に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 時刻の付いた quote は、時刻の付かない deadline を裏付けない（年・月の時期と同じ）
+    assert reasons_for("来月", "鈴木さんが来月午後5時に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月", "鈴木さんが来月に見積もりを出します") == []
+    # 相対の月に付いた英語の時刻は、時刻だけの deadline を裏付けない（_ATTACHED_TIME_EN）
+    assert reasons_for("5pm", "鈴木さんが来月 5pm に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月5pm", "鈴木さんが来月 5pm に見積もりを出します") == []
 
 
 def test_week_end_and_time_are_one_expression() -> None:
