@@ -4458,11 +4458,65 @@ def _assign_speakers(segments: list[Segment], turns: tuple[SpeakerTurn, ...]) ->
     return out
 
 
+def _max_weight_matching(weight: list[list[int]]) -> list[int]:
+    """重みの合計が最大になる 1 対 1 の対応（ハンガリアン法、O(n^3)）。weight は n×n で、行 i に対応する列を返す。
+
+    同じ入力には同じ対応を返す（決定的）。合計が最大の対応が複数あるときにどれを返すかは、この手順の進め方で決まる
+    """
+    n = len(weight)
+    inf = float("inf")
+    u: list[float] = [0.0] * (n + 1)
+    v: list[float] = [0.0] * (n + 1)
+    p = [0] * (n + 1)      # p[j]: 列 j に対応する行（1 始まり。0 は未対応）
+    way = [0] * (n + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv: list[float] = [inf] * (n + 1)
+        used = [False] * (n + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = p[j0], inf, 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                cur = -weight[i0 - 1][j - 1] - u[i0] - v[j]   # 重みの最大化を費用の最小化として解く
+                if cur < minv[j]:
+                    minv[j], way[j] = cur, j0
+                if minv[j] < delta:
+                    delta, j1 = minv[j], j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while j0 != 0:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+    row_to_col = [0] * n
+    for j in range(1, n + 1):
+        if p[j] != 0:
+            row_to_col[p[j] - 1] = j - 1
+    return row_to_col
+
+
 def _align_labels(segments: list[Segment], turns: tuple[SpeakerTurn, ...], taken: set[str]) -> tuple[SpeakerTurn, ...]:
     """作り直した分離のラベルを、前の分離で segments に付いたラベルへ付け替える（利用者が付けた名前と食い違わせない）。
 
-    分離をやり直すとラベル（S1, S2…）は振り直される。同じ source で時間が重なる長さの合計が大きい組から 1 対 1 で対応付ける。
-    対応の無いラベルは taken（segments と meeting_speakers のラベル）と重ならない新しいラベルにする。
+    分離をやり直すとラベル（S1, S2…）は振り直される。新しいラベルと前のラベルを 1 対 1 で対応付け、対応した組の
+    時間が重なる長さ（同じ source の区間どうしだけを数える）の合計が最大になる対応を選ぶ。重なりの大きい組から順に取る
+    貪欲法は使わない（1 組目が両方の相手を取り、合計が小さくなることがある）。ラベルは source ごとに振るので
+    （§2.2）、組は同じ source の中だけにでき、全体の最大は source ごとの最大と同じになる。
+    - 1 人が 2 つの新しいラベルに分かれた：重なりの合計が最大になる方だけが前のラベルを継ぎ、もう一方は新しいラベルになる
+    - 2 人が 1 つの新しいラベルにまとまった：そのラベルは合計が最大になる方の前のラベルを継ぐ。もう一方の前のラベルは、
+      新しい区間に使われないだけで、付いている segments と名前は変えない
+    - 前のラベルと重ならない新しいラベル、最大の対応で相手が残らなかった新しいラベルは、taken（segments と meeting_speakers の
+      ラベル）と前のラベルのどれとも重ならない新しいラベルにする。重なりが 0 の組は対応とみなさない
     """
     overlap: dict[tuple[str, str], int] = {}
     for s in segments:
@@ -4472,13 +4526,19 @@ def _align_labels(segments: list[Segment], turns: tuple[SpeakerTurn, ...], taken
             ov = min(s.end_ms, t.end_ms) - max(s.start_ms, t.start_ms)
             if t.source == s.source and ov > 0:
                 overlap[(t.label, s.speaker_id)] = overlap.get((t.label, s.speaker_id), 0) + ov
+    # 行と列を名前順に並べ、足りない側を重み 0 で埋めて正方にする（同じ入力に同じ対応を返す）
+    news = sorted({t.label for t in turns})
+    olds = sorted({old for _, old in overlap})
+    size = max(len(news), len(olds))
+    weight = [[overlap.get((news[i], olds[j]), 0) if i < len(news) and j < len(olds) else 0 for j in range(size)]
+              for i in range(size)]
     mapping: dict[str, str] = {}
     used: set[str] = set()
-    for (new, old), _ in sorted(overlap.items(), key=lambda kv: (-kv[1], kv[0])):
-        if new not in mapping and old not in used:
-            mapping[new] = old
-            used.add(old)
-    reserved = set(taken) | used
+    for i, j in enumerate(_max_weight_matching(weight)):
+        if i < len(news) and j < len(olds) and weight[i][j] > 0:
+            mapping[news[i]] = olds[j]
+            used.add(olds[j])
+    reserved = set(taken) | set(olds)
     n = 1
     for new in sorted({t.label for t in turns} - set(mapping)):
         while f"S{n}" in reserved:
@@ -5985,12 +6045,12 @@ from minutes_local.db import repo, repo_phase3
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job, Segment
 from minutes_local.diarization.fake_provider import FakeDiarizationProvider
-from minutes_local.diarization.provider import MAX_TIMELINE_MS, DiarizationRequest, DiarizationResult, assemble_timeline
+from minutes_local.diarization.provider import MAX_TIMELINE_MS, DiarizationRequest, DiarizationResult, SpeakerTurn, assemble_timeline
 from minutes_local.diarization.pyannote_provider import PyannoteDiarizationProvider
 from minutes_local.storage.files import parse_wav_header
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs import handlers as handlers_module
-from minutes_local.jobs.handlers import handle_diarize
+from minutes_local.jobs.handlers import _align_labels, handle_diarize
 from minutes_local.jobs.pipeline import on_diarize_finished, request_rerun_stt
 from minutes_local.jobs.retry import InvalidAudioError, JobTimeoutError, ModelMissingError
 from minutes_local.jobs.runner import JobRunner
@@ -6391,6 +6451,38 @@ async def test_manual_transcribe_of_skipped_chunk_gets_speakers_without_relabeli
     assert {s.speaker_id for s in recovered if s.start_ms >= 30000} == {"S3"}
     assert {(s.start_ms, s.speaker_id) for s in segs if s not in recovered} == before   # 前の segments の話者は変えない
     assert speakers == {"S1": None, "S2": "佐藤", "S3": None}
+
+
+def _labeled_segment(seg_id: str, start_ms: int, end_ms: int, speaker: str, source: str = "system") -> Segment:
+    return Segment(id=seg_id, meeting_id="m-1", chunk_id="c-1", source=source, segment_index=0, start_ms=start_ms, end_ms=end_ms,
+                   text="x", speaker_id=speaker, created_at=0)
+
+
+def test_align_labels_maximizes_total_overlap_instead_of_taking_the_largest_pair_first() -> None:
+    """作り直した分離のラベルは、重なりの合計が最大になる 1 対 1 の対応で前のラベルを継ぐ（最大の組を先に取る貪欲法ではない）。"""
+    # Arrange: A は S1 と 10 秒、S2 と 9 秒重なる。B は S1 とだけ 8 秒重なる。
+    # 貪欲法は A→S1 を取り、B は相手が無く新しいラベルになる（合計 10 秒）。最大は A→S2・B→S1（合計 17 秒）
+    segments = [_labeled_segment("s1", 0, 18000, "S1"), _labeled_segment("s2", 20000, 29000, "S2")]
+    turns = (SpeakerTurn("system", 0, 10000, "A", 1.0), SpeakerTurn("system", 20000, 29000, "A", 1.0),
+             SpeakerTurn("system", 10000, 18000, "B", 1.0))
+    # Act
+    aligned = _align_labels(segments, turns, {"S1", "S2"})
+    # Assert
+    assert [t.label for t in aligned] == ["S2", "S2", "S1"]
+
+
+def test_align_labels_handles_split_merged_and_unmatched_speakers() -> None:
+    """分かれた話者は重なりの大きい方だけが前のラベルを継ぎ、まとまった話者は 1 つだけ継ぎ、相手の無いラベルは新しいラベルになる。"""
+    # Arrange: mic の S1 は作り直しで A（6 秒）と B（4 秒）に分かれた。system の S2（5 秒）と S3（3 秒）は C にまとまった。
+    # D は前のどのラベルとも重ならない
+    segments = [_labeled_segment("m1", 0, 10000, "S1", source="mic"),
+                _labeled_segment("y1", 0, 5000, "S2"), _labeled_segment("y2", 5000, 8000, "S3")]
+    turns = (SpeakerTurn("mic", 0, 6000, "A", 1.0), SpeakerTurn("mic", 6000, 10000, "B", 1.0),
+             SpeakerTurn("system", 0, 8000, "C", 1.0), SpeakerTurn("system", 30000, 31000, "D", 1.0))
+    # Act
+    labels = [t.label for t in _align_labels(segments, turns, {"S1", "S2", "S3", "S4"})]
+    # Assert: A→S1、C→S2。B と D は taken・前のラベルと重ならない新しいラベル（S5・S6）。S3 は新しい区間に使われない
+    assert labels == ["S1", "S5", "S2", "S6"]
 
 
 async def _skipped_chunk_queued_for_manual_stt(client3: httpx.AsyncClient, ctx3: AppContext,
@@ -8528,6 +8620,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 話者ラベル割当・名前は利用者・LLM 入力の `[S1:名前]` | `test_diarize_assigns_labels_and_names_are_user_assigned` |
 | 話者分離の後に transcribe の再試行で segments を置き換えても話者を引き継ぐ（分離は再実行しない） | `test_transcribe_retry_after_diarize_keeps_speakers` |
 | 無音と判定した Chunk の手動 STT は分離を作り直し、拾い直した segments だけに話者を付ける（前の話者・名前付きのラベルは変えない） | `test_manual_transcribe_of_skipped_chunk_gets_speakers_without_relabeling` |
+| 作り直した分離のラベルは、重なりの合計が最大になる 1 対 1 の対応で前のラベルを継ぐ（貪欲法ではない）。分かれた話者は重なりの大きい方だけが継ぎ、まとまった話者は 1 つだけ継ぎ、相手の無いラベルは新しいラベルになる（`_align_labels`） | `test_align_labels_maximizes_total_overlap_instead_of_taking_the_largest_pair_first`・`test_align_labels_handles_split_merged_and_unmatched_speakers` |
 | 手動 STT の Chunk が分離の実行中に完了したら、実行中の分離を pending に戻して結果を捨てさせ、その Chunk を含めて分離し直してから merge する（§8 `on_transcribe_completed`・`repo_phase3.requeue_running_job`） | `test_manual_stt_finishing_during_diarize_reruns_the_diarize` |
 | 分離が手動 STT の Chunk より先に終わっても merge を作らず（`on_diarize_finished` は全 Chunk の終端を待つ）、Chunk の完了で分離を作り直す | `test_diarize_finishing_before_manual_stt_does_not_merge_early` |
 | merge の実行中（書き込みの後・完了の記録の前）に手動 STT の Chunk が初めて完了しても、結果を staged に置き、分離を作り直してから作り直した merge が話者付きで入れる（§21 `handle_transcribe`） | `test_manual_stt_committed_during_merge_rediarizes_then_remerges` |
