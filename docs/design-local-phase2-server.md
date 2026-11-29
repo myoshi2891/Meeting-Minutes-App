@@ -3869,7 +3869,7 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 置かないと「来月末」が「来月」と切り出され、quote の「来月上旬」が deadline の「来月末」を裏付けてしまう（_deadline_supported）。
 # 「再来月」「再来週」も、組（「再来月末」「再来週末」）と単独の両方を持つ。無いと「再」の位置で何も当たらず、次の「来」の位置で
 # 「来月末」が切り出され、quote の「再来月末」が deadline の「来月末」を裏付けてしまう（「再来週末」は「再来週」に縮む）。
-# 月・週と時期（末・上旬・中旬・下旬）の組は 1 つの表現として切り出す。別々に切り出すと、quote の別の日付の部品
+# 月・週と時期（末・初旬・上旬・中旬・下旬、月の「第N週」）の組は 1 つの表現として切り出す。別々に切り出すと、quote の別の日付の部品
 # （「今月上旬に確認し、来月下旬に提出」の「来月」と「上旬」）を寄せ集めて deadline の「来月上旬」を裏付けてしまう。
 # 組にした表現は、その部品だけの deadline（「上旬」）も裏付けない（どの月の上旬かを quote から言えないため。基本設計 §12.5 段 5）。
 # 組の間には「の」を挟んでよい（「来月の末」「来週の末」「今月の上旬」。_hint_key が落とすので「来月末」と同じ表現になる）。
@@ -3943,8 +3943,9 @@ _DATE_WEEKDAY_JA = rf"(?:の?(?:{_WEEKDAYS_JA})日?)?"
 _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 相対の月の時期（「来月上旬」「今月の末」）。後ろの時刻（「来月上旬午後5時」）も 1 つの表現にする（日付と同じ）。別々に切り出すと、quote の
 # 「今月上旬午後5時」の時刻と別の句の「来月上旬」を寄せ集めて deadline の「来月上旬午後5時」を裏付けてしまう
-# 「初旬」（「上旬」の言い換え）も時期に含める。外すと「来月初旬」が「来月」に縮み、quote の「来月中に」が裏付けてしまう
-_MONTH_PERIOD_JA = r"(?:再来月|今月|来月)の?(?:末|初旬|上旬|中旬|下旬)"
+# 「初旬」（「上旬」の言い換え）も時期に含める。外すと「来月初旬」が「来月」に縮み、quote の「来月中に」が裏付けてしまう。
+# 番号の付いた週（「来月第2週」）も時期に含める。外すと「来月」に縮み、quote の「来月第3週」が裏付けてしまう（数字は normalize が半角にそろえる）
+_MONTH_PERIOD_JA = r"(?:再来月|今月|来月)の?(?:末|初旬|上旬|中旬|下旬|第\d{1,2}週)"
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
 _WEEK_END_JA = r"(?:(?:再来週|今週|来週)の?末|週末)"
 # 相対の日（「明日」「明後日」）も同じ。後ろの時刻（「明日午後5時」）と 1 つの表現にする。別々に切り出すと、quote の「明日確認し、
@@ -8861,6 +8862,27 @@ def test_month_period_shojun_is_one_expression() -> None:
     assert reasons_for("来月初旬", "鈴木さんが来月上旬に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来月初旬", "鈴木さんが今月初旬に確認し、来月に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来年11月初旬", "鈴木さんが来年11月中に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_month_numbered_week_is_one_expression() -> None:
+    """「第N週」も月の時期。「来月第2週」は 1 つの表現で、quote の「来月第3週」「来月中に」「今月第2週」は裏付けない（段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000047"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ月の同じ週なら（「の」・全角数字・時刻付きも）通る
+    assert reasons_for("来月第2週", "鈴木さんが来月第2週に見積もりを出します") == []
+    assert reasons_for("来月の第2週", "鈴木さんが来月第２週に見積もりを出します") == []
+    assert reasons_for("来月第2週午後5時", "鈴木さんが来月第2週の午後5時までに見積もりを出します") == []
+    # 同じ月の別の週・月だけ・別の月の同じ週では通さない
+    assert reasons_for("来月第2週", "鈴木さんが来月第3週に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月第2週", "鈴木さんが来月中に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月第2週", "鈴木さんが今月第2週に確認し、来月に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
 def test_deadline_is_not_assembled_from_parts_of_other_dates() -> None:

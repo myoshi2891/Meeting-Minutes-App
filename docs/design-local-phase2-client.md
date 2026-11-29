@@ -3007,23 +3007,31 @@ export class NotesStore {
       }
       if (!removed) return "kept";
       // 消す判定（matches）の後・トランザクションの完了の通知までの間にも編集は入る。その編集の書き込みはこのタブの下書きを
-      // 上書きするので、今の内容が取り込んだ内容でなければ項目を戻す。書き込みは待たせているので、下書きにはまだ取り込んだ内容がある
-      const restoreIfReplaced = async (): Promise<boolean> => {
-        if (this.holdsImported(entry.draft)) return false;
-        try {
-          await this.restoreHeld(entry);
-        } catch (error) {
+      // 上書きするので、今の内容が取り込んだ内容でなければ項目を戻す。書き込みは待たせているので、下書きにはまだ取り込んだ内容がある。
+      // 確かめるのは同期的に行い、置き換わっていなければ await せずに戻る。await を挟むと、確かめた後・書き込みを放す（finally）前に
+      // マイクロタスクの編集が入り、戻さないまま待たせていた書き込みが取り込んだ内容を上書きする
+      const restoreIfReplaced = (): Promise<void> | null => {
+        if (this.holdsImported(entry.draft)) return null;
+        return this.restoreHeld(entry).catch((error: unknown) => {
           // 戻せなかった。取り込んだ内容はこのタブの下書きに残っている。次の書き込みが上書きする前に戻し直す（writeDraft の run）
           this.pendingRestore = entry;
           this.reportError(error);
-        }
-        return true;
+        });
       };
-      if (await restoreIfReplaced()) return "kept";
+      const restoringAfterCommit = restoreIfReplaced();
+      if (restoringAfterCommit !== null) {
+        await restoringAfterCommit;
+        return "kept";
+      }
       this.set({ heldDrafts: this.state.heldDrafts.filter((h) => h.tabId !== entry.tabId) });
       // 一覧の更新を知らせた onChange の中の編集（setDraft）も、待たせている書き込みがこのタブの下書き（取り込んだ内容）を上書きする。
-      // 書き込みを放す（finally）前に確かめ直し、置き換わっていれば項目を戻す（一覧にも戻す。restoreHeld）
-      if (await restoreIfReplaced()) return "kept";
+      // 書き込みを放す（finally）前に確かめ直し、置き換わっていれば項目を戻す（一覧にも戻す。restoreHeld）。置き換わっていなければ
+      // 確かめてから finally で放すまで await しないので、その間に編集は入らない
+      const restoringAfterNotify = restoreIfReplaced();
+      if (restoringAfterNotify !== null) {
+        await restoringAfterNotify;
+        return "kept";
+      }
       return "removed";
     } finally {
       this.heldSettling.delete(settling);
