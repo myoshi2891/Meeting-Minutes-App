@@ -141,7 +141,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 
 確定事項：
 
-* 既定は Phase 1〜2 と同じ `127.0.0.1` 単一利用者。`serve --bind 0.0.0.0 --tls` を明示したときだけ LAN モード。`--tls` なしの非 loopback bind は拒否する（トークンが平文で LAN を流れるため）
+* 既定は Phase 1〜2 と同じ `127.0.0.1` 単一利用者。`serve --bind 0.0.0.0 --tls` を明示したときだけ LAN モード。`--tls` なしの `127.0.0.1` 以外への bind は拒否する（`localhost`・`::1` を含む。Phase 2 と同じ。トークンが平文で LAN を流れるため）
 * TLS：`doctor --init-tls --host <hostname or IP>` で自己署名証明書（`cryptography`、extras `lan`）。ブラウザは初回に証明書の受け入れが必要（断定しない事項 §3）
 * 認証：`users` テーブル（`id`, `name`, `token_hash`, `created_at`）。`minutes-local user add <name>` がトークンを 1 回だけ表示する（同名は拒否）。`user remove <id>` で失効させる（トークンを漏らした・利用者が抜けた。会議と録音は消さない）。`user list` で一覧。`users` が空なら従来の `token` ファイルで `local` ユーザーとして動作（後方互換）。DB をバックアップから復元すると（§2.4）`users` もその時点に戻り、バックアップの後に `user remove` で失効させた利用者のトークンがまた通る。運用者は復元の後に `user list` で確かめ、失効させたままにすべき利用者を `user remove` でもう一度消す（serve は復元の警告でこれを促す）
 * 単一利用者と複数利用者の切り替えは**起動時に決まる**（`AppContext.multi_user`）。最初の利用者を追加した後・最後の利用者を削除した後は、サーバーの再起動で反映する。複数利用者の間の追加・削除は再起動なしで効く（トークンは要求ごとに `users` を引く）。複数利用者に切り替えると `token` ファイルは使えなくなり、それまでに録音した会議（所有者 `local`）は誰からも見えなくなる（利用者を全員削除して単一利用者に戻すと見える）。既存の会議を特定の利用者へ引き継ぐ手段は本書の範囲外（§3）
@@ -2318,15 +2318,19 @@ class FlacCodec:
         # 読むフレーム数を上限 + 1 で止める（ヘッダのフレーム数は壊れていると信じられない。-1 は全量）
         frames = -1 if max_samples is None else max_samples + 1
         try:
-            audio, sr = sf.read(io.BytesIO(data), frames=frames, dtype="int16")
+            with sf.SoundFile(io.BytesIO(data)) as f:
+                # チャンネル数とサンプルレートは復号の前に見る。復号はフレーム数 × チャンネル数を確保するので、多チャンネルのファイルを
+                # 読んでから先頭のチャンネルだけを使うと、上限（max_samples・max_encoded_bytes はモノラル前提）の何倍も確保してしまう。
+                # 書くのはモノラルだけ（encode）なので、それ以外は壊れたファイルとして断る
+                if f.channels != 1:
+                    raise ValueError(f"unexpected channel count {f.channels}")
+                if f.samplerate != 16000:
+                    raise ValueError(f"unexpected sample rate {f.samplerate}")
+                audio = f.read(frames=frames, dtype="int16")
         except RuntimeError as e:
             # 壊れたファイルの libsndfile の例外（RuntimeError 系）を、AudioCodec.decode の約束どおり ValueError にそろえる。
             # read_pcm はこれを InvalidWavError に変えるので、呼び出し側（修復判定・STT）は 1 種類の例外だけを扱えばよい
             raise ValueError(f"flac decode failed: {e}") from e
-        if sr != 16000:
-            raise ValueError(f"unexpected sample rate {sr}")
-        if audio.ndim > 1:
-            audio = audio[:, 0]
         return np.asarray(audio, dtype=np.int16).tobytes()
 
 
@@ -5090,7 +5094,9 @@ from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context,
 from .config import Settings, settings_from_env
 from .storage.backup import Recovery
 
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
+# TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
+# localhost は名前の解決（hosts の書き換え）で loopback 以外に向きうる。::1 は Phase 2 が拒否しており、Phase 3 で TLS なしに広げない
+LOOPBACK = ("127.0.0.1",)
 
 
 def _warn_recovery(recovery: Recovery | None) -> None:
@@ -5250,7 +5256,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     s = settings_from_env()
     lan = args.bind not in LOOPBACK
     if lan and not args.tls:
-        print("ERROR: non-loopback bind requires --tls (token would be sent in clear text). Run `doctor --init-tls` first.", file=sys.stderr)
+        print("ERROR: binding to anything other than 127.0.0.1 requires --tls (token would be sent in clear text). Run `doctor --init-tls` first.", file=sys.stderr)
         return 2
     if args.tls and not (s.tls_cert_path.exists() and s.tls_key_path.exists()):
         print(f"ERROR: TLS files not found under {s.tls_cert_path.parent}. Run `doctor --init-tls --host <hostname>`.", file=sys.stderr)
@@ -7372,6 +7378,27 @@ def test_flac_codec_roundtrip_is_bit_exact() -> None:
             codec.decode(broken)
 
 
+def test_flac_decode_rejects_non_mono_before_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """モノラル以外の FLAC は、復号（チャンネル数ぶんの確保）の前に ValueError で断る。上限はモノラル前提なので、読んでから先頭の
+    チャンネルだけを使うと上限の何倍も確保する（extras 未導入なら skip）。"""
+    sf = pytest.importorskip("soundfile")
+    import numpy as np
+    from minutes_local.storage.codec import FlacCodec
+    # Arrange: 8 チャンネルの FLAC。復号に進めば失敗するようにする
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros((1600, 8), dtype=np.int16), 16000, format="FLAC", subtype="PCM_16")
+    codec = FlacCodec()
+
+    def no_decode(*args: object, **kwargs: object) -> object:
+        raise AssertionError("must not decode a non-mono file")
+
+    monkeypatch.setattr(sf.SoundFile, "read", no_decode)
+    monkeypatch.setattr(sf, "read", no_decode)
+    # Act / Assert
+    with pytest.raises(ValueError, match="channel"):
+        codec.decode(buf.getvalue(), max_samples=1600)
+
+
 @pytest.mark.parametrize("kind", ["wav", "fake", "flac"])
 def test_read_pcm_rejects_audio_longer_than_limit_before_decoding_all(tmp_path: Path, kind: str) -> None:
     """max_samples を超える音声は、全量を PCM にする前に PcmTooLongError で断る（話者分離のタイムラインの上限。§11 _load_and_diarize）。
@@ -8207,6 +8234,33 @@ async def _two_users(ctx3: AppContext) -> tuple[tuple[str, str], tuple[str, str]
     return (a.id, ta), (b.id, tb)
 
 
+@pytest.mark.parametrize("multi_user", [False, True])
+async def test_every_protected_route_rejects_missing_and_invalid_token(ctx3: AppContext, multi_user: bool) -> None:
+    """/v1/ の全ルート（Phase 3 で足した live・speakers・users/me を含む）は、トークンなし・誤ったトークンで 401（AU-04）。
+    /v1/health と OPTIONS（preflight）は除く。単一利用者と複数利用者の両方で確かめる"""
+    # Arrange: create_app が載せる全ルータのルートを列挙する（足したルートを表に書き忘れても漏れない）。
+    # app.routes は FastAPI の版によって含めたルータを展開しないので、各ルータの routes を見る
+    from fastapi.routing import APIRoute
+    from minutes_local.api import routes_jobs, routes_meetings, routes_models, routes_phase1, routes_phase3, sse
+    from minutes_local.api.app import create_app
+    if multi_user:
+        await _two_users(ctx3)
+    app = create_app(ctx3, "right-token")
+    routes = [(m, r.path) for module in (routes_phase1, routes_meetings, routes_jobs, routes_models, routes_phase3, sse)
+              for r in module.router.routes if isinstance(r, APIRoute) and r.path.startswith("/v1/") and r.path != "/v1/health"
+              for m in sorted(r.methods - {"HEAD", "OPTIONS"})]
+    paths = {path for _, path in routes}
+    assert {"/v1/meetings/{meeting_id}/live", "/v1/meetings/{meeting_id}/speakers", "/v1/users/me"} <= paths
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as anon:
+        for method, path in routes:
+            url = path.replace("{", "").replace("}", "")   # パスの変数は名前をそのまま値にする（認証は経路の照合より前）
+            # Act
+            missing = await anon.request(method, url)
+            invalid = await anon.request(method, url, headers={"Authorization": "Bearer wrong-token"})
+            # Assert
+            assert (method, path, missing.status_code, invalid.status_code) == (method, path, 401, 401)
+
+
 async def test_users_are_isolated(ctx3: AppContext) -> None:
     (aid, ta), (bid, tb) = await _two_users(ctx3)
     ca, cb = await _client_for(ctx3, ta), await _client_for(ctx3, tb)
@@ -8254,9 +8308,19 @@ def test_generate_self_signed_certificate(tmp_path: Path) -> None:
     assert set(certificate_hostnames(cert)) == {"minutes.local", "192.168.1.10"}
 
 
-def test_serve_refuses_lan_bind_without_tls(capsys: pytest.CaptureFixture[str]) -> None:
-    from minutes_local.__main__ import main
-    assert main(["serve", "--bind", "0.0.0.0"]) == 2
+@pytest.mark.parametrize("bind", ["0.0.0.0", "localhost", "::1"])
+def test_serve_refuses_lan_bind_without_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                           bind: str) -> None:
+    """TLS なしで待ち受けてよいのは 127.0.0.1 だけ。localhost・::1 も --tls が要る（Phase 2 と同じ規則。基本設計 §4.4）。"""
+    # Arrange: ロックの取得で止める（拒否されずに進んでも、実際に待ち受けない）
+    from minutes_local import __main__ as cli
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(tmp_path))
+    locked: list[Path] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda data_dir: locked.append(data_dir))
+    # Act
+    code = cli.main(["serve", "--bind", bind])
+    # Assert: ロックも取らずに終わる
+    assert code == 2 and locked == []
     assert "requires --tls" in capsys.readouterr().err
     # 特定の非 loopback アドレス（IPv4・IPv6）とホスト名も、ロックとトークンに触る前に拒否することは、
     # Phase 2 の test_serve_refuses_non_loopback_bind_before_touching_anything（Phase 3 の _cmd_serve でも通る）が確かめる
