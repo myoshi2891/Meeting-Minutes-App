@@ -209,7 +209,7 @@ Content-Security-Policy:
 
 2. **アプリケーション側 allowlist（§17）**：`LocalSaver` は URL を組み立てる直前に `assertLocalHost(url)` を呼び、ホスト名が `127.0.0.1` / `localhost` / `[::1]` 以外なら例外を投げる。設定画面でサーバー URL を変更できる場合でも、この関数がゲートになる。`assertLocalHost()` が検証するのは最初の URL だけなので、`fetch` は `redirect: "error"` で送り（`LocalSaver` の PUT に加え、Finalizer の `GET /chunks`・`POST /finalize`、`BackendHealthMonitor` の `GET /health` も同じ）、リダイレクト応答に従って音声本文や `Authorization` を別ホストへ再送しない（`fetch` は `TypeError` で reject し、`NETWORK` として扱う）。CSP が何らかの理由で効かない配信経路（ローカルファイルから開いた場合など）への二重防御である。
 
-3. **常駐サーバー側**：`127.0.0.1` にのみ bind する。それ以外への bind は Phase 2 までは拒否し、Phase 3 で TLS とともに明示した場合だけ許可する（トークンと録音を平文で LAN に流さない）。サーバー自体が外部へ通信する経路（モデルの自動ダウンロード等）は Phase 2 の論点であり、本書では「モデルファイルは利用者が事前に配置する」前提に立つ（§25）。
+3. **常駐サーバー側**：`127.0.0.1` にのみ bind する。それ以外への bind（`localhost`・`::1` を含む。`localhost` は名前の解決で loopback 以外に向きうる）は Phase 2 までは拒否し、Phase 3 で TLS とともに明示した場合だけ許可する（トークンと録音を平文で LAN に流さない）。サーバー自体が外部へ通信する経路（モデルの自動ダウンロード等）は Phase 2 の論点であり、本書では「モデルファイルは利用者が事前に配置する」前提に立つ（§25）。
 
 ## 4.5 フォールバック ── File System Access API
 
