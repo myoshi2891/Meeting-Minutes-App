@@ -147,7 +147,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * 単一利用者と複数利用者の切り替えは**起動時に決まる**（`AppContext.multi_user`）。最初の利用者を追加した後・最後の利用者を削除した後は、サーバーの再起動で反映する。複数利用者の間の追加・削除は再起動なしで効く（トークンは要求ごとに `users` を引く）。複数利用者に切り替えると `token` ファイルは使えなくなり、それまでに録音した会議（所有者 `local`）は誰からも見えなくなる（利用者を全員削除して単一利用者に戻すと見える）。既存の会議を特定の利用者へ引き継ぐ手段は本書の範囲外（§3）
 * 所有者の居ない会議の復元：rebuild（§2.4）は所有者を `recordings/{userId}/` の階層で決めるので、DB をバックアップなしで作り直して `users` が空になると、複数利用者のときの会議（所有者は各利用者の ID）は残るが、サーバーは単一利用者（`local`）で動き、どのトークンからも見えない（404）。`user add` は新しい ID を振るので、同じ ID の利用者は作り直せない。付け替えの手段も設けない（上の項目と同じ。所有者を変えるコマンドは認可の境界を動かすので、別に設計する）。rebuild は `users` に行の無い所有者 ID（`local` を除く）を `RebuildReport.owners_without_user` に入れ、起動時の復旧の警告と `doctor --rebuild` の出力がその ID・見えないこと・取る手順を表示する（`_warn_unowned`）。手順は、サーバーを止め、まず今の DB を `{dataDir}` の直下で別名へ移して残し（例：`minutes.sqlite.before-restore-<epoch>`。WAL なので `minutes.sqlite-wal`・`minutes.sqlite-shm` があれば、同じ名前の後ろに `-wal`・`-shm` を付けて一緒に移す。コピーではなく移すのは、落ちた serve の WAL が `minutes.sqlite` の隣に残ったままだと、置いたバックアップを開いたときにその WAL が適用されて壊れるため。`backups/` の下に置くと世代管理や復元元の候補に、`tmp/` の下に置くと serve の起動で消され、`recordings/` の下は rebuild が走査する）、`{dataDir}/backups/` のうちその利用者を含むバックアップで DB を置き換え、`doctor --rebuild` でバックアップの後の会議を足すこと。rebuild が戻すのは録音から作れる会議と Chunk だけなので、選んだバックアップの後に作られたノートと要約（とバックアップの後の会議の文字起こしの結果。会議はもう一度文字起こしされる）は置き換えで失われる。置き換える前の状態に戻すときは、サーバーを止め、置き換えに使った `minutes.sqlite` と、あれば `minutes.sqlite-wal`・`minutes.sqlite-shm` を同じく `{dataDir}` の直下で別名へ移してから（例：`minutes.sqlite.replaced-<epoch>`。戻すファイルの隣に置き換え後の WAL が残ると、戻した DB を開いたときに適用されて壊れる）、移しておいた 3 つのファイルを元の名前に戻す（そのときは所有者の居ない会議もまた見えなくなる）。置き換えると、そのバックアップの後に `user remove` した利用者のトークンも戻るので、`user list` で確かめて消し直す。そのバックアップが無ければ会議は API から開けない（音声は `recordings/{userId}/` に残る）。`user remove` した利用者の会議も録音を消さないので同じく報告されるが、これは想定どおりで、戻さない（警告もそう書く）。既知の制限とする
 * 認可：認証ミドルウェアが `/v1/meetings/{id}/...` と `/v1/jobs/{id}/...` の所有者を照合し、他人の会議は `404`（存在を漏らさない）。`GET /v1/meetings` は自分の会議のみ
-* ファイル階層：`recordings/{userId}/{meetingId}/{source}/{seq}.wav`。マイグレーション 012 が既存の `recordings/{meetingId}/` を `recordings/local/{meetingId}/` へ移動し `local_path` を更新する。旧ディレクトリは新しい階層を作る前に `{dataDir}/.migrate-012/` へ退避してから統合する（会議 ID が `local` だと旧ディレクトリと新しい階層の親が重なるため）。移し終えたら `{dataDir}/.recordings-012` を置き（DB の外。消さない）、012 より前のバックアップを復元して 012 を当て直すときは、録音を動かさずに `local_path` だけを書き換える（録音の階層は移行済みで、`recordings/local/` は利用者の階層の親。退避すると他の会議の録音ごと入れ子にする）。Phase 3 は未実装で、印の無い移行済みの階層は無いので、印の無いときの判定は設けない
+* ファイル階層：`recordings/{userId}/{meetingId}/{source}/{seq}.wav`。マイグレーション 012 が既存の `recordings/{meetingId}/` を `recordings/local/{meetingId}/` へ移動し `local_path` を更新する。旧ディレクトリは新しい階層を作る前に `{dataDir}/.migrate-012/` へ退避してから統合する（会議 ID が `local` だと旧ディレクトリと新しい階層の親が重なるため）。移し終えたら `{dataDir}/.recordings-012` を置き（DB の外。消さない）、012 より前のバックアップを復元して 012 を当て直すときは、録音を動かさずに `local_path` だけを書き換える（録音の階層は移行済みで、`recordings/local/` は利用者の階層の親。退避すると他の会議の録音ごと入れ子にする）。復元した DB に行の無い会議の旧階層（バックアップより後に録音した会議）は、印の有無を問わずファイルの形（`recordings/D/{mic|system}/` の直下の連番の音声ファイル。移行後の階層ではそこに音声ファイルが来ない）で見つけ、その部分だけを移す。所有者は旧階層を書いた唯一の利用者 `local`（Phase 1・2 は利用者を作らず、どの会議も `local_user_id` の既定値 `local`）。残すと直後の rebuild が `recordings/{会議 ID}/{source}/` を利用者と会議として読む。Phase 3 は未実装で、印の無い移行済みの階層は無いので、印の無いときの判定は設けない
 * ジョブの公平性：`lease_job` を「利用者ごとの実行中ジョブ数が少ない利用者を優先」に変更（`ORDER BY running_per_user, priority, created_at`）。GPU は依然 1 台なので、同時実行数の上限は Phase 2 と同じ
 * CSP と origin：**API origin はページ origin と同一とする**（前提契約）。サーバーが `/` でアプリ自身を配信するので `connect-src 'self'` で吸収され変更不要、同一 origin なので CORS 設定も不要。LAN モードとは「ページ自体を LAN の https origin から開く」ことであり、loopback から開いたページが別ホストの API を叩く構成ではない。**別オリジン配信は対象外**で、ブラウザ側 `validateConnection()` がページ origin 以外を `NOT_PAGE_ORIGIN` で拒否して実装レベルでも強制する（クライアント側 §7.3）。将来対象化する場合は CSP `connect-src` への対象 origin 追加と、`Authorization` ヘッダを伴う preflight に対応した CORS 設定の両方が必要になる
 * インターネット公開・リバースプロキシ・OS ログイン連携は対象外
@@ -182,6 +182,7 @@ Phase 2 の `db/migrate.py` は変更せず、Phase 3 のマイグレーショ�
 """Phase 3 のマイグレーション（009〜012）。Phase 2 の migrate.py は変更しない。"""
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -276,6 +277,27 @@ MIGRATE_012_STAGING = ".migrate-012"
 # 録音の階層を移し終えた印（{dataDir} の直下。DB の外に置き、消さない）。012 より前のバックアップを復元して 012 を当て直すとき
 # （storage/backup.usable_backup は古い版も通す）、復元した DB は移行前の local_path を持つが、録音はもう移行後の階層にある
 MIGRATE_012_DONE = ".recordings-012"
+# DB に行の無い旧階層の会議の所有者。旧階層（recordings/{meetingId}/）を書くのは Phase 1・2 だけで、Phase 2 は利用者を作らない
+# （どの会議も local_user_id の既定値 'local'。Phase 2 §7）。所有者の方針を新たに決めるのではなく、旧階層を書いた唯一の利用者に戻す
+LEGACY_OWNER = "local"
+_LEGACY_SOURCES = ("mic", "system")
+_CHUNK_FILE = re.compile(r"\d{6}\.(?:wav|flac)")
+
+
+def _legacy_parts(meeting_dir: Path) -> list[Path]:
+    """recordings/D が旧階層の会議なら、その旧階層の部分（source のディレクトリと meeting.json）。旧階層でなければ空。
+
+    旧階層は recordings/{meetingId}/{source}/{seq}.wav、移行後は recordings/{userId}/{meetingId}/{source}/{seq}.wav。移行後の
+    recordings/{userId}/{会議 ID}/ の直下には Chunk のファイルが無い（会議 ID が mic・system でも source のディレクトリを挟む）ので、
+    recordings/D/{mic|system}/ の直下に Chunk のファイル（6 桁の連番）があれば D は旧階層の会議と決まる。DB の行もマーカーも見ない。
+    D は移行後の利用者のディレクトリを兼ねうる（会議 ID "local"）ので、D ごとではなく旧階層の部分だけを返す。
+    Chunk の無い旧階層の会議（meeting.json だけ）は見分けられないので対象外（rebuild も Chunk の無い会議を作らない）"""
+    sources = [meeting_dir / name for name in _LEGACY_SOURCES if (meeting_dir / name).is_dir()
+               and any(p.is_file() and _CHUNK_FILE.fullmatch(p.name) for p in (meeting_dir / name).iterdir())]
+    if not sources:
+        return []
+    snapshot = meeting_dir / "meeting.json"
+    return sources + ([snapshot] if snapshot.is_file() else [])
 
 
 def _merge_tree(src: Path, dst: Path) -> None:
@@ -301,7 +323,10 @@ def _migrate_012_move_recordings(conn: sqlite3.Connection, data_dir: Path) -> in
     移し終えたら、記録のコミットより前に {dataDir}/.recordings-012 を置く（MIGRATE_012_DONE）。それがあれば録音の階層は移行済みなので、
     退避を飛ばし、local_path だけを書き換える（012 より前のバックアップを復元した DB）。recordings/{会議 ID} は移行後の階層では
     利用者のディレクトリでありうる（会議 ID "local"）ので、旧ディレクトリとして退避しない。退避済みの分（.staged の後に落ちた再実行）は
-    印より前に統合し終えているが、残っていれば統合する
+    印より前に統合し終えているが、残っていれば統合する。
+    DB に行の無い旧階層の会議（DB を復元したバックアップより後に録音した会議）も、印の有無を問わず毎回ファイルの形で見つけて
+    （_legacy_parts）その部分だけを退避し、統合する。所有者は DB に行があればその local_user_id、無ければ LEGACY_OWNER。
+    残すと、直後の rebuild（§18）が recordings/{会議 ID}/{source}/ を利用者と会議として読み、別の会議を作ってしまう
     """
     staging = data_dir / MIGRATE_012_STAGING
     staged = staging / ".staged"
@@ -315,10 +340,20 @@ def _migrate_012_move_recordings(conn: sqlite3.Connection, data_dir: Path) -> in
             if old_dir.is_dir() and not (staging / m["id"]).exists():
                 shutil.move(str(old_dir), str(staging / m["id"]))
         staged.touch()
-    for m in meetings:
-        src = staging / m["id"]
-        if src.is_dir():
-            _merge_tree(src, recordings / m["local_user_id"] / m["id"])
+    # DB に行の無い旧階層の会議と、印の後に残った旧階層の部分。ファイルの形だけで見分けるので、どの状態の再実行でも同じ結果になる
+    if recordings.is_dir():
+        for meeting_dir in sorted(p for p in recordings.iterdir() if p.is_dir()):
+            for part in _legacy_parts(meeting_dir):
+                target = staging / meeting_dir.name / part.name
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(part), str(target))
+            if meeting_dir.is_dir() and not any(meeting_dir.iterdir()):
+                meeting_dir.rmdir()
+    owners = {m["id"]: m["local_user_id"] for m in meetings}
+    if staging.is_dir():
+        for src in sorted(p for p in staging.iterdir() if p.is_dir()):
+            _merge_tree(src, recordings / owners.get(src.name, LEGACY_OWNER) / src.name)
     # 記録のコミットより前に置く。コミットの前に落ちた再実行も、移し終えた階層を旧ディレクトリと取り違えない
     data_dir.mkdir(parents=True, exist_ok=True)
     done.touch()
@@ -5644,12 +5679,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from minutes_local.db import repo
 from minutes_local.db.connection import Database, now_ms
 from minutes_local.db.migrate import current_version, migrate
 from minutes_local.db.migrations_phase3 import apply_phase3
 from minutes_local.db.models import AudioChunk, Meeting
 from minutes_local.storage.files import build_wav
+from minutes_local.storage.rebuild import rebuild
 from tests.conftest import sine_pcm
 
 
@@ -5753,6 +5791,48 @@ def test_apply_phase3_on_restored_pre_012_backup_keeps_migrated_recordings(tmp_p
     assert not (data_dir / "recordings/local/local/local").exists()
     assert not (data_dir / ".migrate-012").exists()
     restored.close()
+
+
+@pytest.mark.parametrize("migrated_before", [False, True])
+def test_apply_phase3_recovers_legacy_recording_missing_from_restored_db(tmp_path: Path, migrated_before: bool) -> None:
+    """012 より前のバックアップ（会議 b の行が無い）を復元して 012 を当てても、旧階層に残る b の録音を移行後の階層へ移し、
+    rebuild が b を所有者 local の会議として作り直す。012 の印（.recordings-012）が既にあっても同じ。"""
+    # Arrange: DB には会議 a だけ。b の録音は旧階層 recordings/b/ にある。印ありのときは a は移行後の階層にある
+    data_dir = tmp_path / "data"
+    db = Database(data_dir / "minutes.sqlite")
+    migrate(db)
+    t = now_ms()
+    a_rel = "recordings/a/mic/000000.wav"
+    with db.write_sync() as conn:
+        repo.insert_meeting(conn, Meeting(id="a", title="t", status="completed", session_start_epoch_ms=0, native_sample_rate=48000,
+                                          consent_confirmed_at=1, created_at=t, updated_at=t))
+        repo.upsert_chunk(conn, AudioChunk(id="c-a", meeting_id="a", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                                           duration_ms=1000, sample_count=16000, local_path=a_rel, size_bytes=1, sha256="x", created_at=t))
+    a_file = data_dir / ("recordings/local/a/mic/000000.wav" if migrated_before else a_rel)
+    a_file.parent.mkdir(parents=True)
+    a_file.write_bytes(build_wav(sine_pcm(1)))
+    (data_dir / "recordings/b/mic").mkdir(parents=True)
+    (data_dir / "recordings/b/mic/000000.wav").write_bytes(build_wav(sine_pcm(1)))
+    (data_dir / "recordings/b/meeting.json").write_text("{}", encoding="utf-8")
+    if migrated_before:
+        (data_dir / ".recordings-012").touch()
+    # Act
+    apply_phase3(db, data_dir)
+    with db.write_sync() as conn:
+        rebuild(conn, data_dir, None)
+    # Assert: b は移行後の階層へ移り、旧階層は残らない。rebuild は b を local の会議として作り、旧階層を別の会議と読まない
+    assert (data_dir / "recordings/local/b/mic/000000.wav").is_file()
+    assert (data_dir / "recordings/local/b/meeting.json").is_file()
+    assert not (data_dir / "recordings/b").exists()
+    with db.read() as conn:
+        b = repo.get_meeting(conn, "b")
+        assert b is not None and b.local_user_id == "local"
+        chunk = repo.get_chunk_by_key(conn, "b", "mic", 0)
+        assert chunk is not None and chunk.local_path == "recordings/local/b/mic/000000.wav"
+        assert repo.get_meeting(conn, "mic") is None
+        assert repo.get_chunk(conn, "c-a").local_path == "recordings/local/a/mic/000000.wav"
+    assert not (data_dir / ".migrate-012").exists()
+    db.close()
 ```
 
 ## 23.3 Live STT
