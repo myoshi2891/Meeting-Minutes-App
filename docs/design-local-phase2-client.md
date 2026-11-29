@@ -2680,9 +2680,11 @@ export class NotesStore {
    * importHeldDraft が退避先の項目を消して確かめ直し、必要なら戻すまでの間（consumeHeld の呼び出しから restoreHeld の決着まで）。
    * 間に並んだ下書きの書き込みは、これが決着するまで書き始めない（writeDraft の run）。IndexedDB は先に作ったトランザクションから
    * 順に流すので、待たずに書き込みのトランザクションを作ると、項目を消した後・戻す前にこのタブの下書き（取り込んだ内容）を上書きし、
-   * 戻すのが失敗すると取り込んだ内容は IndexedDB のどこにも残らない
+   * 戻すのが失敗すると取り込んだ内容は IndexedDB のどこにも残らない。
+   * 取り込みは重なりうる（同じ内容の別の項目・続けて押した取り込み）ので、決着していない取り込みをすべて持ち、書き込みは全部の決着を待つ。
+   * 1 つだけを持つと、後から始めた取り込みが先に決着した時点で、前の取り込みが消して戻す前の書き込みを通してしまう
    */
-  private heldSettling: Promise<void> | null = null;
+  private readonly heldSettling = new Set<Promise<void>>();
   /**
    * importHeldDraft が退避先へ戻せなかった項目（戻せていれば null）。取り込んだ内容は、まだこのタブの下書き（IndexedDB）に残っている。
    * 次の下書きの書き込みは、上書きする前に戻し直し、戻せなければ書かずに失敗として扱う（取り込んだ内容を下書きに残す）。
@@ -2952,7 +2954,8 @@ export class NotesStore {
    * 取り込んだ下書きの版と違えば）消さない。下書きは後の編集で上書きされている。consumeHeld のトランザクションを待つ間の編集も
    * 同じく見る（消す判定 matches の中で確かめ直す。holdsImported）。判定の後・トランザクションの完了までに入った編集は判定で
    * 止められないので、完了の後にもう一度確かめ、取り込んだ内容がもう今の内容でなければ項目を退避先へ戻す（restoreHeld）。
-   * その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（heldSettling）。戻せなかったときは、取り込んだ内容が
+   * 項目を一覧から除いた通知（onChange）の中の編集も同じで、通知の後にもう一度確かめる。
+   * その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（heldSettling。重なった取り込みはすべての決着を待つ）。戻せなかったときは、取り込んだ内容が
    * このタブの下書きに残ったまま、次の書き込みが上書きする前に戻し直す（pendingRestore。戻せなければその書き込みは失敗として書かない）。
    * 要約の版（lastAppliedSummaryVersion）は、取り込んだ下書きが持つ版を引き継ぐ（その内容が反映した版）。
    * 今の内容に未送信の編集（hasUnsentEdits）があれば、replaceUnsent を付けない呼び出しは何も変えずに "unsent" を返す。
@@ -2982,7 +2985,7 @@ export class NotesStore {
     const settling = new Promise<void>((resolve) => {
       settle = resolve;
     });
-    this.heldSettling = settling;
+    this.heldSettling.add(settling);
     try {
       let removed: boolean;
       try {
@@ -3005,7 +3008,8 @@ export class NotesStore {
       if (!removed) return "kept";
       // 消す判定（matches）の後・トランザクションの完了の通知までの間にも編集は入る。その編集の書き込みはこのタブの下書きを
       // 上書きするので、今の内容が取り込んだ内容でなければ項目を戻す。書き込みは待たせているので、下書きにはまだ取り込んだ内容がある
-      if (!this.holdsImported(entry.draft)) {
+      const restoreIfReplaced = async (): Promise<boolean> => {
+        if (this.holdsImported(entry.draft)) return false;
         try {
           await this.restoreHeld(entry);
         } catch (error) {
@@ -3013,12 +3017,16 @@ export class NotesStore {
           this.pendingRestore = entry;
           this.reportError(error);
         }
-        return "kept";
-      }
+        return true;
+      };
+      if (await restoreIfReplaced()) return "kept";
       this.set({ heldDrafts: this.state.heldDrafts.filter((h) => h.tabId !== entry.tabId) });
+      // 一覧の更新を知らせた onChange の中の編集（setDraft）も、待たせている書き込みがこのタブの下書き（取り込んだ内容）を上書きする。
+      // 書き込みを放す（finally）前に確かめ直し、置き換わっていれば項目を戻す（一覧にも戻す。restoreHeld）
+      if (await restoreIfReplaced()) return "kept";
       return "removed";
     } finally {
-      if (this.heldSettling === settling) this.heldSettling = null;
+      this.heldSettling.delete(settling);
       settle();
     }
   }
@@ -3138,7 +3146,9 @@ export class NotesStore {
     // 待っている間に足された書き込み（acceptServer など）も待つ。1 回の await だと、その時点の末尾までしか待たない
     // 取り込みの項目を消して戻すまでの決着（heldSettling）も待つ。待たずに返すと、新しいインスタンスの load() が、消えて戻っていない
     // 退避先を読み、戻せなかった項目（pendingRestore）も引き継げない。disposed の後に新しい決着待ちは始まらない（importHeldDraft）
-    while (this.pendingDraftWrites > 0 || this.heldSettling !== null) await (this.heldSettling ?? this.draftWrites);
+    while (this.pendingDraftWrites > 0 || this.heldSettling.size > 0) {
+      await (this.heldSettling.size > 0 ? Promise.all(this.heldSettling) : this.draftWrites);
+    }
     const carry: Draft | null = this.editedWhileDisposing
       ? { json: this.state.json, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false }
       : this.unwrittenDraft;
@@ -3190,8 +3200,8 @@ export class NotesStore {
         return false;
       }
       // 取り込みの項目を消して確かめ直している間（importHeldDraft）に並んだ書き込みは、それが決着してから書き始める。
-      // 待たなければ同期的に書き始める（heldSettling が null なら await しない）
-      while (this.heldSettling !== null) await this.heldSettling;
+      // 重なった取り込みはすべての決着を待つ。待つ間に始まった取り込みも待つ。待たなければ同期的に書き始める（空なら await しない）
+      while (this.heldSettling.size > 0) await Promise.all(this.heldSettling);
       try {
         // 戻せなかった取り込みの項目は、このタブの下書き（取り込んだ内容）を上書きする前に戻し直す。戻せなければ書かずに失敗として扱う
         // （下の catch。この下書きは unwrittenDraft に持ち、取り込んだ内容は下書きのキーに残る）
@@ -5844,6 +5854,89 @@ describe("NotesStore", () => {
     expect(result).toBe("kept");
     expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": newerB, "tab-B:1": fromB });
     expect(store.current.heldDrafts).toEqual([{ tabId: "tab-B:1", draft: fromB }]);
+  });
+
+  it("項目を一覧から除いた通知（onChange）の中で編集が内容を置き換えたら、消した項目を戻してから後の編集を書く", async () => {
+    // Arrange: 一覧から項目が消えた通知の中で、エディタが編集する。下書きの書き込みごとに、その時点の退避先を記録する
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    const writes: { json: unknown; held: unknown }[] = [];
+    let edited = false;
+    let store: NotesStore | null = null;
+    store = new NotesStore({
+      ...b.deps,
+      drafts: { ...b.deps.drafts, set: async (k, v, guard) => {
+        if (k === "notes:m") writes.push({ json: (v as { json?: unknown }).json, held: structuredClone(b.drafts.get("notes:m:held")) });
+        return b.deps.drafts.set(k, v, guard);
+      } },
+      onChange: (st) => {
+        b.deps.onChange(st);
+        if (!edited && st.heldDrafts.length === 0 && Array.isArray(st.json) && st.json[0] === "b") {
+          edited = true;
+          store?.setDraft(["edited in onChange"]);
+        }
+      },
+    }, "m");
+    await store.load();
+    // Act
+    const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    await store.dispose();
+    // Assert: 項目は戻り、一覧にも残る。後の編集の書き込みは、項目を戻した後に流れる
+    expect(edited).toBe(true);
+    expect(result).toBe("kept");
+    expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": fromB });
+    expect(store.current.heldDrafts).toEqual([{ tabId: "tab-B", draft: fromB }]);
+    expect(writes.find((w) => Array.isArray(w.json) && w.json[0] === "edited in onChange")?.held).toEqual({ "tab-B": fromB });
+  });
+
+  it("取り込みが重なっても、一方が先に決着しただけでは、もう一方が消して戻すまで後の編集を書かない", async () => {
+    // Arrange: 同じ内容の 2 つの項目（tab-B・tab-C）を続けて取り込む。決着待ちは C が先に、B が後に始める
+    // （C の消す処理は B が決着待ちに入るまで待つ）。C の消す判定の直後に編集が入り、C の完了の通知を止めている間に B が決着する
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    const fromC = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 6, writer: "tab-C", writeId: "tab-C:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB, "tab-C": fromC });
+    const writes: { json: unknown; held: unknown }[] = [];
+    let startB: () => void = () => undefined;
+    const bMayStart = new Promise<void>((r) => (startB = r));
+    let finishC: () => void = () => undefined;
+    const cMayFinish = new Promise<void>((r) => (finishC = r));
+    let store: NotesStore | null = null;
+    store = new NotesStore({ ...b.deps, drafts: { ...b.deps.drafts,
+      set: async (k, v, guard) => {
+        if (k === "notes:m") writes.push({ json: (v as { json?: unknown }).json, held: structuredClone(b.drafts.get("notes:m:held")) });
+        return b.deps.drafts.set(k, v, guard);
+      },
+      consumeHeld: async (k, id, matches) => {
+        if (id === "tab-B") {
+          await bMayStart;
+          return b.deps.drafts.consumeHeld(k, id, matches);
+        }
+        for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+        const removed = await b.deps.drafts.consumeHeld(k, id, (current) => {
+          const ok = matches(current);
+          if (ok) store?.setDraft(["edited after the check"]);
+          return ok;
+        });
+        startB();
+        await cMayFinish;
+        return removed;
+      },
+    } }, "m");
+    await store.load();
+    // Act: B が決着してから C の完了を通知する
+    const first = store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    const second = store.importHeldDraft({ tabId: "tab-C", draft: fromC }, { replaceUnsent: true });
+    const firstResult = await first;
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    finishC();
+    const secondResult = await second;
+    await store.dispose();
+    // Assert: C は戻り、後の編集の書き込みは C を戻した後に流れる（B の決着の時点では書かない）
+    expect([firstResult, secondResult]).toEqual(["kept", "kept"]);
+    expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": fromB, "tab-C": fromC });
+    expect(writes.find((w) => Array.isArray(w.json) && w.json[0] === "edited after the check")?.held).toEqual({ "tab-B": fromB, "tab-C": fromC });
   });
 
   it("消した項目を戻せなければ、後の編集の書き込みは取り込んだ下書きを上書きせず、戻せた後に書く", async () => {

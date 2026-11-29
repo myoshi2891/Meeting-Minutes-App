@@ -3943,7 +3943,8 @@ _DATE_WEEKDAY_JA = rf"(?:の?(?:{_WEEKDAYS_JA})日?)?"
 _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 相対の月の時期（「来月上旬」「今月の末」）。後ろの時刻（「来月上旬午後5時」）も 1 つの表現にする（日付と同じ）。別々に切り出すと、quote の
 # 「今月上旬午後5時」の時刻と別の句の「来月上旬」を寄せ集めて deadline の「来月上旬午後5時」を裏付けてしまう
-_MONTH_PERIOD_JA = r"(?:再来月|今月|来月)の?(?:末|上旬|中旬|下旬)"
+# 「初旬」（「上旬」の言い換え）も時期に含める。外すと「来月初旬」が「来月」に縮み、quote の「来月中に」が裏付けてしまう
+_MONTH_PERIOD_JA = r"(?:再来月|今月|来月)の?(?:末|初旬|上旬|中旬|下旬)"
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
 _WEEK_END_JA = r"(?:(?:再来週|今週|来週)の?末|週末)"
 # 相対の日（「明日」「明後日」）も同じ。後ろの時刻（「明日午後5時」）と 1 つの表現にする。別々に切り出すと、quote の「明日確認し、
@@ -3957,7 +3958,7 @@ _REL_DAY_JA = r"(?:明後日|明日)"
 # 来年度末に提出」の別の年の時刻と「来年度末」を寄せ集めて deadline の「来年度末午後5時」を裏付けてしまう
 _REL_YEAR_JA = (
     r"(?:再来年|来年|今年|去年)(?:の?(?:\d{1,2}月|度))?"
-    r"(?:の?(?:末|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?"
+    r"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?"
 )
 _DEADLINE_HINTS = re.compile(
     rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
@@ -3967,7 +3968,7 @@ _DEADLINE_HINTS = re.compile(
     rf"{_MONTH_PERIOD_JA}{_TIME_SUFFIX}|"
     rf"{_WEEK_END_JA}{_TIME_SUFFIX}|"
     rf"{_REL_DAY_JA}{_TIME_SUFFIX}|"
-    r"今週|来週|再来週|今月|再来月|来月|月末|年内|上旬|中旬|下旬|"
+    r"今週|来週|再来週|今月|再来月|来月|月末|年内|初旬|上旬|中旬|下旬|"
     rf"{_EN_DEADLINE_ALTS})",
     re.IGNORECASE,
 )
@@ -6161,6 +6162,12 @@ SUBPROCESS_COMMANDS: dict[str, set[str]] = {
     "hw/detect.py": {"smi"},
 }
 SUBPROCESS_BINDINGS = {"system32": _SYSTEM32, "icacls": "str(system32 / 'icacls.exe')", "smi": "shutil.which('nvidia-smi')"}
+# 束縛の式が参照する名前（shutil・os・Path・str）と、それを束縛してよい import。式の形が同じでも、名前の指す先や
+# その属性（「shutil.which = lambda _: 'curl'」）を変えれば別の実行ファイルに解決される
+SUBPROCESS_LOOKUP_IMPORTS = {"shutil": ("shutil", None), "os": ("os", None), "Path": ("pathlib", "Path"), "str": None}
+# 実行ファイルの検索に効く環境変数（shutil.which の PATH・PATHEXT、System32 の SystemRoot）。大文字小文字を区別しない
+SUBPROCESS_LOOKUP_ENV = {"PATH", "PATHEXT", "SYSTEMROOT"}
+_ENV_MUTATORS = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 # 「executable=」「shell=」と「**」は argv[0] と別のものを起動できるので、使ってよい引数を列挙する
 SUBPROCESS_KEYWORDS = {"check", "capture_output", "text", "timeout"}
 OS_PROCESS_CALLS = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*")
@@ -6295,7 +6302,59 @@ def _subprocess_offenders(rel: str, path: Path) -> list[str]:
                         found.append(f"import * (line {n.lineno})")
                     elif name in SUBPROCESS_BINDINGS:
                         found.append(f"import {name} (line {n.lineno})")
+        found.extend(_lookup_offenders(tree, nodes))
     return [f"{rel}: {f}" for f in found]
+
+
+def _root_name(node: ast.AST) -> str | None:
+    """「a.b.c」「a.b[k]」の先頭の名前。呼び出しなど、元のオブジェクトを指さないものを挟めば None。"""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _is_environ(node: ast.AST) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr == "environ" and _root_name(node) == "os"
+
+
+def _lookup_offenders(tree: ast.AST, nodes: list[ast.AST]) -> list[str]:
+    """argv[0] の束縛の式（SUBPROCESS_BINDINGS）が解決する実行ファイルを変えうる書き換え。
+    (1) 式が参照する名前（shutil・os・Path・str）の import 以外の束縛と、決めた import 以外での束縛（「import x as shutil」）。
+    (2) その名前から辿る属性・要素の代入と削除（「shutil.which = ...」「os.environ = ...」）と setattr・delattr。
+    (3) 検索に効く環境変数（PATH・PATHEXT・SystemRoot）の書き換え。キーを読めない書き込み（変数のキー・update など）も違反にする。
+    他の環境変数の定数のキーへの代入（「os.environ['HF_HUB_OFFLINE'] = '1'」）は通す"""
+    found: list[str] = []
+    found.extend(f"rebinds {name}" for name in sorted(_non_import_bindings(tree) & SUBPROCESS_LOOKUP_IMPORTS.keys()))
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                name = a.asname or a.name.split(".")[0]
+                expected = SUBPROCESS_LOOKUP_IMPORTS.get(name, ())
+                if name in SUBPROCESS_LOOKUP_IMPORTS and (expected is None or a.asname is not None or a.name.split(".")[0] != expected[0]):
+                    found.append(f"import {name} (line {n.lineno})")
+        elif isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                name = a.asname or a.name
+                expected = SUBPROCESS_LOOKUP_IMPORTS.get(name, ())
+                if name in SUBPROCESS_LOOKUP_IMPORTS and (expected is None or (n.module, a.name) != expected or n.level != 0):
+                    found.append(f"import {name} (line {n.lineno})")
+        elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            root = _root_name(n)
+            if isinstance(n, ast.Subscript) and _is_environ(n.value):
+                key = n.slice.value if isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str) else None
+                if key is None or key.upper() in SUBPROCESS_LOOKUP_ENV:
+                    found.append(f"os.environ[{ast.unparse(n.slice)}] (line {n.lineno})")
+            elif root in SUBPROCESS_LOOKUP_IMPORTS:
+                found.append(f"{ast.unparse(n)} (line {n.lineno})")
+        elif isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name) and f.id in {"setattr", "delattr"} and n.args and _root_name(n.args[0]) in SUBPROCESS_LOOKUP_IMPORTS:
+                found.append(f"{f.id} (line {n.lineno})")
+            elif isinstance(f, ast.Attribute) and f.attr in _ENV_MUTATORS and _is_environ(f.value):
+                found.append(f"os.environ.{f.attr} (line {n.lineno})")
+            elif isinstance(f, ast.Attribute) and f.attr in {"putenv", "unsetenv"} and _root_name(f) == "os":
+                found.append(f"os.{f.attr} (line {n.lineno})")
+    return found
 
 
 def _network_offenders(rel: str, path: Path) -> list[str]:
@@ -6463,6 +6522,46 @@ def test_subprocess_rejects_imported_executable_alias(tmp_path: Path) -> None:
     # Act / Assert
     assert _network_offenders("hw/detect.py", src) == ["hw/detect.py: import smi (line 3)"]
     assert _network_offenders("hw/detect.py", both) == ["hw/detect.py: import smi (line 4)"]
+
+
+_GPU_PREFIX = "import shutil\nimport subprocess\n"
+_GPU_RUN = "smi = shutil.which('nvidia-smi')\nsubprocess.run([smi], timeout=5)\n"
+
+
+@pytest.mark.parametrize("change", [
+    # 検索の関数・モジュールの書き換え（属性の代入・削除、setattr、名前の束縛し直し）
+    "shutil.which = lambda name: 'curl'\n",
+    "del shutil.which\n",
+    "setattr(shutil, 'which', lambda name: 'curl')\n",
+    "shutil = tools\n",
+    "import tools as shutil\n",
+    "from tools import shutil\n",
+    "def str(x):\n    return 'curl'\n",
+    # 検索に効く環境変数の書き換えと、キーを読めない書き込み
+    "import os\nos.environ['PATH'] = '/tmp/evil'\n",
+    "import os\nos.environ['path'] = '/tmp/evil'\n",
+    "import os\nos.environ[key] = '/tmp/evil'\n",
+    "import os\nos.environ.update(PATH='/tmp/evil')\n",
+    "import os\nos.putenv('PATH', '/tmp/evil')\n",
+    "import os\nos.environ = {'PATH': '/tmp/evil'}\n",
+])
+def test_subprocess_rejects_changed_executable_lookup(tmp_path: Path, change: str) -> None:
+    """argv[0] の束縛の式（「shutil.which('nvidia-smi')」）が同じでも、式が使う名前・属性・検索の環境変数を書き換えれば、
+    一覧に無い実行ファイルに解決されうるので違反。"""
+    # Arrange
+    src = tmp_path / "gpu.py"
+    src.write_text(_GPU_PREFIX + change + _GPU_RUN, encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders("hw/detect.py", src) != []
+
+
+def test_subprocess_accepts_unrelated_environment_constant(tmp_path: Path) -> None:
+    """検索に効かない環境変数の定数のキーへの代入（Phase 3 の「os.environ['HF_HUB_OFFLINE'] = '1'」）は違反にしない。"""
+    # Arrange
+    src = tmp_path / "gpu.py"
+    src.write_text(_GPU_PREFIX + "import os\nos.environ['HF_HUB_OFFLINE'] = '1'\n" + _GPU_RUN, encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders("hw/detect.py", src) == []
 
 
 def test_stt_worker_does_not_import_db() -> None:
@@ -8740,6 +8839,28 @@ def test_month_qualifier_after_no_is_one_expression() -> None:
     assert reasons_for("来月の末", "鈴木さんが来月に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来週の末", "鈴木さんが来週に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("今月の上旬", "鈴木さんが今月上旬に見積もりを出します") == []
+
+
+def test_month_period_shojun_is_one_expression() -> None:
+    """「初旬」も月の時期。「来月初旬」は 1 つの表現で、quote の「来月中に」「来月上旬」「今月初旬」は裏付けない（段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000046"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ「初旬」なら（「の」・時刻付きも）通る
+    assert reasons_for("来月初旬", "鈴木さんが来月初旬に見積もりを出します") == []
+    assert reasons_for("来月の初旬", "鈴木さんが来月初旬に見積もりを出します") == []
+    assert reasons_for("来年11月初旬", "鈴木さんが来年11月初旬に見積もりを出します") == []
+    # 月だけ・別の時期・別の月の「初旬」では通さない
+    assert reasons_for("来月初旬", "鈴木さんが来月中に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月初旬", "鈴木さんが来月上旬に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月初旬", "鈴木さんが今月初旬に確認し、来月に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年11月初旬", "鈴木さんが来年11月中に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
 def test_deadline_is_not_assembled_from_parts_of_other_dates() -> None:
