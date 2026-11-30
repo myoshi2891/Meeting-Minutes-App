@@ -114,7 +114,7 @@ testpaths = ["tests"]
 | SQLite 書き込みは 1 接続 | `Database.write()` のみが `BEGIN IMMEDIATE` を発行。`asyncio.Lock` で直列化 | `grep -r "BEGIN" minutes_local/` が `db/connection.py` のみ |
 | ワーカーは DB を触らない | `stt/worker.py` は `minutes_local.db` を import しない。結果は dataclass で返す | import 検査テスト（§23.1） |
 | Provider 抽象 + Fake | STT / VAD / LLM は `Protocol` で定義し、実 Provider と Fake Provider を差し替え可能にする | テストは Fake のみ使う |
-| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py` で、起動するコマンドも `whoami.exe`・`icacls.exe`・`nvidia-smi` に限る。どちらも外へ接続しない） | import 検査テスト（§23.2） |
+| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py` で、起動するコマンドも `whoami.exe`・`icacls.exe`・`nvidia-smi` に限り、引数の文字列にネットワーク上の場所（UNC パス・URL）を書かない。どちらも外へ接続しない） | import 検査テスト（§23.2） |
 | 例外を握りつぶさない | ジョブハンドラの例外は `JobError` 階層に正規化して `processing_jobs.error_class` に記録。`except Exception: pass` を書かない | コードレビュー |
 | 早期リターン | 判定の入れ子を避ける | — |
 
@@ -3937,7 +3937,8 @@ _DATE = (
     r"(?:\d{4}|\d{2})/\d{1,2}/\d{1,2}" + _SLASH_DATE_END + r"|\d{1,2}/\d{1,2}/\d{4}" + _SLASH_DATE_END +
     r"|\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})"
 )
-_DAY_JA = rf"(?:(?:再来週|今週|来週)の?)?(?:{_WEEKDAYS_JA})日?"
+# 週の修飾には「翌週」も含める。外すと「翌週金曜」が「金曜」に縮み、quote の「金曜」だけで裏付けてしまう
+_DAY_JA = rf"(?:(?:再来週|今週|来週|翌週)の?)?(?:{_WEEKDAYS_JA})日?"
 # 日付の後ろの曜日（「11月20日金曜」「11月20日の金曜日」）も日付と 1 つの表現にする（時刻と同じ。後ろの時刻もさらに付けてよい）。
 # 別々に切り出すと、quote の「11月20日に確認し、金曜に提出」の別の句の日付と曜日を寄せ集めて deadline の「11月20日金曜」を裏付けてしまう。
 # 相対の月と日（「来月20日金曜」）の後ろの曜日も同じ
@@ -3962,17 +3963,23 @@ _REL_DAY_JA = r"(?:明後日|明日)"
 # 後ろの時刻（「来年度末午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。別々に切り出すと、quote の「今年度末午後5時に確認し、
 # 来年度末に提出」の別の年の時刻と「来年度末」を寄せ集めて deadline の「来年度末午後5時」を裏付けてしまう
 # 月の後ろの番号の付いた週（「来年11月第2週」「来年11月の第2週金曜」）も 1 つの表現にする（相対の月の時期と同じ）。外すと「来年11月」に縮み、
-# quote の「来年11月第3週」が裏付けてしまう
+# quote の「来年11月第3週」が裏付けてしまう。月の無い週（「来年第2週金曜」）も同じ（外すと「来年」と「金曜」に分かれ、quote の「来年」と別の句の「金曜」で通る）
 _REL_YEAR_JA = (
-    rf"(?:再来年|来年|今年|去年)(?:の?\d{{1,2}}月の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
+    rf"(?:再来年|来年|今年|去年)(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
     r"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?)"
 )
 # 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
 # 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
 # 時期・末の付いたもの（「来月上旬」「来週末」）は _MONTH_PERIOD_JA・_WEEK_END_JA が先に取る
 _REL_PERIOD_JA = r"(?:再来週|今週|来週|再来月|今月|来月|月末)"
+# 絶対の年・月の番号の付いた週（「2027年11月第2週金曜」「11月第2週の金曜日」「第2週金曜」）。年・月・週と後ろの曜日を 1 つの表現にする。
+# 切り出さないと「金曜」だけに縮み、quote の「金曜」や「2026年11月第3週金曜」が裏付けてしまう。相対の年・月の付いたもの（「来年11月第2週」
+# 「来月第2週」）は _REL_YEAR_JA・_MONTH_PERIOD_JA が先に取る
+_NUM_WEEK_JA = (
+    rf"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{{1,2}}|元)年|\d{{1,4}}年)の?)?(?:\d{{1,2}}月の?)?第\d{{1,2}}週{_DATE_WEEKDAY_JA}"
+)
 _DEADLINE_HINTS = re.compile(
-    rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
+    rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_NUM_WEEK_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
     rf"{_REL_YEAR_JA}{_TIME_SUFFIX}|"
     rf"{_DAY_JA}{_TIME_SUFFIX}|"
     rf"{_MONTH_DAY_JA}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|"
@@ -3999,7 +4006,7 @@ _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
 # 日本語・数字の表現を切り出す文字列（_hint_text）では日付と 1 つの表現（「11/20 5pm」）になるので、_quote_hints は英語の表現を切り出す前にこの時刻を
 # 落とす。落とさないと、同じ時刻が時刻だけの表現（「5pm」）としても数えられ、quote の「11/20 5pm」が deadline の「5pm」を裏付けてしまう。
 # 区切りは _spaced で空白 1 つになり、「の」は挟んでよい（_TIME_SUFFIX と同じ）。「at」を挟んだもの（「11/20 at 5pm」）は日付に付かない
-_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
+_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
 # 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
 # 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
 # 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
@@ -4101,7 +4108,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
     日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付と曜日（「11月20日金曜」）も同じで、
     quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
-    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」）も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
+    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・「翌週金曜」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
@@ -6184,6 +6191,10 @@ SUBPROCESS_LOOKUP_ENV = {"PATH", "PATHEXT", "SYSTEMROOT"}
 _ENV_MUTATORS = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 # 「executable=」「shell=」と「**」は argv[0] と別のものを起動できるので、使ってよい引数を列挙する
 SUBPROCESS_KEYWORDS = {"check", "capture_output", "text", "timeout"}
+# argv[1:] に書いたネットワーク上の場所（UNC パス「\\host\share」「//host/share」・拡張長の「\\?\UNC\…」、URL「scheme://」）。
+# 許可したコマンドでも、icacls・whoami は UNC パスを渡されると SMB で外へ接続する。式の値は静的に読めないので、文字列の定数
+# （f-string の定数部分を含む）だけを見る。実行時の値（str(path) など）はデータディレクトリの下のパスで、検査の対象外
+SUBPROCESS_NETWORK_LOCATION = re.compile(r"[\\/]{2}|://")
 OS_PROCESS_CALLS = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*")
 
 
@@ -6295,7 +6306,9 @@ def _subprocess_offenders(rel: str, path: Path) -> list[str]:
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
               and len(node.args) == 1 and isinstance(node.args[0], ast.List) and node.args[0].elts
               and ast.unparse(node.args[0].elts[0]) in commands
-              and all(k.arg in SUBPROCESS_KEYWORDS for k in node.keywords)):
+              and all(k.arg in SUBPROCESS_KEYWORDS for k in node.keywords)
+              and not any(isinstance(c, ast.Constant) and isinstance(c.value, str) and SUBPROCESS_NETWORK_LOCATION.search(c.value)
+                          for e in node.args[0].elts[1:] for c in ast.walk(e))):
             accepted.add(id(node.func.value))
     uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == "subprocess"]
     found.extend(f"subprocess (line {n.lineno})" for n in uses if id(n) not in accepted)
@@ -6524,11 +6537,34 @@ def test_subprocess_accepts_listed_commands(tmp_path: Path) -> None:
     assert _network_offenders("hw/detect.py", win) != []
 
 
+@pytest.mark.parametrize("arg", [
+    r"'\\\\attacker.example\\share\\x'",                # UNC パス
+    r"'\\\\?\\UNC\\attacker.example\\share\\x'",         # 拡張長の UNC パス
+    "'//attacker.example/share/x'",                     # スラッシュの UNC パス
+    "f'//{host}/share/x'",                              # f-string の定数部分
+    "'https://attacker.example/x'",                     # URL
+])
+def test_subprocess_rejects_network_location_arguments(tmp_path: Path, arg: str) -> None:
+    """許可したコマンド（icacls）でも、引数に書いたネットワーク上の場所は違反。icacls は UNC パスを渡されると SMB で外へ接続する。"""
+    # Arrange
+    header = ("import os\nimport subprocess\nfrom pathlib import Path\n"
+              "system32 = Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'\n"
+              "icacls = str(system32 / 'icacls.exe')\n")
+    bad = tmp_path / "bad.py"
+    bad.write_text(header + f"subprocess.run([icacls, {arg}, '/reset'], check=True)\n", encoding="utf-8")
+    local = tmp_path / "local.py"
+    local.write_text(header + "subprocess.run([icacls, 'C:\\\\data\\\\x', '/reset', '/Q'], check=True)\n", encoding="utf-8")
+    # Act / Assert: 同じ形でローカルのパスなら通る（違反はネットワーク上の場所による）
+    assert _network_offenders("bootstrap.py", bad) != []
+    assert _network_offenders("bootstrap.py", local) == []
+
+
 def test_subprocess_rejects_imported_executable_alias(tmp_path: Path) -> None:
     """argv[0] の変数を import で束縛したもの（「from x import curl as smi」）は、決めた式の代入があっても違反。"""
     # Arrange
     src = tmp_path / "gpu.py"
-    src.write_text("import shutil\nimport subprocess\nfrom tools import curl as smi\nsubprocess.run([smi, 'https://example.com'], timeout=5)\n",
+    # 引数はネットワーク上の場所にしない（そちらは test_subprocess_rejects_network_location_arguments。ここでは import だけを違反に出す）
+    src.write_text("import shutil\nimport subprocess\nfrom tools import curl as smi\nsubprocess.run([smi, '--version'], timeout=5)\n",
                    encoding="utf-8")
     both = tmp_path / "both.py"
     both.write_text("import shutil\nimport subprocess\nsmi = shutil.which('nvidia-smi')\nfrom tools import curl as smi\n"
@@ -8944,6 +8980,46 @@ def test_relative_year_month_numbered_week_is_one_expression() -> None:
     assert reasons_for("来年11月第2週金曜", "鈴木さんが来年11月第2週木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     # 週の付いた quote は、週の無い deadline「来年11月」を裏付けない（相対の月と日と同じ扱い）
     assert reasons_for("来年11月", "鈴木さんが来年11月第2週に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_numbered_week_keeps_year_and_month_with_weekday() -> None:
+    """月の無い相対の年の週（「来年第2週金曜」）、絶対の年・月の週（「2027年11月第2週金曜」「11月第2週金曜」）も年・月・週・曜日を 1 つの表現として比べ、
+    quote の「金曜」や別の年・週では裏付けない（段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000050"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ年・月・週・曜日なら（「の」・「日」付きも）通る
+    assert reasons_for("2027年11月第2週金曜", "鈴木さんが2027年11月第2週の金曜日に見積もりを出します") == []
+    assert reasons_for("11月第2週金曜", "鈴木さんが11月第2週金曜に見積もりを出します") == []
+    assert reasons_for("来年第2週金曜", "鈴木さんが来年の第2週金曜に見積もりを出します") == []
+    # 曜日だけ・別の年・別の週では通さない
+    assert reasons_for("2027年11月第2週金曜", "鈴木さんが金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("2027年11月第2週金曜", "鈴木さんが2026年11月第2週金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("11月第2週金曜", "鈴木さんが11月第3週金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年第2週金曜", "鈴木さんが来年第3週金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_following_week_weekday_is_one_expression() -> None:
+    """「翌週金曜」は週と曜日を 1 つの表現として比べ、quote の「金曜」だけでは裏付けない。修飾の無い「金曜」は従来どおり通る（段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000051"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert
+    assert reasons_for("翌週金曜", "鈴木さんが金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("翌週金曜", "鈴木さんが翌週金曜に見積もりを出します") == []
+    assert reasons_for("金曜", "鈴木さんが金曜に見積もりを出します") == []
 
 
 def test_attached_english_time_ends_at_word_boundary() -> None:

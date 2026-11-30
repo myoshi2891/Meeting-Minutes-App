@@ -2656,7 +2656,8 @@ export class NotesStore {
    * 応答が返るまでに加え、届いたか分からない失敗（NETWORK・TIMEOUT・5xx）の後も true のまま。後の PUT が届いたと分かる応答
    * （成功・4xx）を受けるか、load() がサーバーの内容を読めたら false に戻す。
    * その間に内容を空（null）に戻した編集は、サーバーにできたかもしれない内容を取り消す未送信の編集になる（hasUnsentEdits）。
-   * 立っている間に書いた未送信の下書き（carry を含む）には Draft.creatingNotes を付け、作り直した・読み込み直したインスタンスの
+   * 立てたときは PUT を送る前に今の内容の下書きを印付きで書き直し（doSave）、立っている間に書いた未送信の下書き（carry を含む）にも
+   * Draft.creatingNotes を付け、作り直した・読み込み直したインスタンスの
    * load() がサーバーに届かなければ、その下書きから戻す（届けばサーバーの revision で分かるので戻さない）
    */
   private creatingNotes = false;
@@ -3401,11 +3402,17 @@ export class NotesStore {
       return;
     }
     if (this.state.sync !== "dirty") return;
-    this.inflight = this.doSave();
+    // doSave を呼ぶ前に登録する。doSave の set({ sync: "saving" }) の onChange は doSave の同期部分の中で走るので、
+    // 呼んだ後に登録すると、その中の dispose() は送信中の PUT を待たずに返り、flush() は保存の完了を待たない
+    let finish: () => void = () => {};
+    this.inflight = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
     try {
-      await this.inflight;
+      await this.doSave();
     } finally {
       this.inflight = null;
+      finish();
     }
   }
 
@@ -3413,8 +3420,17 @@ export class NotesStore {
     const snapshot = this.state;
     // set() の onChange の中の編集（空に戻す編集を含む）より前に立てる
     // 前の作成の PUT が届いたか分からないままなら、空に戻した内容を送るときも立てたままにする（この PUT も届かなければ、まだ分からない）
-    this.creatingNotes = this.creatingNotes || (snapshot.revision === 0 && snapshot.json !== null);
+    const startsCreating = !this.creatingNotes && snapshot.revision === 0 && snapshot.json !== null;
+    this.creatingNotes = this.creatingNotes || startsCreating;
+    // 立てた印は PUT を送る前に下書きにも書く。編集の下書きは立てる前に書いたので印が無く、PUT が届いたか分からないまま
+    // その後に編集が無ければ、読み込み直した・作り直したインスタンスの load() は印を戻せない（空にした編集を失うもののない内容とみなす）。
+    // onChange の中の編集の書き込みがこの後ろに並ぶよう、set() より前に鎖へ並べる。失敗は writeDraft が onError に渡す
+    const marked = startsCreating
+      ? this.writeDraft({ json: snapshot.json, revision: snapshot.revision, lastAppliedSummaryVersion: snapshot.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() })
+      : null;
     this.set({ sync: "saving" });
+    // 待つ間に dispose() が始まっても送る（dispose() はこの保存＝inflight の完了を待つので、新しいインスタンスと競合しない）
+    if (marked !== null) await marked;
     const res = await this.deps.putNotes(snapshot.meetingId, snapshot.json, snapshot.revision, snapshot.lastAppliedSummaryVersion);
     // サーバーが応答を返した（成功・4xx）なら、サーバーの状態は revision か conflict で分かる。以後は creatingNotes で見分けない。
     // NETWORK・TIMEOUT（status 0）・5xx は、届いて作られたかが分からないので立てたまま（空にした編集を未送信として扱い続ける）
@@ -5324,7 +5340,8 @@ describe("NotesStore", () => {
     while (b.timers.length > 0) await b.fire();
     // Assert: 待機中の編集は送信の完了を待たずに書く（ここでページを閉じても残る）。控えも書き、最新の版で引き継いで送る
     expect(duringWait).toMatchObject({ json: ["ab"], revision: 0, saved: false });
-    expect(writes).toEqual([["a"], ["ab"], ["ab"]]);
+    // 2 つ目の ["a"] は最初のノートを作る PUT を送る前に書く creatingNotes の印
+    expect(writes).toEqual([["a"], ["a"], ["ab"], ["ab"]]);
     expect(carry).toMatchObject({ json: ["ab"], revision: 1, saved: false });
     expect(b.puts).toEqual([{ json: ["a"], revision: 0 }, { json: ["ab"], revision: 1 }]);
     expect(errors.map((e) => e.message)).toEqual(["NotesStore is disposed; the edit was not saved"]);
@@ -6588,6 +6605,76 @@ describe("NotesStore", () => {
     expect(third.current).toMatchObject({ json: null, revision: 0 });
     expect(await third.importHeldDraft({ tabId: "tab-B", draft: fromB })).toBe("removed");
     await third.dispose();
+  });
+
+  it("最初のノートを作る PUT は送る前に下書きへ creatingNotes を書き、その後に編集が無いまま読み込み直しても空にした編集を置き換えない", async () => {
+    // Arrange: 空でない内容の最初の PUT はタイムアウトする。送った時点の下書きを控える
+    const b = build();
+    let markedAtSend: unknown = undefined;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      putNotes: async () => {
+        const stored = b.drafts.get("notes:m");
+        markedAtSend = typeof stored === "object" && stored !== null && "creatingNotes" in stored ? stored.creatingNotes : undefined;
+        return { ok: false, status: 0, code: "TIMEOUT", message: "timeout" };
+      },
+    };
+    const store = new NotesStore(deps, "m");
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    await store.load();
+    store.setDraft(["first"]);
+    // Act: debounce → PUT（タイムアウト）。その後は編集しないまま、サーバーに届かない状態で読み込み直す
+    await b.fire();
+    b.setOffline(true);
+    const reloaded = new NotesStore({ ...deps, tabId: "tab-R" }, "m");
+    await reloaded.load();
+    reloaded.setDraft(null);
+    await Promise.resolve();
+    const refused = await reloaded.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 送る前に印が下書きにあり、読み込み直したインスタンスもサーバーにノートがあるかもしれないとみなす
+    expect(markedAtSend).toBe(true);
+    expect(refused).toBe("unsent");
+    expect(reloaded.current.json).toBeNull();
+    expect(b.drafts.get("notes:m:held")).toMatchObject({ "tab-B": fromB });
+    await reloaded.dispose();
+  });
+
+  it("保存中（saving）の onChange の中で dispose() を呼んでも、送信中の PUT の完了を待ってから返る", async () => {
+    // Arrange: PUT を応答前で止める。saving の通知の中で作り直しを始める
+    const b = build();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const order: string[] = [];
+    let store: NotesStore | null = null;
+    let disposing: Promise<unknown> | null = null;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      putNotes: async (...args) => {
+        await gate;
+        order.push("put");
+        return b.deps.putNotes(...args);
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync === "saving" && disposing === null && store !== null) disposing = store.dispose().then(() => order.push("disposed"));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["a"]);
+    // Act
+    await b.fire();
+    const beforeRelease = [...order];
+    release();
+    await disposing;
+    const next = new NotesStore(deps, "m");
+    await next.load();
+    // Assert: dispose() は PUT の完了の後に返り、作り直したインスタンスは保存済みの revision を読む
+    expect(disposing).not.toBeNull();
+    expect(beforeRelease).toEqual([]);
+    expect(order).toEqual(["put", "disposed"]);
+    expect(next.current).toMatchObject({ json: ["a"], revision: 1, sync: "saved" });
   });
 
   it("上書きで退避先へ移すのは別タブの未送信の下書きだけ。保存済みの控えと、同じタブの後の退避分は残す", async () => {
