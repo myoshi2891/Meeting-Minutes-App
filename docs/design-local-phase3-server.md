@@ -1354,6 +1354,8 @@ class JobRunner:
         """1 件 lease して実行する。実行したら True、対象なしなら False。"""
         now = now_ms()
         async with self.ctx.db.write() as conn:
+            # 排他の判定（allowed_types）は書き込みロック（db.write() の asyncio.Lock と SQLite の書き込みロック）を取った後に評価し、lease の UPDATE との間に
+            # await を挟まない。判定の後に別の Runner が STT・分離を lease して判定を古くすることはない
             job = repo_phase3.lease_job_fair(conn, self.owner, self.allowed_types(), now, LEASE_MS)
         if job is None:
             return False
