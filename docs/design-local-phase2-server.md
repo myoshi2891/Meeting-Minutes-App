@@ -217,14 +217,17 @@ _NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Z
 
 
 class NetworkDataDirError(ValueError):
-    """MINUTES_DATA_DIR がネットワーク上の場所を指している。"""
+    """データディレクトリ（MINUTES_DATA_DIR、無ければ既定）がネットワーク上の場所を指している。"""
 
 
 def settings_from_env(base: Settings | None = None) -> Settings:
-    """環境変数で上書きする。MINUTES_DATA_DIR がネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
+    """環境変数で上書きする。使うデータディレクトリがネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
 
     データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
     icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
+    MINUTES_DATA_DIR が無いときの既定（default_data_dir。Windows の LOCALAPPDATA・XDG_DATA_HOME から作る）も同じく確かめる
+    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR は Path にする前の文字列で確かめる（POSIX の Path は
+    「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
     ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
     """
     s = base or Settings()
@@ -235,6 +238,8 @@ def settings_from_env(base: Settings | None = None) -> Settings:
         if _NETWORK_DATA_DIR.match(data_dir):
             raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
+    elif _NETWORK_DATA_DIR.match(str(s.data_dir)):
+        raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {str(s.data_dir)!r}. Set MINUTES_DATA_DIR to a local path")
     if port and port.isdigit():
         kwargs["port"] = int(port)
     web_dir = os.environ.get("MINUTES_WEB_DIR")
@@ -3968,7 +3973,12 @@ _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 番号の付いた週（「来月第2週」）も時期に含める。外すと「来月」に縮み、quote の「来月第3週」が裏付けてしまう（数字は normalize が半角にそろえる）
 # 番号の付いた週の後ろの曜日（「来月第2週金曜」「来月第2週の金曜日」）も 1 つの表現にする（日付の後ろの曜日と同じ）。別々に切り出すと、quote の
 # 「来月第2週に確認し、来月第3週金曜に提出」の別の句の週と曜日を寄せ集めて deadline の「来月第2週金曜」を裏付けてしまう
-_MONTH_PERIOD_JA = rf"(?:再来月|今月|来月)の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週{_DATE_WEEKDAY_JA})"
+# 番号の付いた月（「11月末」「2027年11月の上旬」）も同じ。外すと「月末」「上旬」に縮み、quote の「12月末」「12月上旬」が裏付けてしまう。
+# 年は _NUM_WEEK_JA と同じ形（外すと「2027年11月末」が「11月末」に縮み、quote の「2026年11月末」が裏付けてしまう）
+_MONTH_PERIOD_JA = (
+    r"(?:再来月|今月|来月|(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年)の?)?\d{1,2}月)"
+    rf"の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週{_DATE_WEEKDAY_JA})"
+)
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
 # 週の修飾には「翌週」も含める（_DAY_JA と同じ）。外すと「翌週末」が「週末」に縮み、quote の「週末」だけで裏付けてしまう
 _WEEK_END_JA = r"(?:(?:再来週|今週|来週|翌週)の?末|週末)"
@@ -3989,7 +3999,7 @@ _REL_YEAR_JA = (
 )
 # 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
 # 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
-# 時期・末の付いたもの（「来月上旬」「来週末」）は _MONTH_PERIOD_JA・_WEEK_END_JA が先に取る
+# 時期・末の付いたもの（「来月上旬」「11月末」「来週末」）は _MONTH_PERIOD_JA・_WEEK_END_JA が先に取る
 _REL_PERIOD_JA = r"(?:再来週|今週|来週|再来月|今月|来月|月末)"
 # 絶対の年・月の番号の付いた週（「2027年11月第2週金曜」「11月第2週の金曜日」「第2週金曜」）。年・月・週と後ろの曜日を 1 つの表現にする。
 # 切り出さないと「金曜」だけに縮み、quote の「金曜」や「2026年11月第3週金曜」が裏付けてしまう。相対の年・月の付いたもの（「来年11月第2週」
@@ -4505,6 +4515,8 @@ from .selection import refresh_llm, refresh_stt
 log = logging.getLogger(__name__)
 
 DEFAULT_LLM_CTX_TOKENS = 8192
+# VAD が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする
+VAD_RECHECK_TIMEOUT_S = 10.0
 
 
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
@@ -4526,6 +4538,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
     except InvalidWavError as e:
         repaired: bytes | None = None
+        recheck_timed_out = False
         async with ctx.db.write() as conn:
             # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
             # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
@@ -4534,9 +4547,20 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 # ファイルは無事。同じトランザクションで行を読み直して照合し、無事なら missing にせず VAD を続ける。
                 # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO で VAD が止まる
                 current = repo.get_chunk(conn, chunk.id)
-                repaired = await asyncio.to_thread(_read_stored_pcm, ctx, current) if current is not None else None
-                if repaired is None:
+                # 読み取りは書き込みロックを持ったまま行う。修復も同じロックの下で書き戻すので、確かめてから missing を書くまでに
+                # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
+                # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
+                # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
+                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない
+                if current is not None:
+                    try:
+                        repaired = await asyncio.wait_for(asyncio.to_thread(_read_stored_pcm, ctx, current), VAD_RECHECK_TIMEOUT_S)
+                    except TimeoutError:
+                        recheck_timed_out = True
+                if repaired is None and not recheck_timed_out:
                     repo.update_chunk(conn, chunk.id, save_status="missing")
+        if recheck_timed_out:
+            raise JobTimeoutError(f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s") from e
         if repaired is None:
             raise InvalidAudioError(str(e)) from e
         pcm = repaired
@@ -5982,7 +6006,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。`MINUTES_DATA_DIR` がネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7345,6 +7369,20 @@ def test_settings_from_env_accepts_local_data_dir(monkeypatch: pytest.MonkeyPatc
     assert s.data_dir == Path(data_dir)
 
 
+@pytest.mark.parametrize(("platform", "var", "value"), [("win32", "LOCALAPPDATA", r"\\attacker.example\share\AppData\Local"),
+                                                       ("linux", "XDG_DATA_HOME", "//attacker.example/share/data")])
+def test_settings_from_env_refuses_network_default_data_dir(monkeypatch: pytest.MonkeyPatch, platform: str, var: str, value: str) -> None:
+    """MINUTES_DATA_DIR が無くても、既定のデータディレクトリ（LOCALAPPDATA・XDG_DATA_HOME から作る）がネットワーク上なら拒否する（§4.4）。"""
+    # Arrange: リダイレクトされたプロファイルなどで、既定の元になる環境変数が UNC パスを指している
+    from minutes_local import config
+    monkeypatch.delenv("MINUTES_DATA_DIR", raising=False)
+    monkeypatch.setattr(config.sys, "platform", platform)
+    monkeypatch.setenv(var, value)
+    # Act / Assert
+    with pytest.raises(config.NetworkDataDirError, match="network location"):
+        config.settings_from_env()
+
+
 async def test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api(ctx: AppContext, tmp_path: Path) -> None:
     web = tmp_path / "dist"
     web.mkdir()
@@ -7367,6 +7405,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 from typing import Any
 
 import httpx
@@ -7378,7 +7417,7 @@ from minutes_local.db.models import Job
 from minutes_local.hw.tiers import SttCandidate
 from minutes_local.jobs import handlers, sweeper
 from minutes_local.jobs.context import AppContext
-from minutes_local.jobs.retry import JobError, OOMError, decide, InvalidAudioError, ModelMissingError, normalize_exception
+from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, decide, InvalidAudioError, ModelMissingError, normalize_exception
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.stt.fake_provider import FakeSTTProvider
@@ -8377,6 +8416,37 @@ async def test_vad_does_not_mark_chunk_missing_after_repair(client: httpx.AsyncC
     assert after.stt_status != "pending"
 
 
+async def test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """読めなかった後の修復の確かめ直し（書き込みロックの下）が上限を超えたら、missing にせず、ロックを手放して TIMEOUT で再試行に回す。"""
+    # Arrange: VAD はファイルを読めず、確かめ直しの読み取りは止まったままになる（取り外し中の記憶装置など）
+    await _seed(client, 1)
+    async with ctx.db.write() as conn:
+        vad = repo.lease_job(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+        chunk = repo.get_chunk(conn, vad.chunk_id or "")
+    assert chunk is not None
+    (ctx.settings.data_dir / chunk.local_path).write_bytes(b"corrupted")
+    release = threading.Event()
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes | None:
+        release.wait(10)
+        return None
+    monkeypatch.setattr(handlers, "_read_stored_pcm", hanging)
+    monkeypatch.setattr(handlers, "VAD_RECHECK_TIMEOUT_S", 0.05, raising=False)
+    try:
+        # Act
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handlers.handle_vad(ctx, vad), 2)
+        # Assert: 書き込みロックは手放している（すぐに取れる）
+        async with asyncio.timeout(1):
+            async with ctx.db.write() as conn:
+                after = repo.get_chunk(conn, chunk.id)
+    finally:
+        release.set()   # 止めた読み取りのスレッドを終わらせる（残すと pytest の終了を待たせる）
+    assert after is not None and after.save_status != "missing"
+
+
 async def test_merge_from_expired_lease_does_not_write_transcript(client: httpx.AsyncClient, ctx: AppContext,
                                                                   runner: JobRunner) -> None:
     """lease を失った旧ワーカーの merge は書かない。書くと failed の merge ジョブを残したまま transcript が進み、要約ジョブまで作る（基本設計 §9.3）。"""
@@ -8943,6 +9013,27 @@ def test_month_qualifier_after_no_is_one_expression() -> None:
     assert reasons_for("来月の末", "鈴木さんが来月に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来週の末", "鈴木さんが来週に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("今月の上旬", "鈴木さんが今月上旬に見積もりを出します") == []
+
+
+def test_numbered_month_period_is_one_expression() -> None:
+    """「11月末」「11月上旬」は月の番号と時期で 1 つの表現。quote の「12月末」「12月上旬」は裏付けない（「月末」「上旬」に縮めない。段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000045"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert
+    assert reasons_for("11月末", "鈴木さんが11月末までに見積もりを出します") == []
+    assert reasons_for("11月末", "鈴木さんが11月の末までに見積もりを出します") == []
+    assert reasons_for("11月末", "鈴木さんが12月末までに見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("11月上旬", "鈴木さんが12月上旬に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("2027年11月末", "鈴木さんが2026年11月末までに見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年11月末", "鈴木さんが来年11月末までに見積もりを出します") == []
+    assert reasons_for("月末", "鈴木さんが月末までに見積もりを出します") == []
 
 
 def test_month_period_shojun_is_one_expression() -> None:
