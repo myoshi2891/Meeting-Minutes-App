@@ -411,6 +411,7 @@ Phase 2 §5 に Phase 3 の設定値を追加した全文。
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -529,12 +530,29 @@ class Settings:
         return replace(self, **kwargs)
 
 
+# ネットワーク上の場所（UNC パス「\\host\share」「//host/share」・拡張長の「\\?\UNC\…」、URL「scheme://」）。
+# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く
+_NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Za-z0-9+.-]+://)")
+
+
+class NetworkDataDirError(ValueError):
+    """MINUTES_DATA_DIR がネットワーク上の場所を指している。"""
+
+
 def settings_from_env(base: Settings | None = None) -> Settings:
+    """環境変数で上書きする。MINUTES_DATA_DIR がネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
+
+    データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
+    icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
+    ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
+    """
     s = base or Settings()
     data_dir = os.environ.get("MINUTES_DATA_DIR")
     port = os.environ.get("MINUTES_PORT")
     kwargs: dict[str, Any] = {}
     if data_dir:
+        if _NETWORK_DATA_DIR.match(data_dir):
+            raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
     if port and port.isdigit():
         kwargs["port"] = int(port)
@@ -5196,7 +5214,7 @@ import sqlite3
 import sys
 
 from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
-from .config import Settings, settings_from_env
+from .config import NetworkDataDirError, Settings, settings_from_env
 from .storage.backup import Recovery
 
 # TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
@@ -5444,7 +5462,12 @@ def main(argv: list[str] | None = None) -> int:
     user_sub.add_parser("list")
     p_user.set_defaults(fn=_cmd_user)
     args = parser.parse_args(argv)
-    return int(args.fn(args))
+    try:
+        return int(args.fn(args))
+    except NetworkDataDirError as e:
+        # データディレクトリに何もしないまま終わる（ロック・ACL・トークン・DB に触れない）
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
