@@ -128,6 +128,7 @@ testpaths = ["tests"]
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -210,12 +211,29 @@ class Settings:
         return replace(self, **kwargs)
 
 
+# ネットワーク上の場所（UNC パス「\\host\share」「//host/share」・拡張長の「\\?\UNC\…」、URL「scheme://」）。
+# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く
+_NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Za-z0-9+.-]+://)")
+
+
+class NetworkDataDirError(ValueError):
+    """MINUTES_DATA_DIR がネットワーク上の場所を指している。"""
+
+
 def settings_from_env(base: Settings | None = None) -> Settings:
+    """環境変数で上書きする。MINUTES_DATA_DIR がネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
+
+    データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
+    icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
+    ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
+    """
     s = base or Settings()
     data_dir = os.environ.get("MINUTES_DATA_DIR")
     port = os.environ.get("MINUTES_PORT")
     kwargs: dict[str, Any] = {}
     if data_dir:
+        if _NETWORK_DATA_DIR.match(data_dir):
+            raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
     if port and port.isdigit():
         kwargs["port"] = int(port)
@@ -3952,7 +3970,8 @@ _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 「来月第2週に確認し、来月第3週金曜に提出」の別の句の週と曜日を寄せ集めて deadline の「来月第2週金曜」を裏付けてしまう
 _MONTH_PERIOD_JA = rf"(?:再来月|今月|来月)の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週{_DATE_WEEKDAY_JA})"
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
-_WEEK_END_JA = r"(?:(?:再来週|今週|来週)の?末|週末)"
+# 週の修飾には「翌週」も含める（_DAY_JA と同じ）。外すと「翌週末」が「週末」に縮み、quote の「週末」だけで裏付けてしまう
+_WEEK_END_JA = r"(?:(?:再来週|今週|来週|翌週)の?末|週末)"
 # 相対の日（「明日」「明後日」）も同じ。後ろの時刻（「明日午後5時」）と 1 つの表現にする。別々に切り出すと、quote の「明日確認し、
 # 明後日午後5時に提出」の別の句の「明日」と時刻を寄せ集めて deadline の「明日午後5時」を裏付けてしまう
 _REL_DAY_JA = r"(?:明後日|明日)"
@@ -4108,7 +4127,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
     日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付と曜日（「11月20日金曜」）も同じで、
     quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
-    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・「翌週金曜」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
+    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
@@ -5850,7 +5869,7 @@ import os
 import sys
 
 from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
-from .config import settings_from_env
+from .config import NetworkDataDirError, settings_from_env
 
 
 def _cmd_token(args: argparse.Namespace) -> int:
@@ -5951,14 +5970,19 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("token").set_defaults(fn=_cmd_token)
     sub.add_parser("doctor").set_defaults(fn=_cmd_doctor)
     args = parser.parse_args(argv)
-    return int(args.fn(args))
+    try:
+        return int(args.fn(args))
+    except NetworkDataDirError as e:
+        # データディレクトリに何もしないまま終わる（ロック・ACL・トークン・DB に触れない）
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。`MINUTES_DATA_DIR` がネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7289,6 +7313,36 @@ def test_serve_accepts_loopback_bind(tmp_path: Path, monkeypatch: pytest.MonkeyP
     codes = [cli.main(["serve"]), cli.main(["serve", "--bind", "127.0.0.1"])]
     # Assert
     assert codes == [1, 1] and len(locked) == 2
+
+
+@pytest.mark.parametrize("data_dir", [r"\\attacker.example\share\minutes", r"\\?\UNC\attacker.example\share\minutes",
+                                      "//attacker.example/share/minutes", "smb://attacker.example/share"])
+def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                                                 data_dir: str) -> None:
+    """MINUTES_DATA_DIR がネットワーク上の場所なら、ロック・ACL の設定（icacls）・トークンに触れる前に起動を拒否する（§4.4）。"""
+    # Arrange: ロックの取得と build_context で止める（拒否されずに進んでも、実際には作らない）
+    from minutes_local import __main__ as cli
+    monkeypatch.setenv("MINUTES_DATA_DIR", data_dir)
+    touched: list[object] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda d: touched.append(d))
+    monkeypatch.setattr(cli, "build_context", lambda *a, **k: touched.append(a))
+    # Act
+    codes = [cli.main(["serve"]), cli.main(["doctor"]), cli.main(["token"])]
+    # Assert: どのコマンドもデータディレクトリに触れずに 2 で終わる
+    assert codes == [2, 2, 2] and touched == []
+    assert "network location" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("data_dir", [r"\\?\C:\minutes", r"C:\minutes", "/srv/minutes", "private/phase1-data"])
+def test_settings_from_env_accepts_local_data_dir(monkeypatch: pytest.MonkeyPatch, data_dir: str) -> None:
+    """拒否の対照：ローカルのパス（拡張長のドライブ・相対パスを含む）はそのまま使う。"""
+    # Arrange
+    from minutes_local.config import settings_from_env
+    monkeypatch.setenv("MINUTES_DATA_DIR", data_dir)
+    # Act
+    s = settings_from_env()
+    # Assert
+    assert s.data_dir == Path(data_dir)
 
 
 async def test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api(ctx: AppContext, tmp_path: Path) -> None:
@@ -9020,6 +9074,29 @@ def test_following_week_weekday_is_one_expression() -> None:
     assert reasons_for("翌週金曜", "鈴木さんが金曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("翌週金曜", "鈴木さんが翌週金曜に見積もりを出します") == []
     assert reasons_for("金曜", "鈴木さんが金曜に見積もりを出します") == []
+
+
+def test_following_weekend_is_one_expression() -> None:
+    """「翌週末」は週と末を 1 つの表現として比べ、quote の「週末」「来週末」では裏付けない。同じ「翌週末」なら通る（段 5）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000052"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 別の週末は通さない
+    assert reasons_for("翌週末", "鈴木さんが週末に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("翌週末", "鈴木さんが来週末に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("週末", "鈴木さんが翌週末に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 同じ週末は通る（「翌週の末」も「翌週末」と同じ。時刻も 1 つの表現）
+    assert reasons_for("翌週末", "鈴木さんが翌週末に見積もりを出します") == []
+    assert reasons_for("翌週末", "鈴木さんが翌週の末に見積もりを出します") == []
+    assert reasons_for("翌週末午後5時", "鈴木さんが翌週末午後5時に見積もりを出します") == []
+    assert reasons_for("翌週末午後5時", "鈴木さんが週末午後5時に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("週末", "鈴木さんが週末に見積もりを出します") == []
 
 
 def test_attached_english_time_ends_at_word_boundary() -> None:

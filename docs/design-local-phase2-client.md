@@ -2840,6 +2840,12 @@ export class NotesStore {
     }
     const draftRaw = carry ?? await this.readDraftForLoad();
     const draft = isDraft(draftRaw) ? draftRaw : null;
+    // 前のインスタンスが最初のノートを作る PUT の届いたかを確かめられないまま書いた下書き（carry を含む）なら、creatingNotes を戻す。
+    // 退避先を読む前に戻す：この後の await の間の書き込み（退避先の読み込みの失敗を知らせる onError の中の編集、読み込み中の編集）も
+    // 下書きに印を付け（creatingMark）、印の付いた下書きを印の無い下書きで上書きしない。戻さないと、空にした編集（revision 0）を
+    // 失うもののない内容とみなし、importHeldDraft が確かめずに置き換える。読み込み中に編集が入って以下を適用しなかったとき
+    // （changedWhileLoading）も戻したまま。下ろすのはサーバーの状態が分かったとき（下の res.ok の後、doSave の応答）だけ
+    if (draft !== null && draft.saved !== true && draft.creatingNotes === true) this.creatingNotes = true;
     // 退避先は別タブの分の一覧を出すためだけに読む。読めなくても下書き・サーバーの採用と保存の予約は止めない
     // （止めると carry や未送信の下書きがエディタに入らず、保存も予約されない）。失敗は onError に渡し、一覧は空で進める
     let heldRaw: unknown = undefined;
@@ -2886,11 +2892,8 @@ export class NotesStore {
       this.loadedDraft = null;
     }
     if (!res.ok) {
-      // サーバー未起動：下書きがあればそれで開始。
-      // 前のインスタンスが最初のノートを作る PUT の届いたかを確かめられないまま書いた下書き（carry を含む）なら、creatingNotes も戻す。
-      // 戻さないと、空にした編集（revision 0）を失うもののない内容とみなし、importHeldDraft が確かめずに置き換える。
-      // 後の保存が応答を受けるか、次の load() がサーバーの内容を読めたら下ろす（doSave・上の res.ok の後と同じ）
-      if (draft !== null && draft.saved !== true && draft.creatingNotes === true) this.creatingNotes = true;
+      // サーバー未起動：下書きがあればそれで開始。creatingNotes は上で下書きから戻したまま（後の保存が応答を受けるか、
+      // 次の load() がサーバーの内容を読めたら下ろす）
       if (draft !== null) {
         this.set({ json: draft.json, revision: draft.revision, lastAppliedSummaryVersion: draft.lastAppliedSummaryVersion, sync: "offline" });
       } else {
@@ -6638,6 +6641,35 @@ describe("NotesStore", () => {
     expect(reloaded.current.json).toBeNull();
     expect(b.drafts.get("notes:m:held")).toMatchObject({ "tab-B": fromB });
     await reloaded.dispose();
+  });
+
+  it("creatingNotes の付いた下書きを読んだ load() は、退避先を読む間の編集にも印を付け、空にした編集を確かめずに置き換えない", async () => {
+    // Arrange: 前のインスタンスが最初の PUT の届いたかを確かめられないまま書いた下書き。サーバーには届かず、退避先の読み込みを止める
+    const b = build({ offline: true });
+    const marked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    b.drafts.set("notes:m", marked);
+    b.drafts.set("notes:m:held", { "tab-B": fromB });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: { ...b.deps.drafts, get: async (k) => { if (k === "notes:m:held") await gate; return b.deps.drafts.get(k); } },
+    };
+    const store = new NotesStore(deps, "m");
+    const loading = store.load();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    // Act: 退避先を読む間に内容を空にする（読み込み中の編集なので load() は下書きを適用しない）
+    store.setDraft(null);
+    release();
+    await loading;
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    const refused = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 空にした編集の下書きにも印が残り、サーバーにノートがあるかもしれないので取り込みは断る
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    expect(refused).toBe("unsent");
+    expect(store.current.json).toBeNull();
+    await store.dispose();
   });
 
   it("保存中（saving）の onChange の中で dispose() を呼んでも、送信中の PUT の完了を待ってから返る", async () => {
