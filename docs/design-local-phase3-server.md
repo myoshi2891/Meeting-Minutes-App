@@ -536,14 +536,17 @@ _NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Z
 
 
 class NetworkDataDirError(ValueError):
-    """MINUTES_DATA_DIR がネットワーク上の場所を指している。"""
+    """データディレクトリ（MINUTES_DATA_DIR、無ければ既定）がネットワーク上の場所を指している。"""
 
 
 def settings_from_env(base: Settings | None = None) -> Settings:
-    """環境変数で上書きする。MINUTES_DATA_DIR がネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
+    """環境変数で上書きする。使うデータディレクトリがネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
 
     データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
     icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
+    MINUTES_DATA_DIR が無いときの既定（default_data_dir。Windows の LOCALAPPDATA・XDG_DATA_HOME から作る）も同じく確かめる
+    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR は Path にする前の文字列で確かめる（POSIX の Path は
+    「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
     ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
     """
     s = base or Settings()
@@ -554,6 +557,8 @@ def settings_from_env(base: Settings | None = None) -> Settings:
         if _NETWORK_DATA_DIR.match(data_dir):
             raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
+    elif _NETWORK_DATA_DIR.match(str(s.data_dir)):
+        raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {str(s.data_dir)!r}. Set MINUTES_DATA_DIR to a local path")
     if port and port.isdigit():
         kwargs["port"] = int(port)
     web_dir = os.environ.get("MINUTES_WEB_DIR")
@@ -2561,7 +2566,7 @@ def read_pcm(data_dir: Path, relative_path: str, expected_sha256: str | None = N
 | `create_backup` | `VACUUM INTO` で `minutes-{世代番号}-{epoch ms}.sqlite` を作る | `.part` に書いてから名前を付け替える。書きかけを正規の名前で残さない。世代番号は既存の最大 + 1（同じミリ秒の 2 回目も前の世代を上書きしない） |
 | `list_backups` | 完成したバックアップを古い順に返す | ファイル名の世代番号で並べる（時刻で並べると時計の巻き戻りと追いつきで順が入れ替わる）。`.part` と規約外の名前は含めない |
 | `prune_backups` | 新しい方から `keep` 世代を残す | 中断で残った `.part` も消す |
-| `restore_latest` | 壊れた DB を退避し、復元元にできる最も新しいバックアップを置く | DB に触る前に復旧中の控え（`minutes.sqlite.recovering`）を置き、`build_context` が `rebuild` を終えてから消す（`finish_recovery`）。途中で止まれば次の起動が控えを見て、DB が無くても初回起動とみなさずにやり直す。コピーは別名に書いてから付け替える。候補ごとに `integrity_check` をかけ、壊れていれば 1 つ古いものへ下がる。空のファイルは検査に通るので、大きさも見る。`integrity_check` は表の無い DB や別のアプリの DB も通すので、`schema_version` が 1 以上・このビルドの最新（`LATEST_SCHEMA_VERSION`）以下であることも確かめ、満たさなければ 1 つ古いものへ下がる（`usable_backup`）。使えるものがなければ DB を置かない（空で起動し、§18 が作り直す）。`users` もバックアップの時点に戻るので、その後に失効させた利用者のトークンがまた通る。運用者は復元の後に、失効させたままにすべき利用者をもう一度消す（§2.5） |
+| `restore_latest` | 壊れた DB を退避し、復元元にできる最も新しいバックアップを置く | DB に触る前に復旧中の控え（`minutes.sqlite.recovering`）を置き、`build_context` が `rebuild` を終え、起動（`serve`・`doctor`）が復旧の警告を出してから消す（`_warn_recovery` → `finish_recovery`）。途中で止まれば次の起動が控えを見て、DB が無くても初回起動とみなさずにやり直す。警告を出す前に止まったときも、次の起動が作り直し（既存の行は上書きしない）をやり直してもう一度知らせる（そのときの作り直しの件数は 0 のことがある）。コピーは別名に書いてから付け替える。候補ごとに `integrity_check` をかけ、壊れていれば 1 つ古いものへ下がる。空のファイルは検査に通るので、大きさも見る。`integrity_check` は表の無い DB や別のアプリの DB も通すので、`schema_version` が 1 以上・このビルドの最新（`LATEST_SCHEMA_VERSION`）以下であることも確かめ、満たさなければ 1 つ古いものへ下がる（`usable_backup`）。使えるものがなければ DB を置かない（空で起動し、§18 が作り直す）。`users` もバックアップの時点に戻るので、その後に失効させた利用者のトークンがまた通る。運用者は復元の後に、失効させたままにすべき利用者をもう一度消す（§2.5） |
 | `Recovery` | 起動時に DB を作り直した記録（復元元・作り直した件数） | `AppContext.recovery` に載せ、`serve` / `doctor` が警告として出す（§22） |
 
 ```python
@@ -2724,7 +2729,7 @@ def usable_backup(path: Path) -> bool:
 
 
 def recovery_marker(db_path: Path) -> Path:
-    """復旧の途中を示す控え。restore_latest が DB に触る前に置き、build_context が rebuild を終えてから消す。"""
+    """復旧の途中を示す控え。restore_latest が DB に触る前に置き、rebuild を終えて利用者に知らせてから消す（_warn_recovery）。"""
     return db_path.with_name(db_path.name + ".recovering")
 
 
@@ -2743,7 +2748,7 @@ def pending_recovery(db_path: Path) -> Recovery | None:
 
 
 def finish_recovery(db_path: Path) -> None:
-    """rebuild まで終えた。控えを消す（次の起動は通常どおり）。"""
+    """rebuild まで終え、利用者に知らせた（__main__ の _warn_recovery）。控えを消す（次の起動は通常どおり）。"""
     recovery_marker(db_path).unlink(missing_ok=True)
 
 
@@ -4183,6 +4188,8 @@ from .selection import refresh_llm, refresh_stt
 log = logging.getLogger(__name__)
 
 DEFAULT_LLM_CTX_TOKENS = 8192
+# VAD が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする
+VAD_RECHECK_TIMEOUT_S = 10.0
 
 
 def read_chunk_pcm(ctx: AppContext, chunk: AudioChunk, max_samples: int | None = None) -> bytes:
@@ -4261,6 +4268,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         # 読めないファイル（権限・取り外し。read_chunk_pcm は読み直しても読めなければ OSError のまま返す）も、壊れた WAV と同じく
         # 修復を確かめ直し、無事でなければ missing にする。OSError のまま投げると INTERNAL で再試行を回数切れまで繰り返し、Chunk も missing にならない
         repaired: bytes | None = None
+        recheck_timed_out = False
         async with ctx.db.write() as conn:
             # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（Phase 2 §12 handle_vad）。例外はそのまま投げる。
             # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
@@ -4269,9 +4277,20 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 # 同じトランザクションで行を読み直して照合し（_stored_chunk_intact と同じ規則）、無事なら missing にせず VAD を続ける。
                 # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO で VAD が止まる
                 current = repo.get_chunk(conn, chunk.id)
-                repaired = await asyncio.to_thread(_read_stored_pcm, ctx, current) if current is not None else None
-                if repaired is None:
+                # 読み取りは書き込みロックを持ったまま行う。修復も同じロックの下で書き戻すので、確かめてから missing を書くまでに
+                # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
+                # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
+                # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
+                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない
+                if current is not None:
+                    try:
+                        repaired = await asyncio.wait_for(asyncio.to_thread(_read_stored_pcm, ctx, current), VAD_RECHECK_TIMEOUT_S)
+                    except TimeoutError:
+                        recheck_timed_out = True
+                if repaired is None and not recheck_timed_out:
                     repo.update_chunk(conn, chunk.id, save_status="missing")
+        if recheck_timed_out:
+            raise JobTimeoutError(f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s") from e
         if repaired is None:
             raise InvalidAudioError(str(e)) from e
         pcm = repaired
@@ -5154,8 +5173,9 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
         # 確定済みの会議は finalized で戻り、serve の resume_finalized がジョブを作る。要約とノートは作り直せない
         with db.write_sync() as conn:
             recovery.rebuilt = rebuild(conn, settings.data_dir, codec)
-        # 作り直しまで終えてから控えを消す。ここまでに止まれば、次の起動がやり直す（rebuild は既存の行を上書きしない）
-        backup.finish_recovery(settings.db_path)
+        # 控えはここでは消さない。呼び出し側（__main__ の _warn_recovery）が利用者に知らせてから消す。ここで消すと、知らせる前に
+        # 止まった（この後のモデル・Ollama の確認、bind の前など）とき、次の起動は復旧を知らせず、古い状態に戻ったことが伝わらない。
+        # 残った控えで次の起動がやり直すのは作り直しだけ（DB が無事なら復元はしない。rebuild は既存の行を上書きしない）
     with db.read() as conn:
         settings = settings.with_overrides(repo.get_settings(conn))
         multi_user = user_count(conn) > 0
@@ -5212,18 +5232,23 @@ import os
 import shutil
 import sqlite3
 import sys
+from pathlib import Path
 
 from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
 from .config import NetworkDataDirError, Settings, settings_from_env
-from .storage.backup import Recovery
+from .storage.backup import Recovery, finish_recovery
 
 # TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
 # localhost は名前の解決（hosts の書き換え）で loopback 以外に向きうる。::1 は Phase 2 が拒否しており、Phase 3 で TLS なしに広げない
 LOOPBACK = ("127.0.0.1",)
 
 
-def _warn_recovery(recovery: Recovery | None) -> None:
-    """起動時に壊れた DB を作り直したことを知らせる（§2.4）。黙って古い状態に戻さない。"""
+def _warn_recovery(recovery: Recovery | None, db_path: Path) -> None:
+    """起動時に壊れた DB を作り直したことを知らせる（§2.4）。黙って古い状態に戻さない。
+
+    知らせてから復旧の控えを消す（finish_recovery）。知らせる前に止まれば控えが残り、次の起動がもう一度知らせる。
+    その起動の作り直しは前回の分を上書きしないので、件数（meetings+…）は 0 のことがある（復元元は控えから読む）
+    """
     if recovery is None:
         return
     source = recovery.restored_from.name if recovery.restored_from is not None else "none (started from an empty database)"
@@ -5234,6 +5259,7 @@ def _warn_recovery(recovery: Recovery | None) -> None:
           "Users removed after the backup are restored and their tokens work again; run `minutes-local user list` "
           "and remove them again with `minutes-local user remove <id>`.", file=sys.stderr)
     _warn_unowned(r.owners_without_user)
+    finish_recovery(db_path)
 
 
 def _warn_unowned(owners: list[str]) -> None:
@@ -5302,7 +5328,7 @@ def _doctor_report(s: Settings, *, rebuild_requested: bool, recover: bool) -> in
         # recover=False（serve が動いている）で DB が壊れていた場合。使用中の DB は動かさない
         print(f"ERROR: cannot open {s.db_path} ({e}). Restart the server to recover from the latest backup.", file=sys.stderr)
         return 1
-    _warn_recovery(ctx.recovery)
+    _warn_recovery(ctx.recovery, s.db_path)
     if rebuild_requested:
         from .storage.rebuild import rebuild
         with ctx.db.write_sync() as conn:
@@ -5401,7 +5427,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         # 前回の強制終了で残った一時ファイル（話者分離に渡した WAV）を消す。ロックを持っているので、使用中のものはない
         shutil.rmtree(s.tmp_dir, ignore_errors=True)
         ctx = await build_context(s, tls_enabled=bool(args.tls))
-        _warn_recovery(ctx.recovery)
+        _warn_recovery(ctx.recovery, s.db_path)
         try:
             sock = bind_listen_socket(args.bind, s.port)
         except OSError as e:
@@ -8019,6 +8045,7 @@ async def test_interrupted_restore_resumes_on_next_start(
         stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider, monkeypatch: pytest.MonkeyPatch) -> None:
     """壊れた DB を退避した後、バックアップのコピー中に止まっても、次の起動は空の DB の初回起動とみなさず復旧をやり直す。"""
     # Arrange: バックアップの後で録音した会議がある状態で DB が壊れ、復元のコピーで落ちる
+    from minutes_local import __main__ as cli
     backed_up = backup.create_backup(ctx3.db, settings.backups_dir)
     await _completed_meeting(client3, runner3, ctx3)
     ctx3.db.close()
@@ -8035,10 +8062,11 @@ async def test_interrupted_restore_resumes_on_next_start(
     assert not settings.db_path.exists() and backup.pending_recovery(settings.db_path) is not None
     # Act: 次の起動
     c = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
-    # Assert: 復元からやり直し、録音ファイルから作り直し、控えを消す
+    # Assert: 復元からやり直し、録音ファイルから作り直し、復旧を知らせてから控えを消す
     try:
         assert c.recovery is not None and c.recovery.restored_from == backed_up
         assert c.recovery.rebuilt.meetings_created == 1
+        cli._warn_recovery(c.recovery, settings.db_path)
         assert backup.pending_recovery(settings.db_path) is None
     finally:
         c.stt.shutdown()
@@ -8050,6 +8078,33 @@ async def test_interrupted_restore_resumes_on_next_start(
     finally:
         again.stt.shutdown()
         again.db.close()
+    ctx3.db = Database(settings.db_path)                                                 # fixture の close 用
+
+
+async def test_recovery_warning_survives_exit_before_it_is_printed(
+        client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner, settings: Settings,
+        stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider, capsys: pytest.CaptureFixture[str]) -> None:
+    """復旧した起動が警告を出す前に止まっても、次の起動はもう一度復旧を知らせる。控えを消すのは警告を出した後（§2.4）。"""
+    # Arrange: DB が壊れ、起動が復旧したが、警告（_warn_recovery）を出す前に止まった
+    from minutes_local import __main__ as cli
+    backed_up = backup.create_backup(ctx3.db, settings.backups_dir)
+    await _completed_meeting(client3, runner3, ctx3)
+    ctx3.db.close()
+    settings.db_path.write_bytes(b"garbage" * 100)
+    first = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
+    first.stt.shutdown()
+    first.db.close()
+    # Act: 次の起動
+    second = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
+    try:
+        # Assert: 復旧を覚えていて知らせる。知らせた後は控えが無く、その次の起動は通常どおり
+        assert second.recovery is not None and second.recovery.restored_from == backed_up
+        cli._warn_recovery(second.recovery, settings.db_path)
+        assert "database was corrupt" in capsys.readouterr().err
+        assert backup.pending_recovery(settings.db_path) is None
+    finally:
+        second.stt.shutdown()
+        second.db.close()
     ctx3.db = Database(settings.db_path)                                                 # fixture の close 用
 
 
@@ -8671,7 +8726,9 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `handle_vad`） | `test_vad_rechecks_chunk_when_read_raises_os_error` |
+| 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す（§21 `handle_vad`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`（Phase 3 の handlers でも通る） |
 | 起動時の復旧（バックアップあり / なし）で録音ファイルから作り直す。復元の途中で止まっても次の起動がやり直す | `test_startup_recovery_rebuilds_meetings_missing_from_database`、`test_interrupted_restore_resumes_on_next_start` |
+| 復旧の控えは警告を出してから消す。警告の前に止まっても次の起動がもう一度知らせる（§2.4・§22 `_warn_recovery`） | `test_recovery_warning_survives_exit_before_it_is_printed` |
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | CLI：同名の利用者の拒否と削除、serve の動作中は `doctor --rebuild` を断る | `test_user_cli_rejects_duplicate_name_and_removes_user`、`test_doctor_rebuild_refuses_while_server_is_running` |
