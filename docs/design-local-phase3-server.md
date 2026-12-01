@@ -1283,6 +1283,9 @@ def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str 
     conn.execute("DELETE FROM processing_jobs WHERE meeting_id = ?", (meeting_id,))
     # まだ merge されていない撮り直しの結果も捨てる（Phase 2 §12 request_rerun_stt）
     conn.execute("DELETE FROM segment_replacements WHERE meeting_id = ?", (meeting_id,))
+    # merge を通っていない行（Live の結果・merge 前の再実行・merge 待ちの手動 STT の結果）はどの版にも載っていないので捨てる
+    # （Phase 2 §12 request_rerun_stt）。残すと handle_transcribe が Live の結果として再利用し、やり直しにならない（選んだモデルも使わない）
+    conn.execute("DELETE FROM transcript_segments WHERE meeting_id = ? AND merge_reason IS NULL", (meeting_id,))
     for chunk in repo.list_chunks(conn, meeting_id):
         repo.update_chunk(conn, chunk.id, stt_status="pending")
     repo.update_meeting(conn, meeting_id, stt_model_used=stt_model, status="transcribing", language_ratio_json=None)
@@ -4445,7 +4448,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     # 再利用するのは Live の結果だけ。Chunk が既に completed なら、既存の segments は前の attempt の確定結果
     # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）。
     # merge を通った行（merge_reason が付く）は、STT の再実行（request_rerun_stt）が残した前の結果で、Live の結果ではない。
-    # 再利用するとやり直しにならないので、撮り直して置き換える
+    # 再利用するとやり直しにならないので、撮り直して置き換える。merge 前の再実行では、まだ merge を通っていない Live の行を
+    # request_rerun_stt が捨てる（§8）ので、ここで再利用しない（選んだモデルで撮り直す）
     if existing and chunk.stt_status != "completed" and all(s.merge_reason is None for s in existing):
         # Live STT の結果を再利用（§2.1）。完了にするのは lease の現行の所有者だけ（Phase 2 基本設計 §9.3）
         async with ctx.db.write() as conn:
@@ -6129,6 +6133,31 @@ async def test_rerun_after_live_reuse_transcribes_again(client3: httpx.AsyncClie
     assert len(stt_provider.calls) == calls_before + 1
     assert m.status == "completed" and m.transcript_version == 2
     assert len(segs) == 6 and all(s.merged_version == 2 for s in segs)
+
+
+async def test_rerun_before_merge_does_not_reuse_live_rows(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                           stt_provider: FakeSTTProvider) -> None:
+    """merge 前の再実行は、まだ merge を通っていない Live の行も捨てて STT をやり直す（§8 request_rerun_stt・§21 handle_transcribe）。"""
+    # Arrange: Live の結果がある Chunk を確定し、merge の前に別のモデルで再実行する
+    await create_meeting(client3)
+    await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await runner3.run_until_idle()
+    await finalize(client3, "m-1", mic=1)
+    with ctx3.db.read() as conn:
+        live_rows = repo.list_segments(conn, "m-1")
+    assert live_rows and all(s.merge_reason is None for s in live_rows)
+    calls_before = len(stt_provider.calls)
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    await runner3.run_until_idle()
+    # Assert: 選んだモデルで STT を呼び直し、Live の行は版に入らない
+    with ctx3.db.read() as conn:
+        m = repo.get_meeting(conn, "m-1")
+        segs = repo.list_segments(conn, "m-1")
+    assert len(stt_provider.calls) == calls_before + 1
+    assert m.status == "completed" and m.transcript_version == 1
+    assert segs and all(s.text.startswith("base-") and s.merged_version == 1 for s in segs)
 
 
 async def test_live_state_degrades_with_lag(client3: httpx.AsyncClient, ctx3: AppContext) -> None:
@@ -8794,7 +8823,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | §2 の判断 | テスト |
 | --- | --- |
 | Live：PUT 直後に生成、VAD なし、確定パイプラインに触れない、finalize 後に再利用 | `test_live_job_created_on_put_and_reused_after_finalize` |
-| STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 `handle_transcribe`） | `test_rerun_after_live_reuse_transcribes_again` |
+| STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 `handle_transcribe`）。merge 前の再実行は merge を通っていない Live の行を捨て、選んだモデルで撮り直す（§8 `request_rerun_stt`） | `test_rerun_after_live_reuse_transcribes_again`、`test_rerun_before_merge_does_not_reuse_live_rows` |
 | Live State（RUNNING / DEGRADED / STOPPED） | `test_live_state_degrades_with_lag` |
 | Live の小区分既定オフと警告 | `test_live_disabled_on_small_tier_by_default` |
 | 話者ラベル割当・名前は利用者・LLM 入力の `[S1:名前]` | `test_diarize_assigns_labels_and_names_are_user_assigned` |
