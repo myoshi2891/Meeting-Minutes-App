@@ -3822,8 +3822,8 @@ export interface UnresolvedCitation {
  * 要約の生成後に transcript の版が進むと（撮り直しの入れ替え・手動 STT など）、引用先の segment が消えていることがある。
  * 要約は書き換えないので（§12.7）、表示中の transcript と照合して、飛べない引用を項目ごとに返す。
  * evidenceSpan.segmentId はサーバーの検証で sourceSegmentIds のどれかに限られるので、sourceSegmentIds だけを見ればよい。
- * 同じ版でも照合する。手動 STT（request_rerun_stt）は segments の行を先に消し、次の版は後の merge で確定するので、
- * その間の transcript は同じ版のまま引用先が欠ける。transcript が要約より古い（取得待ち）ときだけ照合しない（取り直すと解消する）。
+ * 同じ版でも照合する。サーバーは行の入れ替えを版を上げるのと同じトランザクションで行うので、同じ版なら引用先はそろっていて
+ * 結果は変わらない（版の比較だけに頼らない）。transcript が要約より古い（取得待ち）ときだけ照合しない（取り直すと解消する）。
  * このときの空は「照合しなかった」で、引用がそろった意味ではない。描画は citationNotice の pending で見分ける
  */
 export function unresolvedCitations(state: UiState): ReadonlyArray<UnresolvedCitation> {
