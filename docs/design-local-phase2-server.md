@@ -1254,6 +1254,17 @@ def delete_segments_of_chunk(conn: sqlite3.Connection, chunk_id: str) -> None:
     conn.execute("DELETE FROM transcript_segments WHERE chunk_id = ?", (chunk_id,))
 
 
+def has_merged_segments(conn: sqlite3.Connection, chunk_id: str) -> bool:
+    """一度 merge を通った行（merge_reason が付く）が Chunk にあるか。公開中の版に載っていることがあるので、その場で消さずに
+    入れ替えの経路（stage_replacement）で置き換える（§12 handle_transcribe・on_vad_completed。STT の再実行の後の Chunk）。
+
+    merge を通っていない行（ハンドラが Chunk の completed と同じトランザクションで書いた直後の行。Phase 3 の Live の結果）は含めない。
+    """
+    return conn.execute(
+        "SELECT 1 FROM transcript_segments WHERE chunk_id = ? AND merge_reason IS NOT NULL LIMIT 1", (chunk_id,)
+    ).fetchone() is not None
+
+
 def stage_replacement(conn: sqlite3.Connection, meeting_id: str, chunk_id: str) -> None:
     """完了済みの Chunk の撮り直しを始める。前の撮り直しでまだ merge されていない結果は捨てる（staged_segments は CASCADE）。
 
@@ -2083,6 +2094,10 @@ def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: boo
         repo.insert_job(conn, chunk.meeting_id, "transcribe_chunk", chunk_id=chunk.id, model_name=model_name)
     else:
         repo.update_chunk(conn, chunk.id, stt_status="skipped")
+        if repo.has_merged_segments(conn, chunk.id):
+            # STT の再実行で無音になった Chunk。前の行は公開中の版に載っているので、空の入れ替えを置き、次の merge で消す。
+            # ensure_merge_job より先に置く（後だと、ここで作った merge を staged_during_merge に控え、rerun_merge_for_staged の判定が変わる）
+            repo.stage_replacement(conn, chunk.meeting_id, chunk.id)
     ensure_merge_job(conn, chunk.meeting_id)
     return True
 
@@ -2218,16 +2233,18 @@ def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> Non
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:
-    """STT 再実行：segments を消し、chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
+    """STT 再実行：chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
 
-    消した segments を引用している要約は書き換えない（基本設計 §12.7「transcript が進んだ後の引用」）。
+    公開中の segments は消さない。やり直しの結果は撮り直しと同じく staged に置き、merge が版を上げるのと同じトランザクションで
+    入れ替える（handle_transcribe・on_vad_completed・repo.promote_replacements）。やり直しの間も前の版を欠かさずに返し、
+    STT に失敗して除外した Chunk は前の行のまま merge する（gap にしない。§18 render_lines）。
+    入れ替えで消えた segments を引用している要約は書き換えない（基本設計 §12.7「transcript が進んだ後の引用」）。
     """
     # ジョブは行ごと消す。実行中のハンドラは lease の検査（行がない）で結果を書けなくなる（§8 lease_is_current）
     conn.execute("DELETE FROM processing_jobs WHERE meeting_id = ?", (meeting_id,))
-    # まだ merge されていない撮り直しの結果も捨てる（残すと、やり直した結果を次の merge が古い結果で上書きする）
+    # まだ merge されていない撮り直しの結果も捨てる（残すと、やり直しで失敗・除外した Chunk に古い撮り直しの結果が入る）
     conn.execute("DELETE FROM segment_replacements WHERE meeting_id = ?", (meeting_id,))
     for chunk in repo.list_chunks(conn, meeting_id):
-        repo.delete_segments_of_chunk(conn, chunk.id)
         repo.update_chunk(conn, chunk.id, stt_status="pending")
     repo.update_meeting(conn, meeting_id, stt_model_used=stt_model, status="transcribing")
     return on_finalized(conn, meeting_id)
@@ -2667,7 +2684,7 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | `merge_transcript` | 変えない | 変えない（`transcribing`。ただし書き込みをコミット済みなら進んだまま。下記） | 要約ジョブを作らない。この merge が終わる前に置いた入れ替え待ちの撮り直し（控えた merge の id で判定）があれば、merge を作り直す（`rerun_merge_for_staged`。下記） | 失敗したジョブの再試行。除外の対象ではない |
 | `synthesize_minutes` | 変えない | `failed`（transcript は閲覧できる。Invariant 2）。ただし既に `completed` なら変えない（下記） | なし | 再試行、または要約の再生成 |
 
-transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk がまだ `completed` でなければ、同じ書き込みトランザクションで segments を消してから入れる。`completed` なら前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。置き換えた Chunk が既に `completed` だった場合は、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。
+transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk がまだ `completed` でなければ、同じ書き込みトランザクションで segments を消してから入れる。`completed` なら前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。置き換えた Chunk が既に `completed` だった場合は、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。手動 STT は公開中の segments を消さずに Chunk を `pending` に戻すので、merge を通った行（`repo.has_merged_segments`）がある Chunk は、`completed` でなくても同じく `staged_segments` に置き、次の merge で入れ替える。やり直しの VAD が無音にした Chunk は空の入れ替えを置き（`on_vad_completed`。`ensure_merge_job` より先に置く）、merge で前の行を消す。やり直しの STT に失敗した Chunk は入れ替えを置かないので、除外（`exclude-failed`）すると前の行のまま merge し、行があるので gap にしない（§18 `render_lines`）。
 
 VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で回収されうる。ハンドラの結果とジョブの完了を 1 トランザクションにはせず（Runner とハンドラの契約が変わる）、後続処理の側で書き込み済みの結果を認める。要約だけは結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。その後の `finish_job` が失敗しても、Runner は読み直した行の `job` と `meeting_status` を流してから失敗を送出する（Sweeper が拾わない行なので、流さないと完了が届かない。§13 `_execute`）。回収して戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
 
@@ -3570,11 +3587,16 @@ class Gap:
 
 
 def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tuple[list[TranscriptLine], list[Gap]]:
-    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。"""
+    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。
+
+    STT の再実行で失敗し、前の行を残した Chunk（§12 request_rerun_stt）は gap にしない。行の有無は版を問わずに見る
+    （merge で重複として外れた行だけの Chunk も、文字起こしはできている）。
+    """
     segs = repo.list_segments(conn, meeting_id, merged_version=version)
     lines = [TranscriptLine(s.id, s.source, s.start_ms, s.end_ms, s.text) for s in segs]
+    with_rows = {s.chunk_id for s in repo.list_segments(conn, meeting_id)}
     gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms)
-            for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed"]
+            for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed" and c.id not in with_rows]
     return lines, gaps
 
 
@@ -4704,7 +4726,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # この Chunk の結果を置き換える。結果のコミット後に lease 切れで回収されたジョブの再試行・再実行では、前の attempt の
         # segments が残っている。INSERT OR IGNORE だけでは、件数や区切りが変わった新しい結果と古い行が混ざる（§14）
         current = repo.get_chunk(conn, chunk.id)
-        replaced = current is not None and current.stt_status == "completed"
+        # STT の再実行（§12 request_rerun_stt）は Chunk を pending に戻すが、前の行は消さない。merge を通った行があれば撮り直しと同じ扱い
+        replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
         # 実行中（leased / processing）の merge があれば、初めての完了（手動 STT。§21 transcribe_silent_chunk）でも staged に置く。
         # その merge の書き込みの後にコミットすると版に入らず、ensure_merge_job も一意制約で merge を作れない。
         # staged なら、Runner が merge の完了を記録するときに入れ替え待ち（has_replacements）を見て作り直す
@@ -4716,7 +4739,7 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
             repo.stage_replacement(conn, chunk.meeting_id, chunk.id)
             repo.insert_segments(conn, segments, job_id=job.id, owner=job.lease_owner or "", attempts=job.attempts, staged=True)
         else:
-            # 完了前の attempt の行はどの版にも載っていない（merge は全 Chunk の完了後）ので、その場で置き換える
+            # merge を通っていない行はどの版にも載っていない（merge は全 Chunk の完了後）ので、その場で置き換える
             repo.delete_segments_of_chunk(conn, chunk.id)
             repo.insert_segments(conn, segments, job_id=job.id, owner=job.lease_owner or "", attempts=job.attempts)
         # 前の結果で merge が終わっていれば、新しい結果は作り直す merge まで入れ替わらない。完了済みの merge ジョブを消し、
@@ -5348,7 +5371,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 | エンドポイント | 前提 | 満たさないとき | 理由 |
 | --- | --- | --- | --- |
-| `POST …/transcript/rerun` | 会議が確定後（`transcribing`〜`failed`）。`sttModel` は `null` か配置済みのモデル | 422 `VALIDATION` | 確定前に通すと会議が `transcribing` に進み、以後の Chunk の PUT が 409 になる（録音の保存が止まる）。未配置のモデルは、既存の transcript を消した後で全 Chunk が `MODEL_MISSING` の待機に入る |
+| `POST …/transcript/rerun` | 会議が確定後（`transcribing`〜`failed`）。`sttModel` は `null` か配置済みのモデル | 422 `VALIDATION` | 確定前に通すと会議が `transcribing` に進み、以後の Chunk の PUT が 409 になる（録音の保存が止まる）。未配置のモデルは、全 Chunk が `MODEL_MISSING` の待機に入り、前の版のまま transcript が進まない |
 | `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る |
 | `PUT /v1/settings` | `language` は `ja` / `en` / `auto`、`sttModel` は Whisper のモデル名、`vadSamplingRatio` は 0〜1（`common.clean_settings`） | 422 `VALIDATION`。1 つも保存しない | `sttModel` / `llmModel` の空文字は「指定を外して自動選定に戻す」。変更したら `refresh_stt` / `refresh_llm` で選定をやり直す（§13.1） |
 | `POST …/jobs/exclude-failed`（§21.4） | 会議が存在する | 404 `NOT_FOUND` | 確かめないと外部キー違反で 500 になる |
@@ -5496,7 +5519,7 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             # 確定前（録音中）に通すと会議が transcribing に進み、以後の Chunk の PUT が「確定済み」の 409 になる
             return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         if req.sttModel is not None and req.sttModel not in ctx.models.installed_stt:
-            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（既存の transcript は消した後）
+            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（前の版のまま transcript が進まない）
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
     return {"jobsCreated": n}
@@ -8716,6 +8739,7 @@ from minutes_local.jobs.handlers import handle_transcribe
 from minutes_local.jobs.retry import InvalidAudioError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.stt.fake_provider import FakeSTTProvider
+from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
@@ -8835,6 +8859,91 @@ async def test_regenerate_creates_new_version_and_keeps_notes(client: httpx.Asyn
     assert notes["blocknoteJson"] == [{"type": "p", "content": "手動"}] and notes["revision"] == 1   # Invariant 6
     stale = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": []}, headers={"If-Match": "0"})
     assert stale.status_code == 409
+
+async def _merged_two_chunk_meeting(client: httpx.AsyncClient, runner: JobRunner) -> dict:  # type: ignore[type-arg]
+    """2 Chunk の会議を merge・要約まで終え、その transcript（版 1）を返す。"""
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(30))
+    await finalize(client, "m-1", mic=2)
+    await runner.run_until_idle()
+    before = (await client.get("/v1/meetings/m-1/transcript")).json()
+    assert before["transcriptVersion"] == 1 and before["segments"] and not before["gaps"]
+    return before   # type: ignore[no-any-return]
+
+
+async def test_rerun_keeps_published_transcript_until_its_merge_replaces_it(client: httpx.AsyncClient, ctx: AppContext,
+                                                                           runner: JobRunner) -> None:
+    """手動 STT は公開中の segments を消さない。やり直しの結果は merge が版を上げるときに入れ替える（§12 request_rerun_stt）。"""
+    # Arrange
+    before = await _merged_two_chunk_meeting(client, runner)
+    old_texts = [s["text"] for s in before["segments"]]
+    assert all(not t.startswith("base-") for t in old_texts)
+    # Act 1: 別のモデルで再実行を受け付ける（まだジョブは走らせない）
+    r = await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})
+    assert r.status_code == 202
+    # Assert 1: やり直しの間も、前の版の行を欠かさずに返す
+    during = (await client.get("/v1/meetings/m-1/transcript")).json()
+    assert during["transcriptVersion"] == 1 and [s["text"] for s in during["segments"]] == old_texts
+    assert during["gaps"] == []
+    # Act 2: やり直しを最後まで走らせる
+    await runner.run_until_idle()
+    # Assert 2: 版 2 は新しいモデルの結果だけで、前の行と混ざらない（置き場も空になる）
+    after = (await client.get("/v1/meetings/m-1/transcript")).json()
+    with ctx.db.read() as conn:
+        all_texts = [s.text for s in repo.list_segments(conn, "m-1")]
+        staged = conn.execute("SELECT COUNT(*) AS n FROM staged_segments").fetchone()["n"]
+        marks = conn.execute("SELECT COUNT(*) AS n FROM segment_replacements").fetchone()["n"]
+    assert after["transcriptVersion"] == 2 and after["segments"]
+    assert all(s["text"].startswith("base-") for s in after["segments"])
+    assert all(t.startswith("base-") for t in all_texts)
+    assert staged == 0 and marks == 0
+
+
+async def test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                    runner: JobRunner,
+                                                                                    stt_provider: FakeSTTProvider) -> None:
+    """やり直しの STT に失敗して除外した Chunk は、前の行を残して merge し、gap にしない（§18 render_lines）。"""
+    # Arrange
+    before = await _merged_two_chunk_meeting(client, runner)
+    old_by_seq = {s["chunkSequenceNo"]: s["text"] for s in before["segments"]}
+    stt_provider.fail_first = InvalidAudioError("corrupt")     # 再試行しない失敗。最初に走る 1 Chunk だけ
+    # Act
+    assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    await runner.run_until_idle()
+    with ctx.db.read() as conn:
+        failed = [c for c in repo.list_chunks(conn, "m-1") if c.stt_status == "failed"]
+    assert len(failed) == 1
+    assert (await client.post("/v1/meetings/m-1/jobs/exclude-failed")).json()["excluded"] == 1
+    await runner.run_until_idle()
+    # Assert: 失敗した Chunk は前のモデルの行のまま、もう 1 つは新しいモデルの行になり、gap は出ない
+    after = (await client.get("/v1/meetings/m-1/transcript")).json()
+    by_seq: dict[int, list[str]] = {}
+    for s in after["segments"]:
+        by_seq.setdefault(s["chunkSequenceNo"], []).append(s["text"])
+    kept_seq = failed[0].sequence_no
+    assert after["transcriptVersion"] == 2 and after["gaps"] == []
+    assert old_by_seq[kept_seq] in by_seq[kept_seq] and all(not t.startswith("base-") for t in by_seq[kept_seq])
+    assert all(t.startswith("base-") for t in by_seq[1 - kept_seq])
+
+
+async def test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent(client: httpx.AsyncClient, ctx: AppContext,
+                                                                            runner: JobRunner) -> None:
+    """やり直しの VAD が無音にした Chunk の前の行は、merge で消える（空の入れ替え。§12 on_vad_completed）。"""
+    # Arrange
+    await _merged_two_chunk_meeting(client, runner)
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)          # やり直しの VAD はすべて無音と判定する
+    # Act
+    assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    await runner.run_until_idle()
+    # Assert: 前の行は残らず、版 2 は空になる（無音の Chunk は gap ではない）
+    after = (await client.get("/v1/meetings/m-1/transcript")).json()
+    with ctx.db.read() as conn:
+        remaining = repo.list_segments(conn, "m-1")
+        marks = conn.execute("SELECT COUNT(*) AS n FROM segment_replacements").fetchone()["n"]
+    assert after["transcriptVersion"] == 2 and after["segments"] == [] and after["gaps"] == []
+    assert remaining == [] and marks == 0
+
 ```
 
 ## 23.6 Overlap と Merger
@@ -10491,6 +10600,7 @@ async def test_rerun_rejects_a_model_that_is_not_installed(client: httpx.AsyncCl
     assert (await _detail(client))["sttModelUsed"] == "base"
 
 
+
 async def _all_skipped_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
     ctx.vad = FakeVADProvider(rms_threshold=0.9)          # サーバー VAD がすべて無音と判定する（false negative の再現）
     await create_meeting(client)
@@ -10645,6 +10755,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
 | ハンドラ・完了処理で作った merge を pending のうちに流す | `test_runner_publishes_job_events`、`test_created_merge_job_is_published_while_pending` |
 | VAD false negative の手動 STT（merge の実行中に受け付け・完了しても、作り直した merge が入れる） | `test_manual_transcribe_of_skipped_chunk_reaches_the_transcript`、`test_manual_transcribe_is_refused_unless_the_chunk_is_skipped`、`test_manual_transcribe_is_refused_before_the_transcript_exists`、`test_manual_stt_committed_during_merge_schedules_followup_merge`、`test_manual_stt_finishing_after_running_merge_remerges` |
+| 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent` |
 | 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
 | STT 実行中は要約を lease しない | `test_allowed_types_excludes_summary_while_stt_running` |
