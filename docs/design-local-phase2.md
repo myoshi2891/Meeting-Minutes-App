@@ -1026,11 +1026,11 @@ v4.0 §67〜§68 を継承する。再生成は新しい `version` 行を追加�
 * クライアントは、表示中の transcript が要約と同じ版か新しい版のとき、引用先が transcript にあるかを照合する（詳細設計 client §11 `unresolvedCitations`）。同じ版でも照合する。行の入れ替えはいつも版を上げるのと同じトランザクションで行うので、同じ版なら引用先はそろっていて結果は変わらない。版の比較だけに頼らず、行の有無で決める。表示中の transcript が要約より古い（取得待ち）・まだ無いときだけ照合せず、取り直しを待つ。この間は、どの項目にも transcript への根拠リンクを出さない（飛び先が要約の版の行か分からない。詳細設計 client §11 `citationNotice` の `pending`、§15.1 W12）。
 * 見つからない引用は transcript へ飛ばさない。決定事項・アクションは生成時に保存した逐語引用（`quote`）を「生成時の引用」として出し、話題（引用を持たない）は「根拠の行は作り直されました」と出す。あわせて「transcript が更新されました。必要なら再生成してください」と案内する（再生成は上のとおり利用者の操作でのみ）。
 
-**手動 STT の間の transcript。** 手動 STT（`request_rerun_stt`）は公開中の segments を消さない。受け付けたトランザクションでジョブとまだ入れ替えていない撮り直しの結果（`segment_replacements`）を消し、Chunk を `pending` に戻して vad からやり直す（詳細設計 server §12）。やり直しの結果は、撮り直しと同じく `staged_segments` に置き、merge が次の版を上げるのと同じトランザクションで入れ替える（§8.6、詳細設計 server §8 `repo.promote_replacements`）。その間も `GET /transcript` は前の版を欠かさずに返す。Chunk ごとの扱いは次のとおり（Phase 3 も同じ）。
+**手動 STT の間の transcript。** 手動 STT（`request_rerun_stt`）は公開中の segments を消さない。受け付けたトランザクションでジョブとまだ入れ替えていない撮り直しの結果（`segment_replacements`）、merge を通っていない行（どの版にも載っていない。Phase 3 の Live の結果も含む）を消し、Chunk を `pending` に戻して vad からやり直す（詳細設計 server §12）。やり直しの結果は、撮り直しと同じく `staged_segments` に置き、merge が次の版を上げるのと同じトランザクションで入れ替える（§8.6、詳細設計 server §8 `repo.promote_replacements`）。その間も `GET /transcript` は前の版を欠かさずに返す。Chunk ごとの扱いは次のとおり（Phase 3 も同じ）。
 
 * STT が成功した Chunk：merge を通った行（`merge_reason` が付く。詳細設計 server §8 `repo.has_merged_segments`）があれば、`completed` でなくても入れ替えの経路を通る（詳細設計 server §20 `handle_transcribe`）。
 * VAD が無音（`skipped`）にした Chunk：行の無い入れ替え（空の入れ替え）を置き、merge で前の行を消す（詳細設計 server §12 `on_vad_completed`）。やり直しの結果を正とする。
-* STT に失敗した Chunk：入れ替えを置かない。ジョブの再試行が成功すれば入れ替え、`exclude_failed` で除外すれば前の行のまま merge する。行が残るので gap にしない（詳細設計 server §18 `render_lines`。gap は行の無い `failed` の Chunk だけ）。
+* STT に失敗した Chunk：入れ替えを置かない。ジョブの再試行が成功すれば入れ替え、`exclude_failed` で除外すれば前の行（merge を通った行）のまま merge する。行が残るので gap にしない（merge 前の再実行では前の行が無いので gap になる）（詳細設計 server §18 `render_lines`。gap は行の無い `failed` の Chunk だけ）。
 * Phase 3：merge を通った行は Live の結果とみなさず STT をやり直す。話者の名前（`meeting_speakers`）は消さず、新しい行は時間の重なりで前の話者を引き継ぐ。分離が有効なら、その後の分離は話者の無い行だけに前のラベルへ合わせて付ける（詳細設計 Phase 3 server §8 `request_rerun_stt`、§21 `handle_transcribe`）。
 
 既知の制限：(a) 失敗して除外した Chunk の行は前のモデルの結果のまま残る（`stt_model_used` は新しいモデルを指す）。(b) 無音と判定した Chunk を無音区間の STT（`transcribe_silent_chunk`）で拾い直した後に手動 STT を行い、VAD がまた無音にすると、空の入れ替えで拾い直した行も消える（もう一度、無音区間の STT で拾い直せる）。(c) Phase 3 の話者の引き継ぎは時間の重なりによるもので、分離の区間を保存していない（撮り直しと同じ制限）。録音（WAV）は消さないので、再試行・もう一度の手動 STT で作り直せる。
