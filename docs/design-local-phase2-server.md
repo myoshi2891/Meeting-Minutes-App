@@ -135,15 +135,23 @@ from pathlib import Path
 from typing import Any
 
 
+def _default_data_dir_base() -> str | None:
+    """default_data_dir の元にする環境変数の値（Path にする前の文字列）。macOS・未設定・空なら None。"""
+    if sys.platform == "darwin":
+        return None
+    return os.environ.get("LOCALAPPDATA" if sys.platform.startswith("win") else "XDG_DATA_HOME") or None
+
+
 def default_data_dir() -> Path:
     """OS 別の利用者データディレクトリ（Phase 1 §13）。クラウド同期対象になりやすい場所は避ける。"""
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "minutes-local"
+    base = _default_data_dir_base()
+    if base:
+        return Path(base) / "minutes-local"
     if sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA")
-        return Path(base) / "minutes-local" if base else Path.home() / "minutes-local"
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return Path(xdg) / "minutes-local" if xdg else Path.home() / ".local" / "share" / "minutes-local"
+        return Path.home() / "minutes-local"
+    return Path.home() / ".local" / "share" / "minutes-local"
 
 
 @dataclass(frozen=True)
@@ -226,8 +234,8 @@ def settings_from_env(base: Settings | None = None) -> Settings:
     データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
     icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
     MINUTES_DATA_DIR が無いときの既定（default_data_dir。Windows の LOCALAPPDATA・XDG_DATA_HOME から作る）も同じく確かめる
-    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR は Path にする前の文字列で確かめる（POSIX の Path は
-    「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
+    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR も既定の元の環境変数も Path にする前の文字列で確かめる
+    （POSIX の Path は「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
     ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
     """
     s = base or Settings()
@@ -238,8 +246,12 @@ def settings_from_env(base: Settings | None = None) -> Settings:
         if _NETWORK_DATA_DIR.match(data_dir):
             raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
-    elif _NETWORK_DATA_DIR.match(str(s.data_dir)):
-        raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {str(s.data_dir)!r}. Set MINUTES_DATA_DIR to a local path")
+    else:
+        # 既定のままなら、元の環境変数を Path にする前の文字列でも確かめる（XDG_DATA_HOME=smb://host/share は Path で smb:/host/… になる）
+        raw = _default_data_dir_base() if s.data_dir == default_data_dir() else None
+        shown = raw if raw is not None and _NETWORK_DATA_DIR.match(raw) else str(s.data_dir)
+        if _NETWORK_DATA_DIR.match(shown):
+            raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {shown!r}. Set MINUTES_DATA_DIR to a local path")
     if port and port.isdigit():
         kwargs["port"] = int(port)
     web_dir = os.environ.get("MINUTES_WEB_DIR")
@@ -4492,6 +4504,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from ..db import repo
 from ..db.connection import now_ms
@@ -4517,6 +4531,12 @@ log = logging.getLogger(__name__)
 DEFAULT_LLM_CTX_TOKENS = 8192
 # VAD が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする
 VAD_RECHECK_TIMEOUT_S = 10.0
+# 確かめ直しの読み取りは既定の executor（asyncio.to_thread。VAD・STT なども使う）ではなく、専用の上限付きのスレッドで行う。
+# 打ち切った読み取りのスレッドは止められないので、終わるまで枠を占めたままにする。枠が無ければ読み取りを始めずに打ち切り扱いにする
+# （取り外し中の記憶装置で止まった読み取りが積み重なり、共有の executor を使い切って他のジョブまで止めないため）
+VAD_RECHECK_MAX_WORKERS = 2
+_recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
+_recheck_executor = ThreadPoolExecutor(max_workers=VAD_RECHECK_MAX_WORKERS, thread_name_prefix="vad-recheck")
 
 
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
@@ -4538,7 +4558,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
     except InvalidWavError as e:
         repaired: bytes | None = None
-        recheck_timed_out = False
+        recheck_failure: str | None = None
         async with ctx.db.write() as conn:
             # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
             # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
@@ -4551,16 +4571,17 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
                 # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
                 # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
-                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない
+                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない。
+                # 止まったスレッドが共有の executor を埋めないよう、専用の上限付きのスレッドで読む（_recheck_stored_pcm）
                 if current is not None:
                     try:
-                        repaired = await asyncio.wait_for(asyncio.to_thread(_read_stored_pcm, ctx, current), VAD_RECHECK_TIMEOUT_S)
-                    except TimeoutError:
-                        recheck_timed_out = True
-                if repaired is None and not recheck_timed_out:
+                        repaired = await _recheck_stored_pcm(ctx, current)
+                    except TimeoutError as te:
+                        recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
+                if repaired is None and recheck_failure is None:
                     repo.update_chunk(conn, chunk.id, save_status="missing")
-        if recheck_timed_out:
-            raise JobTimeoutError(f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s") from e
+        if recheck_failure is not None:
+            raise JobTimeoutError(recheck_failure) from e
         if repaired is None:
             raise InvalidAudioError(str(e)) from e
         pcm = repaired
@@ -4583,6 +4604,24 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
         return read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
     except (InvalidWavError, OSError):
         return None
+
+
+async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
+    """_read_stored_pcm を専用のスレッドで行い、VAD_RECHECK_TIMEOUT_S で打ち切る（TimeoutError）。
+
+    枠（VAD_RECHECK_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。打ち切った後もスレッドが止まっている間は返さない。
+    枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）
+    """
+    slots = _recheck_slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
+    try:
+        future = _recheck_executor.submit(_read_stored_pcm, ctx, chunk)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    return await asyncio.wait_for(asyncio.wrap_future(future), VAD_RECHECK_TIMEOUT_S)
 
 
 def _stt_model_for(ctx: AppContext, meeting_id: str, conn) -> str | None:  # type: ignore[no-untyped-def]
@@ -7370,10 +7409,12 @@ def test_settings_from_env_accepts_local_data_dir(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize(("platform", "var", "value"), [("win32", "LOCALAPPDATA", r"\\attacker.example\share\AppData\Local"),
-                                                       ("linux", "XDG_DATA_HOME", "//attacker.example/share/data")])
+                                                       ("linux", "XDG_DATA_HOME", "//attacker.example/share/data"),
+                                                       ("linux", "XDG_DATA_HOME", "smb://attacker.example/share")])
 def test_settings_from_env_refuses_network_default_data_dir(monkeypatch: pytest.MonkeyPatch, platform: str, var: str, value: str) -> None:
     """MINUTES_DATA_DIR が無くても、既定のデータディレクトリ（LOCALAPPDATA・XDG_DATA_HOME から作る）がネットワーク上なら拒否する（§4.4）。"""
-    # Arrange: リダイレクトされたプロファイルなどで、既定の元になる環境変数が UNC パスを指している
+    # Arrange: リダイレクトされたプロファイルなどで、既定の元になる環境変数が UNC パス・URL を指している
+    # （URL は Path にすると「smb:/attacker…」に縮むので、Path にする前の文字列で確かめないと通ってしまう）
     from minutes_local import config
     monkeypatch.delenv("MINUTES_DATA_DIR", raising=False)
     monkeypatch.setattr(config.sys, "platform", platform)
@@ -7406,6 +7447,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -8444,6 +8486,51 @@ async def test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeou
                 after = repo.get_chunk(conn, chunk.id)
     finally:
         release.set()   # 止めた読み取りのスレッドを終わらせる（残すと pytest の終了を待たせる）
+    assert after is not None and after.save_status != "missing"
+
+
+async def test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run(client: httpx.AsyncClient, ctx: AppContext,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """打ち切った確かめ直しの読み取りは、スレッドが終わるまで専用の枠を占める。枠が無ければ読み取りを始めずに TIMEOUT にする。
+
+    共有の executor（asyncio.to_thread）で読むと、止まった読み取りが積み重なって VAD・STT などの to_thread まで止める。
+    """
+    # Arrange: 専用の枠をこのテスト用に作り直す（他のテストと共有しない）。読み取りは止まったままになる
+    await _seed(client, 1)
+    async with ctx.db.write() as conn:
+        vad = repo.lease_job(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+        chunk = repo.get_chunk(conn, vad.chunk_id or "")
+    assert chunk is not None
+    (ctx.settings.data_dir / chunk.local_path).write_bytes(b"corrupted")
+    release = threading.Event()
+    started: list[int] = []
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes | None:
+        started.append(1)
+        release.wait(10)
+        return None
+    executor = ThreadPoolExecutor(max_workers=handlers.VAD_RECHECK_MAX_WORKERS)
+    monkeypatch.setattr(handlers, "_recheck_slots", threading.BoundedSemaphore(handlers.VAD_RECHECK_MAX_WORKERS))
+    monkeypatch.setattr(handlers, "_recheck_executor", executor)
+    monkeypatch.setattr(handlers, "_read_stored_pcm", hanging)
+    monkeypatch.setattr(handlers, "VAD_RECHECK_TIMEOUT_S", 0.05)
+    errors: list[str] = []
+    try:
+        # Act: 枠の数より 1 回多く VAD を走らせる（どれも打ち切られ、読み取りのスレッドは止まったまま）
+        for _ in range(handlers.VAD_RECHECK_MAX_WORKERS + 1):
+            with pytest.raises(JobTimeoutError) as info:
+                await asyncio.wait_for(handlers.handle_vad(ctx, vad), 2)
+            errors.append(str(info.value))
+        # Assert: 読み取りを始めたのは枠の数だけ。最後の 1 回は始めずに TIMEOUT になり、共有の executor は使わない
+        assert len(started) == handlers.VAD_RECHECK_MAX_WORKERS
+        assert "busy" in errors[-1]
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 1) == "free"
+    finally:
+        release.set()   # 止めた読み取りのスレッドを終わらせる
+        executor.shutdown(wait=True)
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, chunk.id)
     assert after is not None and after.save_status != "missing"
 
 
