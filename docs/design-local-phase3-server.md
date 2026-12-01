@@ -418,15 +418,23 @@ from pathlib import Path
 from typing import Any
 
 
+def _default_data_dir_base() -> str | None:
+    """default_data_dir の元にする環境変数の値（Path にする前の文字列）。macOS・未設定・空なら None。"""
+    if sys.platform == "darwin":
+        return None
+    return os.environ.get("LOCALAPPDATA" if sys.platform.startswith("win") else "XDG_DATA_HOME") or None
+
+
 def default_data_dir() -> Path:
     """OS 別の利用者データディレクトリ（Phase 1 §13）。クラウド同期対象になりやすい場所は避ける。"""
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "minutes-local"
+    base = _default_data_dir_base()
+    if base:
+        return Path(base) / "minutes-local"
     if sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA")
-        return Path(base) / "minutes-local" if base else Path.home() / "minutes-local"
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return Path(xdg) / "minutes-local" if xdg else Path.home() / ".local" / "share" / "minutes-local"
+        return Path.home() / "minutes-local"
+    return Path.home() / ".local" / "share" / "minutes-local"
 
 
 @dataclass(frozen=True)
@@ -545,8 +553,8 @@ def settings_from_env(base: Settings | None = None) -> Settings:
     データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
     icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
     MINUTES_DATA_DIR が無いときの既定（default_data_dir。Windows の LOCALAPPDATA・XDG_DATA_HOME から作る）も同じく確かめる
-    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR は Path にする前の文字列で確かめる（POSIX の Path は
-    「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
+    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR も既定の元の環境変数も Path にする前の文字列で確かめる
+    （POSIX の Path は「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
     ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
     """
     s = base or Settings()
@@ -557,8 +565,12 @@ def settings_from_env(base: Settings | None = None) -> Settings:
         if _NETWORK_DATA_DIR.match(data_dir):
             raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
-    elif _NETWORK_DATA_DIR.match(str(s.data_dir)):
-        raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {str(s.data_dir)!r}. Set MINUTES_DATA_DIR to a local path")
+    else:
+        # 既定のままなら、元の環境変数を Path にする前の文字列でも確かめる（XDG_DATA_HOME=smb://host/share は Path で smb:/host/… になる）
+        raw = _default_data_dir_base() if s.data_dir == default_data_dir() else None
+        shown = raw if raw is not None and _NETWORK_DATA_DIR.match(raw) else str(s.data_dir)
+        if _NETWORK_DATA_DIR.match(shown):
+            raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {shown!r}. Set MINUTES_DATA_DIR to a local path")
     if port and port.isdigit():
         kwargs["port"] = int(port)
     web_dir = os.environ.get("MINUTES_WEB_DIR")
@@ -4162,6 +4174,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..db import repo, repo_phase3
@@ -4190,6 +4203,12 @@ log = logging.getLogger(__name__)
 DEFAULT_LLM_CTX_TOKENS = 8192
 # VAD が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする
 VAD_RECHECK_TIMEOUT_S = 10.0
+# 確かめ直しの読み取りは既定の executor（asyncio.to_thread。VAD・STT なども使う）ではなく、専用の上限付きのスレッドで行う。
+# 打ち切った読み取りのスレッドは止められないので、終わるまで枠を占めたままにする。枠が無ければ読み取りを始めずに打ち切り扱いにする
+# （取り外し中の記憶装置で止まった読み取りが積み重なり、共有の executor を使い切って他のジョブまで止めないため）
+VAD_RECHECK_MAX_WORKERS = 2
+_recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
+_recheck_executor = ThreadPoolExecutor(max_workers=VAD_RECHECK_MAX_WORKERS, thread_name_prefix="vad-recheck")
 
 
 def read_chunk_pcm(ctx: AppContext, chunk: AudioChunk, max_samples: int | None = None) -> bytes:
@@ -4220,6 +4239,24 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
         return read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, ctx.codec)
     except (InvalidWavError, OSError):
         return None
+
+
+async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
+    """_read_stored_pcm を専用のスレッドで行い、VAD_RECHECK_TIMEOUT_S で打ち切る（TimeoutError）。
+
+    枠（VAD_RECHECK_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。打ち切った後もスレッドが止まっている間は返さない。
+    枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）
+    """
+    slots = _recheck_slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
+    try:
+        future = _recheck_executor.submit(_read_stored_pcm, ctx, chunk)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    return await asyncio.wait_for(asyncio.wrap_future(future), VAD_RECHECK_TIMEOUT_S)
 
 
 def _stt_model_for(ctx: AppContext, meeting_id: str, conn) -> str | None:  # type: ignore[no-untyped-def]
@@ -4268,7 +4305,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         # 読めないファイル（権限・取り外し。read_chunk_pcm は読み直しても読めなければ OSError のまま返す）も、壊れた WAV と同じく
         # 修復を確かめ直し、無事でなければ missing にする。OSError のまま投げると INTERNAL で再試行を回数切れまで繰り返し、Chunk も missing にならない
         repaired: bytes | None = None
-        recheck_timed_out = False
+        recheck_failure: str | None = None
         async with ctx.db.write() as conn:
             # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（Phase 2 §12 handle_vad）。例外はそのまま投げる。
             # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
@@ -4281,16 +4318,17 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
                 # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
                 # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
-                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない
+                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない。
+                # 止まったスレッドが共有の executor を埋めないよう、専用の上限付きのスレッドで読む（_recheck_stored_pcm）
                 if current is not None:
                     try:
-                        repaired = await asyncio.wait_for(asyncio.to_thread(_read_stored_pcm, ctx, current), VAD_RECHECK_TIMEOUT_S)
-                    except TimeoutError:
-                        recheck_timed_out = True
-                if repaired is None and not recheck_timed_out:
+                        repaired = await _recheck_stored_pcm(ctx, current)
+                    except TimeoutError as te:
+                        recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
+                if repaired is None and recheck_failure is None:
                     repo.update_chunk(conn, chunk.id, save_status="missing")
-        if recheck_timed_out:
-            raise JobTimeoutError(f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s") from e
+        if recheck_failure is not None:
+            raise JobTimeoutError(recheck_failure) from e
         if repaired is None:
             raise InvalidAudioError(str(e)) from e
         pcm = repaired
@@ -8726,7 +8764,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `handle_vad`） | `test_vad_rechecks_chunk_when_read_raises_os_error` |
-| 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す（§21 `handle_vad`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`（Phase 3 の handlers でも通る） |
+| 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す。読み取りは共有の executor ではなく専用の上限付きのスレッド（`VAD_RECHECK_MAX_WORKERS`）で行い、打ち切った読み取りもスレッドが終わるまで枠を占め、枠が無ければ読み取りを始めずに TIMEOUT にする（§21 `handle_vad`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`・`test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run`（Phase 3 の handlers でも通る） |
 | 起動時の復旧（バックアップあり / なし）で録音ファイルから作り直す。復元の途中で止まっても次の起動がやり直す | `test_startup_recovery_rebuilds_meetings_missing_from_database`、`test_interrupted_restore_resumes_on_next_start` |
 | 復旧の控えは警告を出してから消す。警告の前に止まっても次の起動がもう一度知らせる（§2.4・§22 `_warn_recovery`） | `test_recovery_warning_survives_exit_before_it_is_printed` |
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
