@@ -1095,6 +1095,9 @@ def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: boo
         repo.insert_job(conn, chunk.meeting_id, "transcribe_chunk", chunk_id=chunk.id, model_name=model_name)
     else:
         repo.update_chunk(conn, chunk.id, stt_status="skipped")
+        if repo.has_merged_segments(conn, chunk.id):
+            # STT の再実行で無音になった Chunk の前の行は、空の入れ替えで次の merge が消す。ensure_merge_job より先に置く（Phase 2 §12）
+            repo.stage_replacement(conn, chunk.meeting_id, chunk.id)
     ensure_merge_job(conn, chunk.meeting_id, diarize)
     return True
 
@@ -1269,18 +1272,19 @@ def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> Non
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:
-    """STT 再実行：segments を消し、chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
+    """STT 再実行：chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
 
-    消した segments を引用している要約は書き換えない（Phase 2 基本設計 §12.7「transcript が進んだ後の引用」）。
+    公開中の segments と話者の名前（meeting_speakers）は消さない（Phase 2 §12 request_rerun_stt）。やり直しの結果は staged に置いて
+    merge で入れ替え、前の行の話者を引き継ぐ（§21 handle_transcribe の carried）。分離が有効なら、その後の分離は話者の付いた行を
+    変えず、話者の無い行だけに前のラベルへ合わせて付ける（handle_diarize の作り直しの経路）。利用者が付けた名前はそのまま使える。
+    入れ替えで消えた segments を引用している要約は書き換えない（Phase 2 基本設計 §12.7「transcript が進んだ後の引用」）。
     """
     # ジョブは行ごと消す。実行中のハンドラは lease の検査（行がない）で結果を書けなくなる（§8 lease_is_current）
     conn.execute("DELETE FROM processing_jobs WHERE meeting_id = ?", (meeting_id,))
     # まだ merge されていない撮り直しの結果も捨てる（Phase 2 §12 request_rerun_stt）
     conn.execute("DELETE FROM segment_replacements WHERE meeting_id = ?", (meeting_id,))
     for chunk in repo.list_chunks(conn, meeting_id):
-        repo.delete_segments_of_chunk(conn, chunk.id)
         repo.update_chunk(conn, chunk.id, stt_status="pending")
-    conn.execute("DELETE FROM meeting_speakers WHERE meeting_id = ?", (meeting_id,))
     repo.update_meeting(conn, meeting_id, stt_model_used=stt_model, status="transcribing", language_ratio_json=None)
     return on_finalized(conn, meeting_id)
 
@@ -2232,12 +2236,17 @@ class Gap:
 
 
 def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tuple[list[TranscriptLine], list[Gap]]:
-    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。"""
+    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。
+
+    STT の再実行で失敗し、前の行を残した Chunk は gap にしない（Phase 2 §18 render_lines）。
+    """
     segs = repo.list_segments(conn, meeting_id, merged_version=version)
     names = {sp.label: sp.name for sp in repo_phase3.list_speakers(conn, meeting_id)}
     lines = [TranscriptLine(s.id, s.source, s.start_ms, s.end_ms, s.text, s.speaker_id,
                             names.get(s.speaker_id) if s.speaker_id else None, s.language) for s in segs]
-    gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms) for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed"]
+    with_rows = {s.chunk_id for s in repo.list_segments(conn, meeting_id)}
+    gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms)
+            for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed" and c.id not in with_rows]
     return lines, gaps
 
 
@@ -3964,7 +3973,7 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             # 確定前（録音中）に通すと会議が transcribing に進み、以後の Chunk の PUT が「確定済み」の 409 になる
             return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         if req.sttModel is not None and req.sttModel not in ctx.models.installed_stt:
-            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（既存の transcript は消した後）
+            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（前の版のまま transcript が進まない）
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
     return {"jobsCreated": n}
@@ -4434,8 +4443,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         existing = repo_phase3.segments_of_chunk(conn, chunk.id)
         meeting = repo.get_meeting(conn, job.meeting_id)
     # 再利用するのは Live の結果だけ。Chunk が既に completed なら、既存の segments は前の attempt の確定結果
-    # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）
-    if existing and chunk.stt_status != "completed":
+    # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）。
+    # merge を通った行（merge_reason が付く）は、STT の再実行（request_rerun_stt）が残した前の結果で、Live の結果ではない。
+    # 再利用するとやり直しにならないので、撮り直して置き換える
+    if existing and chunk.stt_status != "completed" and all(s.merge_reason is None for s in existing):
         # Live STT の結果を再利用（§2.1）。完了にするのは lease の現行の所有者だけ（Phase 2 基本設計 §9.3）
         async with ctx.db.write() as conn:
             if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
@@ -4454,13 +4465,15 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
             return model_name
         # この Chunk の結果を置き換える。前の結果で merge が終わっていれば作り直して版を上げる（Phase 2 詳細設計 §14・手動 STT と同じ）
         current = repo.get_chunk(conn, chunk.id)
-        replaced = current is not None and current.stt_status == "completed"
+        # STT の再実行は Chunk を pending に戻すが前の行を残す。merge を通った行があれば撮り直しと同じ扱い（Phase 2 §12 handle_transcribe）
+        replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
         # 話者分離が終わっていると、ensure_merge_job は diarize_meeting を作り直さず merge へ進む。
         # 置き換える前の segments の話者を、同じ source で時間の重なりが最大のものから新しい segments へ移す（§21 の割当と同じ規則）。
         # 分離を再実行しないのは、ラベル（S1, S2…）が振り直されて利用者が付けた名前と食い違うため。話者の無い segments は移さない
         # 既知の制限：分離の区間（turns）は保存していないので、引き継げるのは前の話者付き segments の時間範囲だけ。それと時間が
-        # 重ならない新しい segments（前の試行が拾わなかった発話）は話者なしで残る。ここに来るのはコミット後に lease が切れたジョブの
-        # 再試行（同じ音声・同じモデル）だけで、STT の再実行（request_rerun_stt）は segments を消して pending に戻すので通らない
+        # 重ならない新しい segments（前の試行が拾わなかった発話）は話者なしで残る。ここに来るのは、コミット後に lease が切れたジョブの
+        # 再試行（同じ音声・同じモデル）と、STT の再実行（request_rerun_stt。前の行を残して pending に戻す）。再実行では、分離が有効なら
+        # その後の分離が話者の無い segments に前のラベルへ合わせて付ける（handle_diarize の作り直しの経路）
         previous = repo_phase3.segments_of_chunk(conn, chunk.id) if replaced else []
         # 実行中の merge があれば、初めての完了（手動 STT）でも staged に置く。その merge の書き込みの後にコミットすると版に入らず、
         # 一意制約で merge も作れない。Runner が merge の完了で入れ替え待ちを見て作り直す（Phase 2 §12 handle_transcribe）。
@@ -6095,6 +6108,29 @@ async def test_live_job_created_on_put_and_reused_after_finalize(client3: httpx.
     assert (await client3.get("/v1/meetings/m-1")).json()["liveState"] == "STOPPED"     # recording 終了
 
 
+async def test_rerun_after_live_reuse_transcribes_again(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                        stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 handle_transcribe）。"""
+    # Arrange: Live の結果を再利用して merge まで終えた会議
+    await create_meeting(client3)
+    await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await runner3.run_until_idle()
+    await finalize(client3, "m-1", mic=1)
+    await runner3.run_until_idle()
+    calls_before = len(stt_provider.calls)
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    await runner3.run_until_idle()
+    # Assert: STT を呼び直し、版が上がる（前の行と混ざらない）
+    with ctx3.db.read() as conn:
+        m = repo.get_meeting(conn, "m-1")
+        segs = repo.list_segments(conn, "m-1")
+    assert len(stt_provider.calls) == calls_before + 1
+    assert m.status == "completed" and m.transcript_version == 2
+    assert len(segs) == 6 and all(s.merged_version == 2 for s in segs)
+
+
 async def test_live_state_degrades_with_lag(client3: httpx.AsyncClient, ctx3: AppContext) -> None:
     await create_meeting(client3)
     await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
@@ -6216,6 +6252,28 @@ async def test_transcribe_retry_after_diarize_keeps_speakers(client3: httpx.Asyn
     assert m.transcript_version == 2 and len(diarization_provider.calls) == 1
     assert {s.speaker_id for s in segs if s.source == "mic"} == {"S1"}
     assert {s.speaker_id for s in segs if s.source == "system"} == {"S2", "S3"}
+
+
+async def test_rerun_keeps_speaker_names_and_carries_speakers(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                              diarization_provider: FakeDiarizationProvider,
+                                                              stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行は利用者が付けた話者の名前を消さず、新しい segments は前の話者を引き継ぐ（§8 request_rerun_stt）。"""
+    # Arrange: 分離と merge まで終え、S1 に名前を付ける
+    await _two_source_meeting(client3, stt_provider)
+    await runner3.run_until_idle()
+    await client3.put("/v1/meetings/m-1/speakers", json={"speakers": [{"label": "S1", "name": "田中"}]})
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    during = (await client3.get("/v1/meetings/m-1/transcript")).json()
+    await runner3.run_until_idle()
+    # Assert: やり直しの間も後も、mic の行は S1（田中）のまま
+    assert during["transcriptVersion"] == 1 and during["segments"]
+    tr = (await client3.get("/v1/meetings/m-1/transcript")).json()
+    assert tr["transcriptVersion"] == 2
+    mic = [s for s in tr["segments"] if s["source"] == "mic"]
+    system = [s for s in tr["segments"] if s["source"] == "system"]
+    assert mic and all(s["speakerId"] == "S1" and s["speakerName"] == "田中" for s in mic)
+    assert system and {s["speakerId"] for s in system} == {"S2", "S3"}
 
 
 async def test_diarize_failure_does_not_block_merge(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
@@ -8736,10 +8794,12 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | §2 の判断 | テスト |
 | --- | --- |
 | Live：PUT 直後に生成、VAD なし、確定パイプラインに触れない、finalize 後に再利用 | `test_live_job_created_on_put_and_reused_after_finalize` |
+| STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 `handle_transcribe`） | `test_rerun_after_live_reuse_transcribes_again` |
 | Live State（RUNNING / DEGRADED / STOPPED） | `test_live_state_degrades_with_lag` |
 | Live の小区分既定オフと警告 | `test_live_disabled_on_small_tier_by_default` |
 | 話者ラベル割当・名前は利用者・LLM 入力の `[S1:名前]` | `test_diarize_assigns_labels_and_names_are_user_assigned` |
 | 話者分離の後に transcribe の再試行で segments を置き換えても話者を引き継ぐ（分離は再実行しない） | `test_transcribe_retry_after_diarize_keeps_speakers` |
+| STT の再実行は話者の名前（`meeting_speakers`）を消さず、新しい segments は前の話者を引き継ぐ（§8 `request_rerun_stt`） | `test_rerun_keeps_speaker_names_and_carries_speakers` |
 | 無音と判定した Chunk の手動 STT は分離を作り直し、拾い直した segments だけに話者を付ける（前の話者・名前付きのラベルは変えない） | `test_manual_transcribe_of_skipped_chunk_gets_speakers_without_relabeling` |
 | 作り直した分離のラベルは、重なりの合計が最大になる 1 対 1 の対応で前のラベルを継ぐ（貪欲法ではない）。分かれた話者は重なりの大きい方だけが継ぎ、まとまった話者は 1 つだけ継ぎ、相手の無いラベルは新しいラベルになる（`_align_labels`） | `test_align_labels_maximizes_total_overlap_instead_of_taking_the_largest_pair_first`・`test_align_labels_handles_split_merged_and_unmatched_speakers` |
 | 手動 STT の Chunk が分離の実行中に完了したら、実行中の分離を pending に戻して結果を捨てさせ、その Chunk を含めて分離し直してから merge する（§8 `on_transcribe_completed`・`repo_phase3.requeue_running_job`） | `test_manual_stt_finishing_during_diarize_reruns_the_diarize` |
