@@ -220,7 +220,8 @@ class Settings:
 
 
 # ネットワーク上の場所（UNC パス「\\host\share」「//host/share」・拡張長の「\\?\UNC\…」、URL「scheme://」）。
-# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く
+# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く。
+# URL の scheme は 2 文字以上に限る（1 文字にすると Windows のドライブ文字の「C://minutes」を URL とみなして拒否する。1 文字の scheme は登録されていない）
 _NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Za-z0-9+.-]+://)")
 
 
@@ -4610,7 +4611,9 @@ async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | Non
     """_read_stored_pcm を専用のスレッドで行い、VAD_RECHECK_TIMEOUT_S で打ち切る（TimeoutError）。
 
     枠（VAD_RECHECK_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。打ち切った後もスレッドが止まっている間は返さない。
-    枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）
+    枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）。
+    枠が空くのを待たない。枠が無いときも打ち切りと同じ JobTimeoutError（TIMEOUT）で、回数（max_attempts）を 1 回使う。
+    回数を使わない待ちにすると、止まった読み取りが枠を占め続ける間、VAD ジョブが回数切れにならずに再試行を繰り返す
     """
     slots = _recheck_slots   # 返す先を取った時点のものに固定する
     if not slots.acquire(blocking=False):
@@ -7396,7 +7399,7 @@ def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: py
     assert "network location" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("data_dir", [r"\\?\C:\minutes", r"C:\minutes", "/srv/minutes", "private/phase1-data"])
+@pytest.mark.parametrize("data_dir", [r"\\?\C:\minutes", r"C:\minutes", "C://minutes", "/srv/minutes", "private/phase1-data"])
 def test_settings_from_env_accepts_local_data_dir(monkeypatch: pytest.MonkeyPatch, data_dir: str) -> None:
     """拒否の対照：ローカルのパス（拡張長のドライブ・相対パスを含む）はそのまま使う。"""
     # Arrange
