@@ -2853,6 +2853,7 @@ stateDiagram-v2
 | 旧ワーカーの結果書き込み | `repo.insert_segments` が `lease_is_current` で弾く | 失効した結果が UNIQUE 行を先取りし、正規の再試行の結果が捨てられるのを防ぐ |
 | 旧ワーカーの VAD 書き込み | `handlers.handle_vad` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば Chunk も `on_vad_completed` も書かない（モデル未配置の分岐も同じ） | 回数切れで `failed` になった vad ジョブを残したまま Chunk が進む |
 | 読めなかった Chunk の missing | `handlers._recover_unreadable_chunk`（`handle_vad`・`handle_transcribe` の共通）が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば missing を書かずに `InvalidAudioError` を投げる。現行なら同じロックの下で保存済みファイルを確かめ直し（`_recheck_stored_pcm`）、修復済みならその音声で続け、打ち切りなら missing にせず TIMEOUT。`handle_transcribe` は Overlap に使う前の Chunk が読めなくても Overlap なしで続け、どちらの Chunk も missing にしない | 失効した旧ワーカーが、再 PUT で修復済み・再試行中の Chunk を missing にし、再試行しない INVALID_AUDIO で止める。前の Chunk の欠損で、読める今の Chunk まで missing になる |
+| 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す。STT の前の Chunk の打ち切りは Overlap なしで続ける | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
 | lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
@@ -4534,7 +4535,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future
+from typing import TypeVar
 
 from ..db import repo
 from ..db.connection import now_ms
@@ -4569,6 +4572,13 @@ VAD_RECHECK_MAX_WORKERS = 2
 # 打ち切った後も止まったままの読み取りがあると、サーバーの終了（インタープリタの終了）がその読み取りを待って止まる。
 # デーモンのスレッドは読むだけで何も書かないので、終了時に置き去りにしてよい。同時に動く数は _recheck_slots が抑える
 _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
+# ジョブ（VAD・STT・圧縮）の最初の音声の読み取りの上限（秒）と枠。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
+# 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
+# 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）なので、枠が尽きるのは止まった読み取りが溜まったときだけ
+CHUNK_READ_TIMEOUT_S = 30.0
+CHUNK_READ_MAX_WORKERS = 8
+_read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
+_T = TypeVar("_T")
 
 
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
@@ -4587,7 +4597,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
         return None
     try:
-        pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
+        pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
     except InvalidWavError as e:
         pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     result = await asyncio.to_thread(ctx.vad.detect, pcm)
@@ -4647,26 +4657,55 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
         return None
 
 
-def _start_recheck_read(ctx: AppContext, chunk: AudioChunk) -> Future[bytes | None]:
-    """_read_stored_pcm をデーモンのスレッドで始め、その結果を Future で返す。
+def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
+    """fn（音声の読み取り）をデーモンのスレッドで始め、その結果を Future で返す。
 
     asyncio.wait_for の打ち切りで Future が取り消されたら（まだ始まっていなければ）読まずに終わる。
-    _read_stored_pcm の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）
+    fn の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）。
+    既定の executor（asyncio.to_thread）は使わない。止まった読み取りのスレッドが VAD・STT の to_thread を埋め、終了時の join でサーバーの停止も止める
     """
-    future: Future[bytes | None] = Future()
+    future: Future[_T] = Future()
 
     def run() -> None:
         if not future.set_running_or_notify_cancel():
             return
         try:
-            result = _read_stored_pcm(ctx, chunk)
+            result = fn()
         except BaseException as exc:
             future.set_exception(exc)
             return
         future.set_result(result)
 
-    threading.Thread(target=run, name="vad-recheck", daemon=True).start()
+    threading.Thread(target=run, name=name, daemon=True).start()
     return future
+
+
+async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
+    """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
+
+    ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
+    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（CHUNK_READ_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。枠が無ければ読み取りを始めずに JobTimeoutError にする
+    （待たない。確かめ直しの _recheck_stored_pcm と同じ理由）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
+    """
+    slots = _read_slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise JobTimeoutError(f"chunk read skipped: all read workers are busy ({what})")
+    try:
+        future = _start_daemon_read(fn, "chunk-read")
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), CHUNK_READ_TIMEOUT_S)
+    except TimeoutError as e:
+        # TimeoutError は OSError の子。読み取り自体の TimeoutError（ETIMEDOUT など）は、終わった Future から来る。
+        # それは読めないファイルとして投げ直す。打ち切り（Future はまだ動いているか、始まる前に取り消された）だけを JobTimeoutError にする。
+        # 変えないと、呼び出し側の except OSError が打ち切りを拾い、確かめ直しへ進む
+        if future.done() and not future.cancelled():
+            raise
+        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}") from e
 
 
 async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
@@ -4681,7 +4720,7 @@ async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | Non
     if not slots.acquire(blocking=False):
         raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
     try:
-        future = _start_recheck_read(ctx, chunk)
+        future = _start_daemon_read(lambda: _read_stored_pcm(ctx, chunk), "vad-recheck")
     except BaseException:
         slots.release()
         raise
@@ -4729,7 +4768,7 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
 
     try:
-        pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
+        pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
     except InvalidWavError as e:
         # VAD と同じく、lease の確認と修復の確かめ直しを通してから missing にする（_recover_unreadable_chunk）
         pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
@@ -4737,9 +4776,11 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     if prev is not None:
         # 前の Chunk は Overlap に使うだけ。読めなければ Overlap なしで続ける。前の Chunk の欠損はその Chunk のジョブが扱うので、
         # ここでは missing にしない（今の Chunk を missing にすると、読める音声の STT まで止まる）
+        prev_chunk = prev   # lambda に渡す（mypy は外側の絞り込みを lambda の中へ持ち込まない）
         try:
-            prev_pcm = read_pcm(ctx.settings.data_dir, prev.local_path, prev.sha256)
-        except (InvalidWavError, OSError) as e:
+            prev_pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, prev_chunk.local_path, prev_chunk.sha256),
+                                            prev_chunk.id)
+        except (InvalidWavError, OSError, JobTimeoutError) as e:   # 打ち切りでも Overlap なしで続ける
             log.warning("overlap skipped: previous chunk %s unreadable: %s", prev.id, e)
 
     th = ctx.settings.thresholds
@@ -8679,6 +8720,82 @@ async def test_transcribe_with_unreadable_previous_chunk_runs_without_overlap(cl
     assert after is not None and after.save_status != "missing" and after.stt_status == "completed"
     assert prev_after is not None and prev_after.save_status == first.save_status
     assert len(stt_provider.calls[-1].pcm) == len(sine_pcm(30))
+
+
+async def _lease_reader_job(ctx: AppContext, runner: JobRunner, job_type: str) -> Job:
+    """音声を読むジョブ（vad_chunk / transcribe_chunk）を 1 件 lease する。transcribe は VAD を済ませてから。"""
+    if job_type == "transcribe_chunk":
+        await _run_until_job(ctx, runner, "transcribe_chunk")
+    async with ctx.db.write() as conn:
+        job = repo.lease_job(conn, "w-1", [job_type], now_ms())
+    assert job is not None
+    return job
+
+
+@pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
+async def test_chunk_read_runs_off_event_loop_and_times_out(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                            monkeypatch: pytest.MonkeyPatch, job_type: str) -> None:
+    """VAD・STT の音声の読み取りはイベントループではなくデーモンのスレッドで行い、CHUNK_READ_TIMEOUT_S で打ち切って TIMEOUT にする。
+
+    ループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。打ち切った読み取りは無事か分からないので missing にしない
+    """
+    # Arrange: 読み取りが止まる（取り外し中の記憶装置など）。読んだスレッドを控える
+    await _seed(client, 1)
+    job = await _lease_reader_job(ctx, runner, job_type)
+    release = threading.Event()
+    readers: list[threading.Thread] = []
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        readers.append(threading.current_thread())
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers, "read_pcm", hanging)
+    monkeypatch.setattr(handlers, "_read_slots", threading.BoundedSemaphore(4), raising=False)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    handler = handlers.handle_vad if job_type == "vad_chunk" else handlers.handle_transcribe
+    try:
+        # Act
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handler(ctx, job), 5)
+    finally:
+        release.set()   # 止めた読み取りのスレッドを終わらせる
+    # Assert: 読み取りはメインスレッド（イベントループ）ではなく、終了を止めないデーモンのスレッドで動いた。Chunk は missing にしない
+    assert readers and all(t is not threading.main_thread() and t.daemon for t in readers)
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, job.chunk_id or "")
+    assert after is not None and after.save_status != "missing"
+
+
+async def test_chunk_read_fails_fast_when_read_workers_are_busy(client: httpx.AsyncClient, ctx: AppContext,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """打ち切った読み取りはスレッドが終わるまで枠を占める。枠が無ければ読み取りを始めずに TIMEOUT にする（待たない）。"""
+    # Arrange: 枠を 1 つにし、読み取りは止まったままになる
+    await _seed(client, 1)
+    async with ctx.db.write() as conn:
+        vad = repo.lease_job(conn, "w-1", ["vad_chunk"], now_ms())
+    assert vad is not None
+    release = threading.Event()
+    started: list[bool] = []
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        started.append(True)
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers, "read_pcm", hanging)
+    monkeypatch.setattr(handlers, "_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    errors: list[str] = []
+    try:
+        # Act: 1 回目は打ち切られ、読み取りのスレッドは枠を持ったまま止まっている。2 回目を走らせる
+        for _ in range(2):
+            with pytest.raises(JobTimeoutError) as info:
+                await asyncio.wait_for(handlers.handle_vad(ctx, vad), 5)
+            errors.append(str(info.value))
+    finally:
+        release.set()
+    # Assert: 読み取りを始めたのは 1 回だけで、2 回目は枠が無いことを理由に TIMEOUT
+    assert started == [True]
+    assert "busy" in errors[-1]
 
 
 async def test_merge_from_expired_lease_does_not_write_transcript(client: httpx.AsyncClient, ctx: AppContext,
