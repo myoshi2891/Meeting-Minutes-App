@@ -678,7 +678,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
 | `TIMEOUT` | STT / LLM が上限時間を超過 | yes | backoff |
-| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致 | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける（詳細設計 server §12 `handle_vad`）。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
+| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致 | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §12 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
 | `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | yes（1 回のみ） | 再生成時は temperature を下げる。2 回目失敗で `failed` |
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
 | `INTERNAL` | その他例外 | yes | backoff |
@@ -782,7 +782,7 @@ confidence = clamp(exp(avg_logprob), 0, 1) × (1 − no_speech_prob)
 
 ## 10.5 冪等性
 
-`transcript_segments` の `UNIQUE (chunk_id, segment_index)` と `INSERT OR IGNORE` により、同一ジョブが二重実行されても行は増えない。ただし**モデルを変えて再実行**する場合は既存行を新しい結果で置き換える必要がある。「STT 再実行」操作（§14）は行を消さずに Chunk を `pending` に戻し、やり直しの結果は撮り直しと同じく `staged_segments` に置いて、次の `merge_transcript` が `transcript_version` を進めるのと同じトランザクションで入れ替える（§8.6、§12.7「手動 STT の間の transcript」）。やり直しの間も公開中の版は欠けない。
+`transcript_segments` の `UNIQUE (chunk_id, segment_index)` と `INSERT OR IGNORE` により、同一ジョブが二重実行されても行は増えない。ただし**モデルを変えて再実行**する場合は既存行を新しい結果で置き換える必要がある。「STT 再実行」操作（§14）は merge を通った行（`merge_reason` が付く。公開中の版に載っている）を消さない。受け付けたトランザクションで、ジョブ・まだ入れ替えていない撮り直しの結果（`segment_replacements`）・merge を通っていない行（`merge_reason` が NULL。どの版にも載っていない）を消し、Chunk を `pending` に戻す（詳細設計 server §12 `request_rerun_stt`）。やり直しの最初の結果は、その Chunk に merge を通った行があるか、会議に実行中（`leased` / `processing`）の merge があれば、撮り直しと同じく `staged_segments` に置き、次の `merge_transcript` が `transcript_version` を進めるのと同じトランザクションで入れ替える（§8.6、§12.7「手動 STT の間の transcript」）。どちらも無い Chunk（merge 前の再実行）は、公開中の版に載る行が無いので `transcript_segments` へ直接書く（詳細設計 server §20 `handle_transcribe`）。どちらでも、やり直しの間に公開中の版は欠けない。
 
 ---
 
@@ -1026,7 +1026,7 @@ v4.0 §67〜§68 を継承する。再生成は新しい `version` 行を追加�
 * クライアントは、表示中の transcript が要約と同じ版か新しい版のとき、引用先が transcript にあるかを照合する（詳細設計 client §11 `unresolvedCitations`）。同じ版でも照合する。行の入れ替えはいつも版を上げるのと同じトランザクションで行うので、同じ版なら引用先はそろっていて結果は変わらない。版の比較だけに頼らず、行の有無で決める。表示中の transcript が要約より古い（取得待ち）・まだ無いときだけ照合せず、取り直しを待つ。この間は、どの項目にも transcript への根拠リンクを出さない（飛び先が要約の版の行か分からない。詳細設計 client §11 `citationNotice` の `pending`、§15.1 W12）。
 * 見つからない引用は transcript へ飛ばさない。決定事項・アクションは生成時に保存した逐語引用（`quote`）を「生成時の引用」として出し、話題（引用を持たない）は「根拠の行は作り直されました」と出す。あわせて「transcript が更新されました。必要なら再生成してください」と案内する（再生成は上のとおり利用者の操作でのみ）。
 
-**手動 STT の間の transcript。** 手動 STT（`request_rerun_stt`）は公開中の segments を消さない。受け付けたトランザクションでジョブとまだ入れ替えていない撮り直しの結果（`segment_replacements`）、merge を通っていない行（どの版にも載っていない。Phase 3 の Live の結果も含む）を消し、Chunk を `pending` に戻して vad からやり直す（詳細設計 server §12）。やり直しの結果は、撮り直しと同じく `staged_segments` に置き、merge が次の版を上げるのと同じトランザクションで入れ替える（§8.6、詳細設計 server §8 `repo.promote_replacements`）。その間も `GET /transcript` は前の版を欠かさずに返す。Chunk ごとの扱いは次のとおり（Phase 3 も同じ）。
+**手動 STT の間の transcript。** 手動 STT（`request_rerun_stt`）は公開中の segments を消さない。受け付けたトランザクションでジョブとまだ入れ替えていない撮り直しの結果（`segment_replacements`）、merge を通っていない行（どの版にも載っていない。Phase 3 の Live の結果も含む）を消し、Chunk を `pending` に戻して vad からやり直す（詳細設計 server §12）。やり直しの最初の結果は、その Chunk に merge を通った行があるか、会議に実行中の merge があれば、撮り直しと同じく `staged_segments` に置き、merge が次の版を上げるのと同じトランザクションで入れ替える（§8.6、詳細設計 server §8 `repo.promote_replacements`）。どちらも無い Chunk（merge 前の再実行）は、公開中の版に載る行が無いので `transcript_segments` へ直接書く（詳細設計 server §20 `handle_transcribe`。§10.5）。その間も `GET /transcript` は前の版を欠かさずに返す。Chunk ごとの扱いは次のとおり（Phase 3 も同じ）。
 
 * STT が成功した Chunk：merge を通った行（`merge_reason` が付く。詳細設計 server §8 `repo.has_merged_segments`）があれば、`completed` でなくても入れ替えの経路を通る（詳細設計 server §20 `handle_transcribe`）。
 * VAD が無音（`skipped`）にした Chunk：行の無い入れ替え（空の入れ替え）を置き、merge で前の行を消す（詳細設計 server §12 `on_vad_completed`）。やり直しの結果を正とする。
