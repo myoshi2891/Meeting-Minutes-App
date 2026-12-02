@@ -2853,7 +2853,7 @@ stateDiagram-v2
 | 旧ワーカーの結果書き込み | `repo.insert_segments` が `lease_is_current` で弾く | 失効した結果が UNIQUE 行を先取りし、正規の再試行の結果が捨てられるのを防ぐ |
 | 旧ワーカーの VAD 書き込み | `handlers.handle_vad` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば Chunk も `on_vad_completed` も書かない（モデル未配置の分岐も同じ） | 回数切れで `failed` になった vad ジョブを残したまま Chunk が進む |
 | 読めなかった Chunk の missing | `handlers._recover_unreadable_chunk`（`handle_vad`・`handle_transcribe` の共通）が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば missing を書かずに `InvalidAudioError` を投げる。現行なら同じロックの下で保存済みファイルを確かめ直し（`_recheck_stored_pcm`）、修復済みならその音声で続け、打ち切りなら missing にせず TIMEOUT。`handle_transcribe` は Overlap に使う前の Chunk が読めなくても Overlap なしで続け、どちらの Chunk も missing にしない | 失効した旧ワーカーが、再 PUT で修復済み・再試行中の Chunk を missing にし、再試行しない INVALID_AUDIO で止める。前の Chunk の欠損で、読める今の Chunk まで missing になる |
-| 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す。STT の前の Chunk の打ち切りは Overlap なしで続ける | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
+| 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す（投げ直すのは Future が失敗で終わったときだけ。成功で終わった直後に上限が来たときも打ち切りの TIMEOUT）。STT の前の Chunk の打ち切りは Overlap なしで続ける | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
 | lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
@@ -4700,11 +4700,12 @@ async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
     try:
         return await asyncio.wait_for(asyncio.wrap_future(future), CHUNK_READ_TIMEOUT_S)
     except TimeoutError as e:
-        # TimeoutError は OSError の子。読み取り自体の TimeoutError（ETIMEDOUT など）は、終わった Future から来る。
-        # それは読めないファイルとして投げ直す。打ち切り（Future はまだ動いているか、始まる前に取り消された）だけを JobTimeoutError にする。
-        # 変えないと、呼び出し側の except OSError が打ち切りを拾い、確かめ直しへ進む
-        if future.done() and not future.cancelled():
-            raise
+        # TimeoutError は OSError の子。読み取り自体の TimeoutError（ETIMEDOUT など）は、失敗で終わった Future から来る。
+        # それは読み取りの例外として投げ直す。それ以外（Future はまだ動いている・始まる前に取り消された・成功で終わった直後に上限が来た）は
+        # すべて打ち切りとして JobTimeoutError にする。変えないと、呼び出し側の except OSError が打ち切りを拾い、確かめ直しへ進む
+        read_error = future.exception() if future.done() and not future.cancelled() else None
+        if read_error is not None:
+            raise read_error
         raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}") from e
 
 
@@ -8796,6 +8797,24 @@ async def test_chunk_read_fails_fast_when_read_workers_are_busy(client: httpx.As
     # Assert: 読み取りを始めたのは 1 回だけで、2 回目は枠が無いことを理由に TIMEOUT
     assert started == [True]
     assert "busy" in errors[-1]
+
+
+async def test_chunk_read_timeout_after_successful_read_is_job_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """読み取りが成功で終わった直後に上限が来ても、打ち切りは JobTimeoutError にする（読めないファイルの OSError にしない）。
+
+    TimeoutError は OSError の子。投げ直すと、呼び出し側の except OSError が確かめ直しへ進み、正常な Chunk を missing にしうる
+    """
+    # Arrange: 読み取りは成功する。wait_for は読み取りの完了を待ってから上限切れを報告する（完了と上限が重なった場合）
+    monkeypatch.setattr(handlers, "_read_slots", threading.BoundedSemaphore(1), raising=False)
+    real_wait_for = asyncio.wait_for
+
+    async def wait_then_time_out(aw: asyncio.Future[bytes], timeout: float | None) -> bytes:
+        await real_wait_for(aw, 5)
+        raise TimeoutError()
+    monkeypatch.setattr(handlers.asyncio, "wait_for", wait_then_time_out)
+    # Act / Assert
+    with pytest.raises(JobTimeoutError):
+        await handlers._read_off_loop(lambda: b"pcm", "c-1")
 
 
 async def test_merge_from_expired_lease_does_not_write_transcript(client: httpx.AsyncClient, ctx: AppContext,
