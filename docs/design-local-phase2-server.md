@@ -2852,6 +2852,7 @@ stateDiagram-v2
 | lease 切れで回数切れ | `repo.fail_exhausted_expired` → `pipeline.on_job_failed` | `failed` の後続処理（Chunk を `failed` にする、会議を `failed` にする）は Runner の `_on_failure` と同じ関数を通る（§14） |
 | 旧ワーカーの結果書き込み | `repo.insert_segments` が `lease_is_current` で弾く | 失効した結果が UNIQUE 行を先取りし、正規の再試行の結果が捨てられるのを防ぐ |
 | 旧ワーカーの VAD 書き込み | `handlers.handle_vad` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば Chunk も `on_vad_completed` も書かない（モデル未配置の分岐も同じ） | 回数切れで `failed` になった vad ジョブを残したまま Chunk が進む |
+| 読めなかった Chunk の missing | `handlers._recover_unreadable_chunk`（`handle_vad`・`handle_transcribe` の共通）が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば missing を書かずに `InvalidAudioError` を投げる。現行なら同じロックの下で保存済みファイルを確かめ直し（`_recheck_stored_pcm`）、修復済みならその音声で続け、打ち切りなら missing にせず TIMEOUT。`handle_transcribe` は Overlap に使う前の Chunk が読めなくても Overlap なしで続け、どちらの Chunk も missing にしない | 失効した旧ワーカーが、再 PUT で修復済み・再試行中の Chunk を missing にし、再試行しない INVALID_AUDIO で止める。前の Chunk の欠損で、読める今の Chunk まで missing になる |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
 | lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
@@ -4013,9 +4014,11 @@ _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 「来月第2週に確認し、来月第3週金曜に提出」の別の句の週と曜日を寄せ集めて deadline の「来月第2週金曜」を裏付けてしまう
 # 番号の付いた月（「11月末」「2027年11月の上旬」）も同じ。外すと「月末」「上旬」に縮み、quote の「12月末」「12月上旬」が裏付けてしまう。
 # 年は _NUM_WEEK_JA と同じ形（外すと「2027年11月末」が「11月末」に縮み、quote の「2026年11月末」が裏付けてしまう）
+# 末・旬の後ろの曜日（「11月末金曜」「来月上旬の金曜日」）も週と同じく 1 つの表現にする。別々に切り出すと、quote の
+# 「11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「11月末金曜」を裏付けてしまう
 _MONTH_PERIOD_JA = (
     r"(?:再来月|今月|来月|(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年)の?)?\d{1,2}月)"
-    rf"の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週{_DATE_WEEKDAY_JA})"
+    rf"の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週){_DATE_WEEKDAY_JA}"
 )
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
 # 週の修飾には「翌週」も含める（_DAY_JA と同じ）。外すと「翌週末」が「週末」に縮み、quote の「週末」だけで裏付けてしまう
@@ -4175,7 +4178,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
     日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付と曜日（「11月20日金曜」）も同じで、
     quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
-    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
+    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・月の時期と曜日（「11月末金曜」）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
@@ -4531,7 +4534,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 
 from ..db import repo
 from ..db.connection import now_ms
@@ -4555,14 +4558,17 @@ from .selection import refresh_llm, refresh_stt
 log = logging.getLogger(__name__)
 
 DEFAULT_LLM_CTX_TOKENS = 8192
-# VAD が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする
+# VAD・STT が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする。
+# 名前は VAD のままだが、確かめ直し（_recover_unreadable_chunk）と枠（_recheck_slots）は VAD と STT で共有する
 VAD_RECHECK_TIMEOUT_S = 10.0
 # 確かめ直しの読み取りは既定の executor（asyncio.to_thread。VAD・STT なども使う）ではなく、専用の上限付きのスレッドで行う。
 # 打ち切った読み取りのスレッドは止められないので、終わるまで枠を占めたままにする。枠が無ければ読み取りを始めずに打ち切り扱いにする
 # （取り外し中の記憶装置で止まった読み取りが積み重なり、共有の executor を使い切って他のジョブまで止めないため）
 VAD_RECHECK_MAX_WORKERS = 2
+# 読み取りのスレッドはデーモンにする（ThreadPoolExecutor は使わない）。ThreadPoolExecutor のワーカーは終了時に join されるので、
+# 打ち切った後も止まったままの読み取りがあると、サーバーの終了（インタープリタの終了）がその読み取りを待って止まる。
+# デーモンのスレッドは読むだけで何も書かないので、終了時に置き去りにしてよい。同時に動く数は _recheck_slots が抑える
 _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
-_recheck_executor = ThreadPoolExecutor(max_workers=VAD_RECHECK_MAX_WORKERS, thread_name_prefix="vad-recheck")
 
 
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
@@ -4583,34 +4589,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
     try:
         pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
     except InvalidWavError as e:
-        repaired: bytes | None = None
-        recheck_failure: str | None = None
-        async with ctx.db.write() as conn:
-            # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
-            # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
-            if repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
-                # 読めなかった後・このロックを取る前に再 PUT の修復（書き込みロックの下で書き戻す。§21.2）が入っていれば、
-                # ファイルは無事。同じトランザクションで行を読み直して照合し、無事なら missing にせず VAD を続ける。
-                # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO で VAD が止まる
-                current = repo.get_chunk(conn, chunk.id)
-                # 読み取りは書き込みロックを持ったまま行う。修復も同じロックの下で書き戻すので、確かめてから missing を書くまでに
-                # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
-                # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
-                # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
-                # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない。
-                # 止まったスレッドが共有の executor を埋めないよう、専用の上限付きのスレッドで読む（_recheck_stored_pcm）
-                if current is not None:
-                    try:
-                        repaired = await _recheck_stored_pcm(ctx, current)
-                    except TimeoutError as te:
-                        recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
-                if repaired is None and recheck_failure is None:
-                    repo.update_chunk(conn, chunk.id, save_status="missing")
-        if recheck_failure is not None:
-            raise JobTimeoutError(recheck_failure) from e
-        if repaired is None:
-            raise InvalidAudioError(str(e)) from e
-        pcm = repaired
+        pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     result = await asyncio.to_thread(ctx.vad.detect, pcm)
     async with ctx.db.write() as conn:
         # 失効した旧ワーカーが書くと、failed の vad ジョブを残したまま Chunk が進む。再試行の VAD は
@@ -4624,12 +4603,70 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
     return None
 
 
+async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk, error: Exception) -> bytes:
+    """ジョブ（VAD・STT）が Chunk の音声を読めなかった後の扱い。修復済みならその PCM を返し、そうでなければ例外を投げる。
+
+    読めなければ（lease が現行なら）missing にして InvalidAudioError、確かめ直しを打ち切ったら missing にせず JobTimeoutError。
+    lease が失効していれば何も書かずに InvalidAudioError（失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する）
+    """
+    repaired: bytes | None = None
+    recheck_failure: str | None = None
+    async with ctx.db.write() as conn:
+        # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
+        # 確かめずに missing にすると、失効した旧ワーカーが、修復済みで再試行中の Chunk を missing にしうる
+        if repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
+            # 読めなかった後・このロックを取る前に再 PUT の修復（書き込みロックの下で書き戻す。§21.2）が入っていれば、
+            # ファイルは無事。同じトランザクションで行を読み直して照合し、無事なら missing にせずジョブを続ける。
+            # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO でジョブが止まる
+            current = repo.get_chunk(conn, chunk.id)
+            # 読み取りは書き込みロックを持ったまま行う。修復も同じロックの下で書き戻すので、確かめてから missing を書くまでに
+            # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
+            # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
+            # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
+            # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない。
+            # 止まったスレッドが共有の executor を埋めないよう、専用の上限付きのスレッドで読む（_recheck_stored_pcm）
+            if current is not None:
+                try:
+                    repaired = await _recheck_stored_pcm(ctx, current)
+                except TimeoutError as te:
+                    recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
+            if repaired is None and recheck_failure is None:
+                repo.update_chunk(conn, chunk.id, save_status="missing")
+    if recheck_failure is not None:
+        raise JobTimeoutError(recheck_failure) from error
+    if repaired is None:
+        raise InvalidAudioError(str(error)) from error
+    return repaired
+
+
 def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
     """保存済みの WAV を読み、sha256 まで照合する。読めなければ None（pipeline.chunk_file_intact と同じ規則：欠損・破損・OSError）。"""
     try:
         return read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
     except (InvalidWavError, OSError):
         return None
+
+
+def _start_recheck_read(ctx: AppContext, chunk: AudioChunk) -> Future[bytes | None]:
+    """_read_stored_pcm をデーモンのスレッドで始め、その結果を Future で返す。
+
+    asyncio.wait_for の打ち切りで Future が取り消されたら（まだ始まっていなければ）読まずに終わる。
+    _read_stored_pcm の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）
+    """
+    future: Future[bytes | None] = Future()
+
+    def run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = _read_stored_pcm(ctx, chunk)
+        except BaseException as exc:
+            future.set_exception(exc)
+            return
+        future.set_result(result)
+
+    threading.Thread(target=run, name="vad-recheck", daemon=True).start()
+    return future
 
 
 async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
@@ -4644,7 +4681,7 @@ async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | Non
     if not slots.acquire(blocking=False):
         raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
     try:
-        future = _recheck_executor.submit(_read_stored_pcm, ctx, chunk)
+        future = _start_recheck_read(ctx, chunk)
     except BaseException:
         slots.release()
         raise
@@ -4693,11 +4730,17 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
 
     try:
         pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256)
-        prev_pcm = read_pcm(ctx.settings.data_dir, prev.local_path, prev.sha256) if prev is not None else None
     except InvalidWavError as e:
-        async with ctx.db.write() as conn:
-            repo.update_chunk(conn, chunk.id, save_status="missing")
-        raise InvalidAudioError(str(e)) from e
+        # VAD と同じく、lease の確認と修復の確かめ直しを通してから missing にする（_recover_unreadable_chunk）
+        pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
+    prev_pcm: bytes | None = None
+    if prev is not None:
+        # 前の Chunk は Overlap に使うだけ。読めなければ Overlap なしで続ける。前の Chunk の欠損はその Chunk のジョブが扱うので、
+        # ここでは missing にしない（今の Chunk を missing にすると、読める音声の STT まで止まる）
+        try:
+            prev_pcm = read_pcm(ctx.settings.data_dir, prev.local_path, prev.sha256)
+        except (InvalidWavError, OSError) as e:
+            log.warning("overlap skipped: previous chunk %s unreadable: %s", prev.id, e)
 
     th = ctx.settings.thresholds
     stt_input, prefix_ms = build_input(prev_pcm, pcm, th.overlap_ms)
@@ -7476,7 +7519,6 @@ import asyncio
 import logging
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -8523,6 +8565,7 @@ async def test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run(clien
     """打ち切った確かめ直しの読み取りは、スレッドが終わるまで専用の枠を占める。枠が無ければ読み取りを始めずに TIMEOUT にする。
 
     共有の executor（asyncio.to_thread）で読むと、止まった読み取りが積み重なって VAD・STT などの to_thread まで止める。
+    読み取りのスレッドはデーモンで、止まったままでもサーバーの終了を止めない（ThreadPoolExecutor のワーカーは終了時に join される）。
     """
     # Arrange: 専用の枠をこのテスト用に作り直す（他のテストと共有しない）。読み取りは止まったままになる
     await _seed(client, 1)
@@ -8533,15 +8576,13 @@ async def test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run(clien
     assert chunk is not None
     (ctx.settings.data_dir / chunk.local_path).write_bytes(b"corrupted")
     release = threading.Event()
-    started: list[int] = []
+    started: list[bool] = []
 
     def hanging(*_args: object, **_kwargs: object) -> bytes | None:
-        started.append(1)
+        started.append(threading.current_thread().daemon)
         release.wait(10)
         return None
-    executor = ThreadPoolExecutor(max_workers=handlers.VAD_RECHECK_MAX_WORKERS)
     monkeypatch.setattr(handlers, "_recheck_slots", threading.BoundedSemaphore(handlers.VAD_RECHECK_MAX_WORKERS))
-    monkeypatch.setattr(handlers, "_recheck_executor", executor)
     monkeypatch.setattr(handlers, "_read_stored_pcm", hanging)
     monkeypatch.setattr(handlers, "VAD_RECHECK_TIMEOUT_S", 0.05)
     errors: list[str] = []
@@ -8552,15 +8593,92 @@ async def test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run(clien
                 await asyncio.wait_for(handlers.handle_vad(ctx, vad), 2)
             errors.append(str(info.value))
         # Assert: 読み取りを始めたのは枠の数だけ。最後の 1 回は始めずに TIMEOUT になり、共有の executor は使わない
-        assert len(started) == handlers.VAD_RECHECK_MAX_WORKERS
+        assert started == [True] * handlers.VAD_RECHECK_MAX_WORKERS   # 止まったままでも終了を止めないデーモンのスレッド
         assert "busy" in errors[-1]
         assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 1) == "free"
     finally:
         release.set()   # 止めた読み取りのスレッドを終わらせる
-        executor.shutdown(wait=True)
     with ctx.db.read() as conn:
         after = repo.get_chunk(conn, chunk.id)
     assert after is not None and after.save_status != "missing"
+
+
+async def test_transcribe_from_expired_lease_does_not_mark_chunk_missing(client: httpx.AsyncClient, ctx: AppContext,
+                                                                         runner: JobRunner) -> None:
+    """lease を失った旧ワーカーの STT が音声を読めなくても、Chunk を missing にしない。例外は投げる（基本設計 §9.3・handle_vad と同じ）。"""
+    # Arrange: transcribe ジョブを抱えたワーカーが落ちて回収された後、その Chunk のファイルが読めなくなる
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "transcribe_chunk")
+    stale = await _expire_exhausted(ctx, "transcribe_chunk")
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    with ctx.db.read() as conn:
+        before = repo.get_chunk(conn, stale.chunk_id or "")
+    assert before is not None
+    (ctx.settings.data_dir / before.local_path).write_bytes(b"corrupted")
+    # Act / Assert: 失敗は Runner の失敗処理へ渡す（旧ワーカーの報告は finish_job が無視する）
+    with pytest.raises(InvalidAudioError):
+        await handlers.handle_transcribe(ctx, stale)
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, before.id)
+    assert after is not None and after.save_status == before.save_status
+
+
+async def test_transcribe_does_not_mark_chunk_missing_after_repair(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """STT が音声を読めなかった後、missing を書く前に再 PUT の修復がファイルを書き戻していれば、missing にせず STT を続ける。"""
+    # Arrange: STT が読む時点ではファイルが壊れていて、STT が書き込みロックを取る直前に修復が書き戻す
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "transcribe_chunk")
+    async with ctx.db.write() as conn:
+        job = repo.lease_job(conn, "w-1", ["transcribe_chunk"], now_ms())
+        assert job is not None
+        chunk = repo.get_chunk(conn, job.chunk_id or "")
+    assert chunk is not None
+    path = ctx.settings.data_dir / chunk.local_path
+    original = path.read_bytes()
+    path.write_bytes(b"corrupted")
+    real_write = ctx.db.write
+
+    def write_after_repair():  # type: ignore[no-untyped-def]
+        path.write_bytes(original)     # 修復は書き込みロックの下で書き戻す。STT のトランザクションより先にコミットした
+        return real_write()
+    monkeypatch.setattr(ctx.db, "write", write_after_repair)
+    # Act
+    await handlers.handle_transcribe(ctx, job)
+    # Assert: Chunk は missing にならず、STT の結果で完了する
+    monkeypatch.undo()
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, chunk.id)
+    assert after is not None and after.save_status != "missing"
+    assert after.stt_status == "completed"
+
+
+async def test_transcribe_with_unreadable_previous_chunk_runs_without_overlap(client: httpx.AsyncClient, ctx: AppContext,
+                                                                              stt_provider: FakeSTTProvider) -> None:
+    """Overlap に使う前の Chunk が読めなくても、今の Chunk は missing にせず Overlap なしで STT する。前の Chunk もここでは missing にしない。"""
+    # Arrange: 2 Chunk の VAD を済ませ、seq 1 の transcribe ジョブを lease する。その後 seq 0 のファイルが壊れる
+    await _seed(client, 2)
+    async with ctx.db.write() as conn:
+        vads = [repo.lease_job(conn, "w-1", ["vad_chunk"], now_ms()) for _ in range(2)]
+    for vad in vads:
+        assert vad is not None
+        await handlers.handle_vad(ctx, vad)
+    async with ctx.db.write() as conn:
+        leased = [repo.lease_job(conn, "w-1", ["transcribe_chunk"], now_ms()) for _ in range(2)]
+        first = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+        second = repo.get_chunk_by_key(conn, "m-1", "mic", 1)
+    assert first is not None and second is not None
+    job = next(j for j in leased if j is not None and j.chunk_id == second.id)
+    (ctx.settings.data_dir / first.local_path).write_bytes(b"corrupted")
+    # Act
+    await handlers.handle_transcribe(ctx, job)
+    # Assert: seq 1 は完了し、STT への入力は seq 1 の音声だけ（前の Chunk の末尾を付けていない）
+    with ctx.db.read() as conn:
+        prev_after = repo.get_chunk(conn, first.id)
+        after = repo.get_chunk(conn, second.id)
+    assert after is not None and after.save_status != "missing" and after.stt_status == "completed"
+    assert prev_after is not None and prev_after.save_status == first.save_status
+    assert len(stt_provider.calls[-1].pcm) == len(sine_pcm(30))
 
 
 async def test_merge_from_expired_lease_does_not_write_transcript(client: httpx.AsyncClient, ctx: AppContext,
@@ -9261,6 +9379,11 @@ def test_numbered_month_period_is_one_expression() -> None:
     assert reasons_for("2027年11月末", "鈴木さんが2026年11月末までに見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来年11月末", "鈴木さんが来年11月末までに見積もりを出します") == []
     assert reasons_for("月末", "鈴木さんが月末までに見積もりを出します") == []
+    # 時期の後ろの曜日（「11月末金曜」）も 1 つの表現。別の句の曜日を寄せ集めて裏付けない
+    assert reasons_for("11月末金曜", "鈴木さんが11月末の金曜日に見積もりを出します") == []
+    assert reasons_for("11月末金曜", "鈴木さんが11月末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("11月末金曜", "鈴木さんが11月末木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来月上旬金曜", "鈴木さんが来月上旬に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
 def test_month_period_shojun_is_one_expression() -> None:
