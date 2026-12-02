@@ -127,7 +127,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * ブラウザ側 WAV 生成は変えない。`compress_chunk` ジョブ（`priority=400`、最低優先）が `completed` から `compress_after_days`（既定 7 日）経過した会議の Chunk を FLAC 化する
 * `AudioCodec` 抽象（`encode` / `decode`）。実 Provider は `soundfile`（libsndfile、extras）。Fake は「マジック + 無圧縮 PCM」の自前コンテナで、検証ロジック（復元一致・不一致時の保持）をテストする
 * 圧縮の原子性：メモリ上で符号化 → 復元して `build_wav(pcm)` の sha256 が `audio_chunks.sha256`（WAV 値、不変）と一致することを確かめる → `write_atomic` で `.flac` を書く → `local_path` / `codec='flac'` / `sha256_flac` 更新 → WAV 削除。不一致は `.flac` を書かずに `INVALID_AUDIO`（non-retryable）。WAV は残る
-* 圧縮と他の処理の競合：(a) 切り替えの更新は lease の現行の所有者だけが行い、Chunk の `local_path` / `sha256` が読んだ時のままであることも確かめる。STT の再実行（ジョブを行ごと消す）や再 PUT の修復（WAV に書き戻す）が先に起きていたら、WAV のまま残して作った `.flac` を消す。圧縮ファイルは試行ごとに別の一時ファイル（`*.staging`）に書き、lease の確認と同じ書き込みロックの下で最終パスへ置き換える。後始末で消すのはその試行の一時ファイルだけなので、lease を失った旧い試行が、別の試行の確定した圧縮ファイルを上書き・削除することはない。(b) 音声を読む側（VAD・STT・話者分離）は、読み取りに失敗したら Chunk の行を読み直し、パスが変わっていれば新しいパスから読む（`read_chunk_pcm()`。存在確認の後に消えて OSError になった場合も同じ）。読み直さないと、置き換わった直後の読み取りが「ファイルなし」になり、正常な Chunk を `missing` にしてしまう。(c) WAV を消すのは、更新のコミットの後の通常の経路も、コミット後・WAV の削除前に落ちた回のやり直しのジョブも、書き込みロックの下で lease が現行で、Chunk がまだ圧縮済み（通常の経路は切り替えた先のパス、やり直しは読んだときと同じパス）のときだけ（`_unlink_wav_if_still_compressed`）。コミットの後・読んだ後に再 PUT の修復が WAV に書き戻していれば、その WAV が正なので残す
+* 圧縮と他の処理の競合：(a) 切り替えの更新は lease の現行の所有者だけが行い、Chunk の `local_path` / `sha256` が読んだ時のままであることも確かめる。STT の再実行（ジョブを行ごと消す）や再 PUT の修復（WAV に書き戻す）が先に起きていたら、WAV のまま残して作った `.flac` を消す。圧縮ファイルは試行ごとに別の一時ファイル（`*.staging`）に書き、lease の確認と同じ書き込みロックの下で最終パスへ置き換える。後始末で消すのはその試行の一時ファイルだけなので、lease を失った旧い試行が、別の試行の確定した圧縮ファイルを上書き・削除することはない。(b) 音声を読む側（VAD・STT・話者分離）は、読み取りに失敗したら Chunk の行を読み直し、パスが変わっていれば新しいパスから読む（`read_chunk_pcm()`。存在確認の後に消えて OSError になった場合も同じ）。読み直さないと、置き換わった直後の読み取りが「ファイルなし」になり、正常な Chunk を `missing` にしてしまう。VAD・STT・圧縮の読み取りはイベントループの外のデーモンのスレッドで行い、上限で打ち切る（§21 `_read_off_loop`。話者分離は分離のスレッドの中で読む）。(c) WAV を消すのは、更新のコミットの後の通常の経路も、コミット後・WAV の削除前に落ちた回のやり直しのジョブも、書き込みロックの下で lease が現行で、Chunk がまだ圧縮済み（通常の経路は切り替えた先のパス、やり直しは読んだときと同じパス）のときだけ（`_unlink_wav_if_still_compressed`）。コミットの後・読んだ後に再 PUT の修復が WAV に書き戻していれば、その WAV が正なので残す
 * `read_pcm` は拡張子で分岐し、FLAC の場合も WAV sha256 で照合する（`sha256` 列の意味を変えない）
 * バックアップ：`VACUUM INTO {dataDir}/backups/minutes-{世代番号}-{epoch ms}.sqlite`。**直近のバックアップから 24 時間たっていたら作る**（起動時と 1 時間ごとに判定。基準はファイル名の時刻で、プロセスの起動からの経過ではない）。世代数 `backup_generations`（既定 7）。起動のたびに作ると、短時間に再起動を 7 回くり返しただけで古い世代がすべて押し出される。使うたびにサーバーを起動する使い方でも 1 日 1 世代になる。世代管理・復元元の選択・期日の判定の「新しい順」は名前の時刻ではなく世代番号（既存の最大 + 1、ファイル名に残る）で決める。時刻で並べると、時計が戻った後に作った世代が前の世代より古い扱いになり、時計が追いつくと元の順に戻って、どちらでも新しい世代を消す・古い世代から復元する。最新の世代の時刻が現在より未来なら（作った後に時計が戻った）期日として作る（戻った後に作った世代は番号が最大なので、作った直後に消さず、毎周作り直さない）。`completed` 遷移ごとのバックアップは行わない（DB 全体の複製なので会議 1 件ごとには重く、世代もその分早く回る。判定は 1 時間ごとなので、バックアップの間隔は 24 時間を超えて最長でほぼ 25 時間になり、作成が失敗すれば次の成功までさらに延びる。その間の要約とノートは失われうる。録音と transcript は録音ファイルから作り直せる）
 * バックアップは `.part` に書いてから名前を付け替える。書きかけ・失敗したファイルは正規の名前では残らず、復元元にも世代管理の対象にもならない
@@ -4189,6 +4189,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
+from typing import TypeVar
 
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
@@ -4225,6 +4226,13 @@ VAD_RECHECK_MAX_WORKERS = 2
 # 打ち切った後も止まったままの読み取りがあると、サーバーの終了（インタープリタの終了）がその読み取りを待って止まる。
 # デーモンのスレッドは読むだけで何も書かないので、終了時に置き去りにしてよい。同時に動く数は _recheck_slots が抑える
 _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
+# ジョブ（VAD・STT・Live STT・圧縮）の最初の音声の読み取りの上限（秒）と枠。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
+# 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
+# 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）なので、枠が尽きるのは止まった読み取りが溜まったときだけ
+CHUNK_READ_TIMEOUT_S = 30.0
+CHUNK_READ_MAX_WORKERS = 8
+_read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
+_T = TypeVar("_T")
 
 
 def read_chunk_pcm(ctx: AppContext, chunk: AudioChunk, max_samples: int | None = None) -> bytes:
@@ -4257,26 +4265,55 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
         return None
 
 
-def _start_recheck_read(ctx: AppContext, chunk: AudioChunk) -> Future[bytes | None]:
-    """_read_stored_pcm をデーモンのスレッドで始め、その結果を Future で返す。
+def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
+    """fn（音声の読み取り）をデーモンのスレッドで始め、その結果を Future で返す。
 
     asyncio.wait_for の打ち切りで Future が取り消されたら（まだ始まっていなければ）読まずに終わる。
-    _read_stored_pcm の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）
+    fn の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）。
+    既定の executor（asyncio.to_thread）は使わない。止まった読み取りのスレッドが VAD・STT の to_thread を埋め、終了時の join でサーバーの停止も止める
     """
-    future: Future[bytes | None] = Future()
+    future: Future[_T] = Future()
 
     def run() -> None:
         if not future.set_running_or_notify_cancel():
             return
         try:
-            result = _read_stored_pcm(ctx, chunk)
+            result = fn()
         except BaseException as exc:
             future.set_exception(exc)
             return
         future.set_result(result)
 
-    threading.Thread(target=run, name="vad-recheck", daemon=True).start()
+    threading.Thread(target=run, name=name, daemon=True).start()
     return future
+
+
+async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
+    """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
+
+    ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
+    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（CHUNK_READ_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。枠が無ければ読み取りを始めずに JobTimeoutError にする
+    （待たない。確かめ直しの _recheck_stored_pcm と同じ理由）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
+    """
+    slots = _read_slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise JobTimeoutError(f"chunk read skipped: all read workers are busy ({what})")
+    try:
+        future = _start_daemon_read(fn, "chunk-read")
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), CHUNK_READ_TIMEOUT_S)
+    except TimeoutError as e:
+        # TimeoutError は OSError の子。読み取り自体の TimeoutError（ETIMEDOUT など）は、終わった Future から来る。
+        # それは読めないファイルとして投げ直す。打ち切り（Future はまだ動いているか、始まる前に取り消された）だけを JobTimeoutError にする。
+        # 変えないと、呼び出し側の except OSError が打ち切りを拾い、確かめ直しへ進む
+        if future.done() and not future.cancelled():
+            raise
+        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}") from e
 
 
 async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
@@ -4291,7 +4328,7 @@ async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | Non
     if not slots.acquire(blocking=False):
         raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
     try:
-        future = _start_recheck_read(ctx, chunk)
+        future = _start_daemon_read(lambda: _read_stored_pcm(ctx, chunk), "vad-recheck")
     except BaseException:
         slots.release()
         raise
@@ -4340,7 +4377,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn), ctx.diarization_active)
         return None
     try:
-        pcm = read_chunk_pcm(ctx, chunk)
+        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id)
     except (InvalidWavError, OSError) as e:
         # 読めないファイル（権限・取り外し。read_chunk_pcm は読み直しても読めなければ OSError のまま返す）も、壊れた WAV と同じく
         # 修復を確かめ直し、無事でなければ missing にする。OSError のまま投げると INTERNAL で再試行を回数切れまで繰り返し、Chunk も missing にならない
@@ -4409,7 +4446,7 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
     try:
-        pcm = read_chunk_pcm(ctx, chunk)
+        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id)
     except (InvalidWavError, OSError) as e:
         # handle_vad と同じく、OSError（権限・取り外し）も含めて lease の確認と修復の確かめ直しを通してから missing にする。
         # Live STT（with_overlap=False）も同じ（_recover_unreadable_chunk）
@@ -4417,9 +4454,10 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     prev_pcm: bytes | None = None
     if prev is not None:
         # 前の Chunk は Overlap に使うだけ。読めなければ Overlap なしで続け、ここでは missing にしない（Phase 2 §12 handle_transcribe）
+        prev_chunk = prev   # lambda に渡す（mypy は外側の絞り込みを lambda の中へ持ち込まない）
         try:
-            prev_pcm = read_chunk_pcm(ctx, prev)
-        except (InvalidWavError, OSError) as e:
+            prev_pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, prev_chunk), prev_chunk.id)
+        except (InvalidWavError, OSError, JobTimeoutError) as e:   # 打ち切りでも Overlap なしで続ける
             log.warning("overlap skipped: previous chunk %s unreadable: %s", prev.id, e)
 
     th = ctx.settings.thresholds
@@ -5006,7 +5044,8 @@ async def handle_compress(ctx: AppContext, job: Job) -> str | None:
     # 大きさはエンコードの前に測る。後で測ると、その間に lease を引き継いだ試行が確定して WAV を消していると失敗し、一時ファイルが残る
     wav_size = wav_path.stat().st_size
     try:
-        pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, None)
+        # VAD・STT と同じく、ループの外で読んで打ち切る（JobTimeoutError は TIMEOUT で再試行。WAV はそのまま）
+        pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, None), chunk.id)
     except InvalidWavError as e:
         raise InvalidAudioError(str(e)) from e          # 壊れた WAV は圧縮しない（再試行しても直らない）
     encoded = await asyncio.to_thread(codec.encode, pcm)
@@ -8032,6 +8071,68 @@ async def test_compress_does_not_switch_after_job_was_withdrawn(client3: httpx.A
     assert chunk.codec == "wav" and path.exists() and not path.with_suffix(".fake").exists()
 
 
+async def test_compress_read_runs_off_event_loop_and_times_out(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """圧縮の WAV の読み取りも、VAD・STT と同じくデーモンのスレッドで行い、打ち切って TIMEOUT にする（Chunk は WAV のまま）。"""
+    # Arrange: 圧縮ジョブを lease し、WAV の読み取りが止まる
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import JobTimeoutError
+    await _completed_meeting(client3, runner3, ctx3)
+    await scheduler.schedule_compression(ctx3)
+    async with ctx3.db.write() as conn:
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["compress_chunk"], now_ms())
+        assert job is not None
+    release = threading.Event()
+    readers: list[threading.Thread] = []
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        readers.append(threading.current_thread())
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers_module, "read_pcm", hanging)
+    monkeypatch.setattr(handlers_module, "_read_slots", threading.BoundedSemaphore(4), raising=False)
+    monkeypatch.setattr(handlers_module, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    try:
+        # Act
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handle_compress(ctx3, job), 5)
+    finally:
+        release.set()
+    # Assert
+    assert readers and all(t is not threading.main_thread() and t.daemon for t in readers)
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, job.chunk_id)
+    assert chunk is not None and chunk.codec == "wav" and (ctx3.settings.data_dir / chunk.local_path).exists()
+
+
+async def test_chunk_read_os_timeout_is_treated_as_unreadable(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """読み取り自体の TimeoutError（OSError の子。ETIMEDOUT など）は、打ち切りではなく読めないファイルとして扱う。
+
+    確かめ直しでも読めなければ missing にして INVALID_AUDIO で止める（打ち切りの JobTimeoutError と型だけでは見分けられない）
+    """
+    # Arrange: vad ジョブを lease し、読み取りも確かめ直しも TimeoutError を投げる
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import InvalidAudioError
+    await create_meeting(client3)
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    assert (await finalize(client3, "m-1", mic=1)).status_code == 200
+    async with ctx3.db.write() as conn:
+        vad = repo_phase3.lease_job_fair(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+
+    def timed_out(*_args: object, **_kwargs: object) -> bytes:
+        raise TimeoutError("ETIMEDOUT")
+    monkeypatch.setattr(handlers_module, "read_pcm", timed_out)
+    # Act
+    with pytest.raises(InvalidAudioError):
+        await handlers_module.handle_vad(ctx3, vad)
+    # Assert
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, vad.chunk_id or "")
+    assert chunk is not None and chunk.save_status == "missing"
+
+
 async def test_compress_stale_attempt_keeps_committed_file(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
                                                            monkeypatch: pytest.MonkeyPatch) -> None:
     """lease を失った旧い試行は、別の試行が確定した圧縮ファイルを上書きも削除もしない（試行ごとの一時ファイルに書く）。"""
@@ -8936,6 +9037,8 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD・STT（`_run_stt`。Live STT も同じ）の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `_recover_unreadable_chunk`） | `test_vad_rechecks_chunk_when_read_raises_os_error`、`test_stt_rechecks_chunk_when_read_raises_os_error` |
+| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（§21 `_read_off_loop`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out` |
+| 読み取り自体の `TimeoutError`（OSError の子。ETIMEDOUT など）は打ち切りと分け、読めないファイルとして確かめ直しを経て missing・INVALID_AUDIO にする（§21 `_read_off_loop`） | `test_chunk_read_os_timeout_is_treated_as_unreadable` |
 | STT が読めなかった Chunk も、lease が失効していれば missing にせず、修復済みなら missing にせず続ける。Overlap に使う前の Chunk が読めなければ Overlap なしで続け、どちらの Chunk も missing にしない（§21 `_run_stt`） | Phase 2 `test_jobs.py` の `test_transcribe_from_expired_lease_does_not_mark_chunk_missing`・`test_transcribe_does_not_mark_chunk_missing_after_repair`・`test_transcribe_with_unreadable_previous_chunk_runs_without_overlap`（Phase 3 の handlers でも通る） |
 | 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す。読み取りは共有の executor ではなく専用の上限付きのスレッド（`VAD_RECHECK_MAX_WORKERS`）で行い、打ち切った読み取りもスレッドが終わるまで枠を占め、枠が無ければ読み取りを始めずに TIMEOUT にする（枠は待たず、打ち切りと同じく回数 `max_attempts` を 1 回使う。VAD と STT で共有する。§21 `_recover_unreadable_chunk`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`・`test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run`（Phase 3 の handlers でも通る） |
 | 起動時の復旧（バックアップあり / なし）で録音ファイルから作り直す。復元の途中で止まっても次の起動がやり直す | `test_startup_recovery_rebuilds_meetings_missing_from_database`、`test_interrupted_restore_resumes_on_next_start` |
