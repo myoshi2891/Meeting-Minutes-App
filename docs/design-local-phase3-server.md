@@ -469,6 +469,12 @@ class Thresholds:
     live_stopped_after_s: int = 300
 
 
+# Runner の本数（max_concurrent_stt）の上限。音声の読み取りの枠（jobs.handlers.CHUNK_READ_MAX_WORKERS = 8）より小さくする。
+# 普段同時に読むのは Runner の数までなので、全 Runner が読んでいても、止まった読み取りが占める分の枠が残る。
+# 既定の選定（hw.tiers.max_concurrent_stt）は 2 まで。settings テーブルの 1〜上限の外の値は with_overrides が捨てる
+MAX_CONCURRENT_STT_LIMIT = 4
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = field(default_factory=default_data_dir)
@@ -524,7 +530,7 @@ class Settings:
         return self.data_dir / "tls" / "key.pem"
 
     def with_overrides(self, values: dict[str, Any]) -> "Settings":
-        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないものは捨てる。"""
+        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外の max_concurrent_stt は捨てる。"""
         allowed = {
             "language": str, "stt_model": (str, type(None)), "llm_model": (str, type(None)),
             "max_concurrent_stt": (int, type(None)), "live_stt_enabled": bool,
@@ -535,6 +541,10 @@ class Settings:
         for key, expected in allowed.items():
             if key in values and isinstance(values[key], expected) and not (expected is float and isinstance(values[key], bool)):
                 kwargs[key] = values[key]
+        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）
+        concurrent = kwargs.get("max_concurrent_stt")
+        if isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT:
+            del kwargs["max_concurrent_stt"]
         return replace(self, **kwargs)
 
 
@@ -4228,7 +4238,8 @@ VAD_RECHECK_MAX_WORKERS = 2
 _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
 # ジョブ（VAD・STT・Live STT・圧縮）の最初の音声の読み取りの上限（秒）と枠。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
 # 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
-# 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）なので、枠が尽きるのは止まった読み取りが溜まったときだけ
+# 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）。Runner の本数は config.MAX_CONCURRENT_STT_LIMIT（4）までに
+# 抑えてあり（settings テーブルの範囲外の値は with_overrides が捨てる）、この枠より小さい。枠が尽きるのは止まった読み取りが溜まったときだけ
 CHUNK_READ_TIMEOUT_S = 30.0
 CHUNK_READ_MAX_WORKERS = 8
 _read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
