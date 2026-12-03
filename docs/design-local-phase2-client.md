@@ -2466,6 +2466,7 @@ export interface Draft {
    * 書いた時点で、最初のノートを作る PUT が届いたか分からなかったか（NotesStore.creatingNotes）。未送信の編集の下書きだけに付ける。
    * 作り直した・読み込み直したインスタンスの load() がサーバーに届かないとき、これを見て creatingNotes を戻す（hasUnsentEdits）。
    * 下書きのキーの値のほか、このタブの退避先の項目（書かなかった印付きの書き込み・別タブが移した前のインスタンスの下書き。印を保つ）も見る。
+   * ページを読み込み直して tabId が変わると前のページの項目を見分けられないので、下書きを開いたときは退避先のどの項目の印も見る。
    * 付けないと、新しいインスタンスは空にした編集（revision 0）を失うもののない内容とみなす
    */
   readonly creatingNotes?: boolean;
@@ -2879,11 +2880,16 @@ export class NotesStore {
     } catch (error) {
       this.reportError(error);
     }
-    // このタブの退避先の項目（{tabId}）の印も戻す。印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目（"held"）と、
-    // 別タブが上書きして移した前のインスタンスの印付きの下書きがここに入り、下書きのキーには印の無い別タブの下書きが残る。
-    // 戻さないと、空にした編集（revision 0）を失うもののない内容とみなす。この項目は一覧に出さないので、取り込みからも戻らない
-    const ownHeld = typeof heldRaw === "object" && heldRaw !== null ? (heldRaw as Record<string, unknown>)[this.deps.tabId] : undefined;
-    if (isDraft(ownHeld) && ownHeld.saved !== true && ownHeld.creatingNotes === true) this.creatingNotes = true;
+    // 退避先の項目の印も戻す。印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目（"held"）と、別タブが上書きして移した
+    // 前のインスタンスの印付きの下書きが退避先に入り、下書きのキーには印の無い別タブの下書きが残る。戻さないと、空にした編集
+    // （revision 0）を失うもののない内容とみなす。自分のタブの項目（{tabId}）は一覧に出さないので、取り込みからも戻らない。
+    // ページを読み込み直すと tabId が変わり（§15.1 W8）、前のページの項目は別タブの項目と見分けられない。下書き（carry を含む）を
+    // 開いたときは、どの項目の印からも戻す（どちらの経路でも下書きのキーには別タブの下書きが残っていて、それを空にする編集が起こりうる）。
+    // 下書きが無く空の状態から始めたときは、自分のタブの項目からだけ戻す。空にする対象が無く、別タブの印は取り込んだときに
+    // importHeldDraft が引き継ぐ。ここで戻すと、未送信の編集が無いのに最初の取り込みが確認を求める（"unsent"）
+    const heldMap = typeof heldRaw === "object" && heldRaw !== null ? (heldRaw as Record<string, unknown>) : {};
+    const marked = (d: unknown): boolean => isDraft(d) && d.saved !== true && d.creatingNotes === true;
+    if (marked(heldMap[this.deps.tabId]) || (draft !== null && Object.values(heldMap).some(marked))) this.creatingNotes = true;
     // 下書き・退避先を読む間に dispose() されたら、GET を送らずに戻る（作り直したインスタンスが送る。古いトークンの要求を出さない）。
     // 戻り方は getNotes の後の確認と同じ
     if (this.disposed) {
@@ -3138,7 +3144,8 @@ export class NotesStore {
    * ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（creatingNotes）なら、サーバーにノートが
    * できている（できる）かもしれない。空にした編集はその後に送るべき未送信の編集なので、後の保存が成功するか load() がサーバーの
    * 内容を読むまで（4xx の応答では下ろさない）、revision 0 でも未送信として扱う。作り直し・読み込み直しをまたいでも、下書き・carry の
-   * Draft.creatingNotes から戻す（load()）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
+   * Draft.creatingNotes から戻す（load()。下書きのキーと退避先の項目から。ページを読み込み直して tabId が変わっても、下書きを開けば
+   * 退避先のどの項目の印からも戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
    */
   hasUnsentEdits(): boolean {
     const { sync, json, revision } = this.state;
@@ -6756,6 +6763,28 @@ describe("NotesStore", () => {
     expect(refused).toBe("unsent");
     expect(b.store.current.json).toBeNull();
     expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    await b.store.dispose();
+  });
+
+  it("ページを読み込み直して tabId が変わっても、前のページの退避先の項目の creatingNotes から印を戻し、空にした編集を確かめずに置き換えない", async () => {
+    // Arrange: 前のページ（tab-A）の印付きの下書きは退避先の tab-A の項目にある。読み込み直したページは新しい tabId（tab-Z）で開く
+    const b = build({ offline: true });
+    const ownMarked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    const fromC = { json: ["c"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 6, writer: "tab-C", writeId: "tab-C:1", saved: false };
+    b.drafts.set("notes:m", fromB);
+    b.drafts.set("notes:m:held", { "tab-A": ownMarked, "tab-C": fromC });
+    const reloaded = new NotesStore({ ...b.deps, tabId: "tab-Z" }, "m");
+    await reloaded.load();
+    // Act: 内容を空にしてから、別タブの退避分を取り込む
+    reloaded.setDraft(null);
+    await new Promise((r) => setTimeout(r, 0));
+    const refused = await reloaded.importHeldDraft({ tabId: "tab-C", draft: fromC });
+    // Assert: サーバーにノートがあるかもしれないので断り、空にした編集の下書きにも印が付く
+    expect(refused).toBe("unsent");
+    expect(reloaded.current.json).toBeNull();
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    await reloaded.dispose();
     await b.store.dispose();
   });
 
