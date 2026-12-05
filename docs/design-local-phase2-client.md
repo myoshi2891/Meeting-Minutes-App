@@ -2679,7 +2679,8 @@ export class NotesStore {
    * その間に内容を空（null）に戻した編集は、サーバーにできたかもしれない内容を取り消す未送信の編集になる（hasUnsentEdits）。
    * 立っている間に revision 0 の PUT を送るときは、送る前に今の内容の下書きを印付きで書き直し、書けなければ送らない（doSave）。
    * 立っている間に書いた未送信の下書き（carry を含む）にも Draft.creatingNotes を付け、作り直した・読み込み直したインスタンスの
-   * load() がサーバーに届かなければ、その下書きから戻す（届けばサーバーの revision で分かるので戻さない）。
+   * load() はその下書きから戻し、サーバーがノートのある revision（> 0）を返したときだけ下ろす（届かなかった・revision 0 を返したときは戻したまま。
+   * revision 0 は作成の PUT が届かなかったことを教えない）。
    * 別タブの印の付いた退避分を取り込んだときも立てる（importHeldDraft）
    */
   private creatingNotes = false;
@@ -2865,8 +2866,9 @@ export class NotesStore {
       if (carry.saved !== true && carry.creatingNotes === true) this.creatingNotes = true;
       void this.writeDraft(carry);
     }
-    const draftRaw = carry ?? await this.readDraftForLoad();
-    const draft = isDraft(draftRaw) ? draftRaw : null;
+    // read が null なら下書きのキーを読めなかった（1 回読み直しても失敗した）。読み直しで読めた空の下書きとは分けて扱う（下の退避先の印の戻し）
+    const read = carry !== null ? { value: carry } : await this.readDraftForLoad();
+    const draft = read !== null && isDraft(read.value) ? read.value : null;
     // 前のインスタンスが最初のノートを作る PUT の届いたかを確かめられないまま書いた下書き（carry を含む）なら、creatingNotes を戻す。
     // 退避先を読む前に戻す：この後の await の間の書き込み（退避先の読み込みの失敗を知らせる onError の中の編集、読み込み中の編集）も
     // 下書きに印を付け（creatingMark）、印の付いた下書きを印の無い下書きで上書きしない。戻さないと、空にした編集（revision 0）を
@@ -2887,11 +2889,12 @@ export class NotesStore {
     // （revision 0）を失うもののない内容とみなす。自分のタブの項目（{tabId}）は一覧に出さないので、取り込みからも戻らない。
     // ページを読み込み直すと tabId が変わり（§15.1 W8）、前のページの項目は別タブの項目と見分けられない。下書き（carry を含む）を
     // 開いたときは、どの項目の印からも戻す（どちらの経路でも下書きのキーには別タブの下書きが残っていて、それを空にする編集が起こりうる）。
-    // 下書きが無く空の状態から始めたときは、自分のタブの項目からだけ戻す。空にする対象が無く、別タブの印は取り込んだときに
+    // 下書きのキーを読めなかったときも同じく、どの項目の印からも戻す（読めなかった下書きが別タブの下書きでありうる。空かは分からない）。
+    // 下書きが無く空の状態から始めたとき（読めて空だったとき）は、自分のタブの項目からだけ戻す。空にする対象が無く、別タブの印は取り込んだときに
     // importHeldDraft が引き継ぐ。ここで戻すと、未送信の編集が無いのに最初の取り込みが確認を求める（"unsent"）
     const heldMap = typeof heldRaw === "object" && heldRaw !== null ? (heldRaw as Record<string, unknown>) : {};
     const marked = (d: unknown): boolean => isDraft(d) && d.saved !== true && d.creatingNotes === true;
-    if (marked(heldMap[this.deps.tabId]) || (draft !== null && Object.values(heldMap).some(marked))) this.creatingNotes = true;
+    if (marked(heldMap[this.deps.tabId]) || ((draft !== null || read === null) && Object.values(heldMap).some(marked))) this.creatingNotes = true;
     // 下書き・退避先を読む間に dispose() されたら、GET を送らずに戻る（作り直したインスタンスが送る。古いトークンの要求を出さない）。
     // 戻り方は getNotes の後の確認と同じ
     if (this.disposed) {
@@ -3148,8 +3151,8 @@ export class NotesStore {
    * ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（creatingNotes）なら、サーバーにノートが
    * できている（できる）かもしれない。空にした編集はその後に送るべき未送信の編集なので、後の保存が成功するか load() がノートのある
    * revision（> 0）を読むまで（4xx の応答と、revision 0 を読んだ load() では下ろさない）、revision 0 でも未送信として扱う。作り直し・読み込み直しをまたいでも、下書き・carry の
-   * Draft.creatingNotes から戻す（load()。下書きのキーと退避先の項目から。ページを読み込み直して tabId が変わっても、下書きを開けば
-   * 退避先のどの項目の印からも戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
+   * Draft.creatingNotes から戻す（load()。下書きのキーと退避先の項目から。ページを読み込み直して tabId が変わっても、下書きを開くか
+   * 下書きのキーを読めなければ、退避先のどの項目の印からも戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
    */
   hasUnsentEdits(): boolean {
     const { sync, json, revision } = this.state;
@@ -3395,20 +3398,21 @@ export class NotesStore {
    * draftUnread は onError を呼ぶ前に立てる。onError の中の setDraft が、読み直しより先に、まだ読めていない下書きを上書きすることがある。
    * 読み直しが成功しても下ろさない（下ろすのは書けた書き込み）。読めた下書きは load() が採用すれば adoptedDraft で移さない対象になり、
    * 採用しなかった（読み込み中に編集が入った）ときは最初の書き込みが退避先へ移す。読み直さずに読めた下書きも同じで、
-   * 読んだ下書きを loadedDraft に記録し、採用するまで自分のタブのものでも上書きするときに移す
+   * 読んだ下書きを loadedDraft に記録し、採用するまで自分のタブのものでも上書きするときに移す。
+   * 戻り値は読めた値（空なら value が undefined）。読み直しも失敗したら null（load() が空の下書きと見分ける）
    */
-  private async readDraftForLoad(): Promise<unknown> {
+  private async readDraftForLoad(): Promise<{ value: unknown } | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const value = await this.deps.drafts.get(this.draftKey());
         if (!this.draftWritten && isDraft(value)) this.loadedDraft = identityOf(value);
-        return value;
+        return { value };
       } catch (error) {
         this.draftUnread = true;
         this.reportError(error);
       }
     }
-    return undefined;
+    return null;
   }
 
   /** 書き込みが退避先へ移した別タブの下書きを一覧に足す。読み込み中は load() に任せる（loading） */
@@ -6833,6 +6837,50 @@ describe("NotesStore", () => {
     expect(refused).toBe("unsent");
     expect(reloaded.current.json).toBeNull();
     expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    await reloaded.dispose();
+    await b.store.dispose();
+  });
+
+  it("下書きのキーを読めなかったときも、前のページの退避先の項目の creatingNotes から印を戻し、空にした編集を確かめずに置き換えない", async () => {
+    // Arrange: 前のページ（tab-A）の印付きの下書きは退避先にある。読み込み直したページ（tab-Z）は下書きのキーを 2 回とも読めない
+    const b = build({ offline: true });
+    const ownMarked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    const fromC = { json: ["c"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 6, writer: "tab-C", writeId: "tab-C:1", saved: false };
+    b.drafts.set("notes:m:held", { "tab-A": ownMarked, "tab-C": fromC });
+    const failingGet = async (k: string): Promise<unknown> => {
+      if (k === "notes:m") throw new Error("idb read failed");
+      return b.deps.drafts.get(k);
+    };
+    const reloaded = new NotesStore({ ...b.deps, tabId: "tab-Z", drafts: { ...b.deps.drafts, get: failingGet } }, "m");
+    await reloaded.load();
+    // Act: 内容を空にしてから、別タブの退避分を取り込む
+    reloaded.setDraft(null);
+    await new Promise((r) => setTimeout(r, 0));
+    const refused = await reloaded.importHeldDraft({ tabId: "tab-C", draft: fromC });
+    // Assert: 読めなかった下書きがあったかもしれず、サーバーにノートがあるかもしれないので断る
+    expect(refused).toBe("unsent");
+    expect(reloaded.current.json).toBeNull();
+    await reloaded.dispose();
+    await b.store.dispose();
+  });
+
+  it("読み直しで下書きのキーが空と読めたときは、別タブの退避先の項目の creatingNotes から印を戻さない", async () => {
+    // Arrange: 最初の読み込みだけ失敗し、読み直しで空と分かる。退避先には別タブ（tab-A）の印付きの項目がある
+    const b = build({ offline: true });
+    const marked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    b.drafts.set("notes:m:held", { "tab-A": marked });
+    let draftReads = 0;
+    const flakyGet = async (k: string): Promise<unknown> => {
+      if (k === "notes:m" && draftReads++ === 0) throw new Error("idb read failed");
+      return b.deps.drafts.get(k);
+    };
+    const reloaded = new NotesStore({ ...b.deps, tabId: "tab-Z", drafts: { ...b.deps.drafts, get: flakyGet } }, "m");
+    await reloaded.load();
+    // Act: 内容は空のまま、別タブの退避分を取り込む
+    const result = await reloaded.importHeldDraft({ tabId: "tab-A", draft: marked });
+    // Assert: 未送信の編集は無いので確かめずに取り込む
+    expect(result).not.toBe("unsent");
+    expect(reloaded.current.json).toEqual(["first"]);
     await reloaded.dispose();
     await b.store.dispose();
   });

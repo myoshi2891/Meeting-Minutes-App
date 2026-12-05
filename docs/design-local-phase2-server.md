@@ -212,7 +212,7 @@ class Settings:
         return self.data_dir / "token"
 
     def with_overrides(self, values: dict[str, Any]) -> "Settings":
-        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外の max_concurrent_stt は捨てる。"""
+        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外か真偽値の max_concurrent_stt は捨てる。"""
         allowed = {
             "language": str, "stt_model": (str, type(None)), "llm_model": (str, type(None)),
             "max_concurrent_stt": (int, type(None)), "live_stt_enabled": bool,
@@ -222,9 +222,10 @@ class Settings:
         for key, expected in allowed.items():
             if key in values and isinstance(values[key], expected):
                 kwargs[key] = values[key]
-        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）
+        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）。
+        # bool は int の派生型で上の isinstance を通るので、範囲を見る前に捨てる（True を 1 本として受け付けない）
         concurrent = kwargs.get("max_concurrent_stt")
-        if isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT:
+        if isinstance(concurrent, bool) or (isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT):
             del kwargs["max_concurrent_stt"]
         return replace(self, **kwargs)
 
@@ -8818,6 +8819,17 @@ def test_out_of_range_max_concurrent_stt_override_is_ignored(stored: int) -> Non
 
     Runner の本数が枠（CHUNK_READ_MAX_WORKERS）以上だと、止まった読み取りが無くても正常な読み取りが枠不足で TIMEOUT になる
     """
+    # Arrange
+    base = Settings(data_dir=Path("/tmp/minutes-test"))
+    # Act
+    s = base.with_overrides({"max_concurrent_stt": stored})
+    # Assert: 既定の選定（None）のまま
+    assert s.max_concurrent_stt is None
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_boolean_max_concurrent_stt_override_is_ignored(stored: bool) -> None:
+    """settings テーブルの max_concurrent_stt が真偽値なら捨てる（bool は int の派生型で、True を 1 本として受け付けない）。"""
     # Arrange
     base = Settings(data_dir=Path("/tmp/minutes-test"))
     # Act
