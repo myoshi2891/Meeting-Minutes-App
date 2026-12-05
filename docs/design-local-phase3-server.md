@@ -530,7 +530,7 @@ class Settings:
         return self.data_dir / "tls" / "key.pem"
 
     def with_overrides(self, values: dict[str, Any]) -> "Settings":
-        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外の max_concurrent_stt は捨てる。"""
+        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外か真偽値の max_concurrent_stt は捨てる。"""
         allowed = {
             "language": str, "stt_model": (str, type(None)), "llm_model": (str, type(None)),
             "max_concurrent_stt": (int, type(None)), "live_stt_enabled": bool,
@@ -541,9 +541,10 @@ class Settings:
         for key, expected in allowed.items():
             if key in values and isinstance(values[key], expected) and not (expected is float and isinstance(values[key], bool)):
                 kwargs[key] = values[key]
-        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）
+        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）。
+        # bool は int の派生型で上の isinstance を通るので、範囲を見る前に捨てる（True を 1 本として受け付けない）
         concurrent = kwargs.get("max_concurrent_stt")
-        if isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT:
+        if isinstance(concurrent, bool) or (isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT):
             del kwargs["max_concurrent_stt"]
         return replace(self, **kwargs)
 
