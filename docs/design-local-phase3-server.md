@@ -5297,7 +5297,9 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     動いている 1 つ目のサーバーのトークンと `token` の表示が食い違う（DB のジョブも 2 つのプロセスが取り合う）。
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
+    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform.startswith("win"):
@@ -5323,7 +5325,7 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
     # STT の ProcessPool（spawn）のワーカーも、起動時の環境を受け継ぐ
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["PYANNOTE_METRICS_ENABLED"] = "false"
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)   # 作成の瞬間から 0700（acquire_data_dir_lock と同じ）
     restrict_to_current_user(settings.data_dir)   # 録音・トークン・DB を置く。他の OS ユーザーに読ませない
     db, recovery = open_database_with_recovery(settings) if recover else (Database(settings.db_path), None)
     migrate(db)
