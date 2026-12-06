@@ -2877,12 +2877,17 @@ export class NotesStore {
     // carry は上で書き始める前に戻してある（ここでは同じ値をもう一度立てるだけ）
     if (draft !== null && draft.saved !== true && draft.creatingNotes === true) this.creatingNotes = true;
     // 退避先は別タブの分の一覧を出すためだけに読む。読めなくても下書き・サーバーの採用と保存の予約は止めない
-    // （止めると carry や未送信の下書きがエディタに入らず、保存も予約されない）。失敗は onError に渡し、一覧は空で進める
+    // （止めると carry や未送信の下書きがエディタに入らず、保存も予約されない）。失敗は onError に渡して 1 回だけ読み直し（下書きのキーと同じ）、
+    // 読み直しも失敗したら一覧は空で進める。読めなかったこと（heldUnread）は空と読めたことと分けて、下の印の戻しで使う
     let heldRaw: unknown = undefined;
-    try {
-      heldRaw = await this.deps.drafts.get(this.heldKey());
-    } catch (error) {
-      this.reportError(error);
+    let heldUnread = true;
+    for (let attempt = 0; attempt < 2 && heldUnread; attempt++) {
+      try {
+        heldRaw = await this.deps.drafts.get(this.heldKey());
+        heldUnread = false;
+      } catch (error) {
+        this.reportError(error);
+      }
     }
     // 退避先の項目の印も戻す。印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目（"held"）と、別タブが上書きして移した
     // 前のインスタンスの印付きの下書きが退避先に入り、下書きのキーには印の無い別タブの下書きが残る。戻さないと、空にした編集
@@ -2891,10 +2896,12 @@ export class NotesStore {
     // 開いたときは、どの項目の印からも戻す（どちらの経路でも下書きのキーには別タブの下書きが残っていて、それを空にする編集が起こりうる）。
     // 下書きのキーを読めなかったときも同じく、どの項目の印からも戻す（読めなかった下書きが別タブの下書きでありうる。空かは分からない）。
     // 下書きが無く空の状態から始めたとき（読めて空だったとき）は、自分のタブの項目からだけ戻す。空にする対象が無く、別タブの印は取り込んだときに
-    // importHeldDraft が引き継ぐ。ここで戻すと、未送信の編集が無いのに最初の取り込みが確認を求める（"unsent"）
+    // importHeldDraft が引き継ぐ。ここで戻すと、未送信の編集が無いのに最初の取り込みが確認を求める（"unsent"）。
+    // 退避先を読み直しても読めなかったときは、どの項目にも印があったかもしれないので戻す（空の一覧として扱うと、後の編集の下書きに
+    // 印が付かず、hasUnsentEdits() が空にした編集を未送信とみなさない）。下ろすのは他と同じく、サーバーの状態が分かったときだけ
     const heldMap = typeof heldRaw === "object" && heldRaw !== null ? (heldRaw as Record<string, unknown>) : {};
     const marked = (d: unknown): boolean => isDraft(d) && d.saved !== true && d.creatingNotes === true;
-    if (marked(heldMap[this.deps.tabId]) || ((draft !== null || read === null) && Object.values(heldMap).some(marked))) this.creatingNotes = true;
+    if (heldUnread || marked(heldMap[this.deps.tabId]) || ((draft !== null || read === null) && Object.values(heldMap).some(marked))) this.creatingNotes = true;
     // 下書き・退避先を読む間に dispose() されたら、GET を送らずに戻る（作り直したインスタンスが送る。古いトークンの要求を出さない）。
     // 戻り方は getNotes の後の確認と同じ
     if (this.disposed) {
@@ -3152,7 +3159,7 @@ export class NotesStore {
    * できている（できる）かもしれない。空にした編集はその後に送るべき未送信の編集なので、後の保存が成功するか load() がノートのある
    * revision（> 0）を読むまで（4xx の応答と、revision 0 を読んだ load() では下ろさない）、revision 0 でも未送信として扱う。作り直し・読み込み直しをまたいでも、下書き・carry の
    * Draft.creatingNotes から戻す（load()。下書きのキーと退避先の項目から。ページを読み込み直して tabId が変わっても、下書きを開くか
-   * 下書きのキーを読めなければ、退避先のどの項目の印からも戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
+   * 下書きのキーを読めなければ、退避先のどの項目の印からも戻す。退避先そのものを読み直しても読めなければ、印があるものとして戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ（importHeldDraft）
    */
   hasUnsentEdits(): boolean {
     const { sync, json, revision } = this.state;
@@ -3489,7 +3496,13 @@ export class NotesStore {
       // 印付きの下書きは unwrittenDraft に持ち、書き直し（scheduleHeldRetry）と dispose() の引き継ぎ（load(carry) が印を戻す）に任せる。
       // 次の編集か resume() が保存を予約し直し、そのときも先に印を書く。creatingNotes は立てたまま（未送信の空にした編集を断る側に倒す）。
       // 別タブの新しい下書きがあって退避先に書いた（"held"）なら送る（IndexedDB には残る。止めると、その下書きがある間ずっと送れない）。
-      // 退避先のこのタブの項目は印付きの下書きそのもの（creatingNotes を保つ）で、load() はそこからも印を戻す
+      // 退避先のこのタブの項目は印付きの下書きそのもの（creatingNotes を保つ）で、load() はそこからも印を戻す。
+      // 待つ間に後の編集が入っていれば（印の書き込みの失敗を知らせる onError の中の setDraft など。sync が dirty に戻っている）、
+      // offline にせず保存を予約し直す。offline にすると、その編集は次の編集か resume() まで送られない。予約した保存もまた先に印を書き、書けてから送る
+      if (this.state.sync === "dirty") {
+        this.schedule();
+        return;
+      }
       this.set({ sync: "offline" });
       return;
     }
@@ -6307,7 +6320,7 @@ describe("NotesStore", () => {
     // Assert
     expect(store.current).toMatchObject({ json: ["mine"], revision: 1, sync: "dirty", heldDrafts: [] });
     expect(b.timers).toHaveLength(1);
-    expect(errors.map((e) => e.message)).toEqual(["held read failed"]);
+    expect(errors.map((e) => e.message)).toEqual(["held read failed", "held read failed"]);   // 1 回読み直してから進める
   });
 
   it("下書きのキーの読み込みが一度だけ失敗しても、load() は読み直して未送信の下書きを採用する", async () => {
@@ -6819,6 +6832,60 @@ describe("NotesStore", () => {
     await b.store.dispose();
   });
 
+  it("退避先の読み込みが一度だけ失敗しても、load() は読み直してこのタブの項目の creatingNotes から印を戻す", async () => {
+    // Arrange: 印付きの下書きはこのタブの項目にあり、下書きのキーには印の無い別タブの下書きがある。退避先の get が 1 回だけ失敗する
+    const b = build({ offline: true });
+    const ownMarked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    const fromC = { json: ["c"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 6, writer: "tab-C", writeId: "tab-C:1", saved: false };
+    b.drafts.set("notes:m", fromB);
+    b.drafts.set("notes:m:held", { "tab-A": ownMarked, "tab-C": fromC });
+    let heldFailures = 1;
+    const errors: Error[] = [];
+    const flakyGet = async (k: string): Promise<unknown> => {
+      if (k === "notes:m:held" && heldFailures-- > 0) throw new Error("held read failed");
+      return b.deps.drafts.get(k);
+    };
+    const store = new NotesStore({ ...b.deps, drafts: { ...b.deps.drafts, get: flakyGet }, onError: (e) => errors.push(e) }, "m");
+    await store.load();
+    // Act: 内容を空にしてから、別タブの退避分を取り込む
+    store.setDraft(null);
+    await new Promise((r) => setTimeout(r, 0));
+    const refused = await store.importHeldDraft({ tabId: "tab-C", draft: fromC });
+    // Assert: 読み直した退避先から印を戻し、一覧も出す
+    expect(errors.map((e) => e.message)).toEqual(["held read failed"]);
+    expect(refused).toBe("unsent");
+    expect(store.current.heldDrafts.map((h) => h.tabId)).toContain("tab-C");
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    await store.dispose();
+    await b.store.dispose();
+  });
+
+  it("退避先を読み直しても読めなければ、load() は印があるものとして扱い、空にした編集を未送信とみなして印を付ける", async () => {
+    // Arrange: 印付きの下書きはこのタブの項目にあるが、退避先の get が失敗し続ける
+    const b = build({ offline: true });
+    const ownMarked = { json: ["first"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 1, writer: "tab-A", writeId: "tab-A:1", saved: false, creatingNotes: true };
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    b.drafts.set("notes:m", fromB);
+    b.drafts.set("notes:m:held", { "tab-A": ownMarked });
+    const errors: Error[] = [];
+    const failingGet = async (k: string): Promise<unknown> => {
+      if (k === "notes:m:held") throw new Error("held read failed");
+      return b.deps.drafts.get(k);
+    };
+    const store = new NotesStore({ ...b.deps, drafts: { ...b.deps.drafts, get: failingGet }, onError: (e) => errors.push(e) }, "m");
+    await store.load();
+    // Act: 内容を空にする
+    store.setDraft(null);
+    await new Promise((r) => setTimeout(r, 0));
+    // Assert: 読めなかった項目に印があったかもしれないので、空にした編集を未送信として扱い、その下書きにも印を付ける
+    expect(errors.map((e) => e.message)).toEqual(["held read failed", "held read failed"]);
+    expect(store.hasUnsentEdits()).toBe(true);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: null, revision: 0, saved: false, creatingNotes: true });
+    await store.dispose();
+    await b.store.dispose();
+  });
+
   it("ページを読み込み直して tabId が変わっても、前のページの退避先の項目の creatingNotes から印を戻し、空にした編集を確かめずに置き換えない", async () => {
     // Arrange: 前のページ（tab-A）の印付きの下書きは退避先の tab-A の項目にある。読み込み直したページは新しい tabId（tab-Z）で開く
     const b = build({ offline: true });
@@ -6953,6 +7020,43 @@ describe("NotesStore", () => {
     expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
     expect(markedAtSend).toBe(true);
     expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("印の書き込みの失敗を知らせる onError の中の編集は offline で止めず、resume() を待たずに印を書けてから送る", async () => {
+    // Arrange: 最初の印の書き込みだけを失敗させ、その onError の中で後の編集をする。送った時点の下書きを控える
+    const b = build();
+    let failMark = true;
+    let markedAtSend: unknown = undefined;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let store: NotesStore | null = null;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      putNotes: async (...args) => {
+        markedAtSend = isMarked(b.drafts.get("notes:m"));
+        return b.deps.putNotes(...args);
+      },
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onError: () => {
+        failMark = false;
+        store?.setDraft(["second"]);
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    // Act: debounce → 印の書き込みが失敗し、onError の中で後の編集が入る。resume() は呼ばない
+    while (b.timers.length > 0) await b.fire();
+    // Assert: 後の編集は印を書いてから送られる
+    expect(b.puts).toEqual([{ json: ["second"], revision: 0 }]);
+    expect(markedAtSend).toBe(true);
+    expect(store.current).toMatchObject({ json: ["second"], revision: 1, sync: "saved" });
     await store.dispose();
   });
 
@@ -7976,7 +8080,7 @@ describe("UI reducer", () => {
 | W10 | System Audio の取得ボタンと、取得できなかったとき（拒否・音声トラックなし）の Mic のみへの切り替え表示 | `main.ts`・`index.html` | §5、基本設計 §16.1 | `DegradedReason` の 2 値（§2）ごとの文言 |
 | W11 | 確定待ちの内訳（`main.ts` の `listByMeeting(id, "mic")` → `pendingCountsText`）に System の Chunk も含める | `main.ts`・`recording-view.ts` | Phase 1 §31.4 | System の未送信が残る会議で件数に出る。欠番・末尾の判定は source ごと |
 | W12 | 要約欄の描画で `citationNotice(state)`（§11。中で `unresolvedCitations` を呼ぶ）を使う。`pending` が true（表示中の transcript が要約より古い・まだ無い）の間は、どの項目にも根拠リンクを出さない（照合できず、飛び先が要約の版の行か分からない）。transcript を取り直して `pending` が false になってから、下の規則でリンクを出す。`banner` が null でなければ要約欄の先頭に出す。項目ごとに `kind`・`index` で `items` を引き、該当する項目は根拠リンク（transcript へ飛ぶ）の代わりに `text` を出す（決定事項・アクションは保存した `quote`、話題は「根拠の行は作り直されました」）。該当しない項目は従来どおりリンクを出す | `main.ts` | 基本設計 §12.7、§11 | 文言は `ui-state.test.ts`（§12.6）で確かめる。描画は、transcript が要約と同じ版か進んだ版で引用先が消えた状態を `reduce` で作り、`main.ts` の要約欄の描画関数の出力に案内・`quote`・話題の文言が出て、該当項目に根拠リンクが無いことを `app.test.ts` で確かめる。transcript が要約より古い状態（`pending`）では、どの項目にも根拠リンクが無いことも確かめる |
-| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（`load()` が採用した下書きは移さないが、採用した下書きかは識別に加えて内容と要約の版でも確かめる。旧ビルドの下書きは識別が revision と時刻だけで、別の旧ビルドのタブが同じ識別で別の内容を書きうる。同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる。戻せないまま作り直しても `dispose()` の戻り値で引き継ぎ、`load(carry)` の書き込みも先に戻す）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない。ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（NETWORK・TIMEOUT・5xx）後は、サーバーにノートがあるかもしれないので、後の保存が成功するか `load()` がノートのある revision（> 0）を読むまで、空にした編集も含める（後の保存が 4xx で断られても下ろさない。4xx は前の作成の PUT が届いたかを教えない。`load()` が revision 0 を読んでも下ろさない。届いたか分からない作成の PUT はその読み込みの後に確定しうる）。この PUT は送る前に今の内容の下書きを `Draft.creatingNotes` 付きで書き、書けなければ送らずに `offline` にする（次の編集か `resume()` で、また印を書いてから送る）。作り直し（`dispose()` → `load(carry)`）や読み込み直しをまたいでも、その間に書いた未送信の下書き・`carry` の `Draft.creatingNotes` から戻す（`carry` は書き始める前に戻す。下書きのキーが別タブの印の無い下書きでも、このタブの退避先の項目 `{tabId}`（印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目と、別タブが移した前のインスタンスの下書き。どちらも印を保つ）に印があれば戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く。作り直しをまたいでも同じ）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。採用した旧ビルドの下書きと識別が同じでも内容が違う旧ビルドの下書きは退避先へ移す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない（空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した後なら、後の保存が成功するか `load()` がノートのある revision を読むまで、空にした編集は断る。後の保存が 4xx で断られても、`load()` が revision 0 を読んだ後でも断る。作り直した後もサーバーに届かない間は断り（下書きのキーに印が無くても、このタブの退避先の項目に印があれば断る）、`carry` の書き込みが同期的に失敗した `onError` の中の編集の下書きにも印が付く。印の付いた退避分を取り込んで空にしたときも断る。印の書き込みが失敗したら PUT を送らず、書けてから送る）。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
+| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（`load()` が採用した下書きは移さないが、採用した下書きかは識別に加えて内容と要約の版でも確かめる。旧ビルドの下書きは識別が revision と時刻だけで、別の旧ビルドのタブが同じ識別で別の内容を書きうる。同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる。戻せないまま作り直しても `dispose()` の戻り値で引き継ぎ、`load(carry)` の書き込みも先に戻す）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない。ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（NETWORK・TIMEOUT・5xx）後は、サーバーにノートがあるかもしれないので、後の保存が成功するか `load()` がノートのある revision（> 0）を読むまで、空にした編集も含める（後の保存が 4xx で断られても下ろさない。4xx は前の作成の PUT が届いたかを教えない。`load()` が revision 0 を読んでも下ろさない。届いたか分からない作成の PUT はその読み込みの後に確定しうる）。この PUT は送る前に今の内容の下書きを `Draft.creatingNotes` 付きで書き、書けなければ送らずに `offline` にする（次の編集か `resume()` で、また印を書いてから送る。印の書き込みを待つ間に後の編集が入っていれば（失敗を知らせる `onError` の中の編集など）、`offline` にせず保存を予約し直し、その保存も印を書けてから送る）。作り直し（`dispose()` → `load(carry)`）や読み込み直しをまたいでも、その間に書いた未送信の下書き・`carry` の `Draft.creatingNotes` から戻す（`carry` は書き始める前に戻す。下書きのキーが別タブの印の無い下書きでも、このタブの退避先の項目 `{tabId}`（印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目と、別タブが移した前のインスタンスの下書き。どちらも印を保つ）に印があれば戻す。退避先を 1 回読み直しても読めなければ、どの項目にも印があったかもしれないので戻す）。別タブの印の付いた退避分を取り込んだときも引き継ぐ）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く。作り直しをまたいでも同じ）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。採用した旧ビルドの下書きと識別が同じでも内容が違う旧ビルドの下書きは退避先へ移す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない（空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した後なら、後の保存が成功するか `load()` がノートのある revision を読むまで、空にした編集は断る。後の保存が 4xx で断られても、`load()` が revision 0 を読んだ後でも断る。作り直した後もサーバーに届かない間は断り（下書きのキーに印が無くても、このタブの退避先の項目に印があれば断る）、`carry` の書き込みが同期的に失敗した `onError` の中の編集の下書きにも印が付く。印の付いた退避分を取り込んで空にしたときも断る。印の書き込みが失敗したら PUT を送らず、書けてから送る。その失敗の `onError` の中の編集は `resume()` を待たずに印を書けてから送る。退避先の読み込みが一度だけ失敗しても読み直して印を戻し、読み直しても読めなければ空にした編集を未送信とみなして印を付ける）。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
 
 Phase 1 のソースで source を `"mic"` に固定している箇所は、`recording-controller.ts` のメタデータ（§4 で引数化）、`finalizer.ts`（§7）、`recovery.ts`（W6。変更不要）、`main.ts`（W11）の 4 つである。実装の最後に `grep -rn '"mic"' src` で、これ以外に増えていないことを確かめる。
 
