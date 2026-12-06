@@ -70,7 +70,9 @@ class ServerState:
 def start_server_state(data_dir: Path, token: str | None = None) -> ServerState:
     """Initialize the Phase 2 compatible core schema and rotate the bearer token."""
     data_dir = data_dir.resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # 作成の瞬間から 0700（作成後の chmod だけでは、その間は umask どおりの権限で他の利用者から開ける）。
+    # parents=True で mode を受けるのは末端だけ。既存のディレクトリには mode が効かないので chmod で締め直す
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(data_dir, 0o700)
     token = token if token is not None else secrets.token_hex(32)
     token_path = data_dir / "token"
