@@ -33,13 +33,13 @@
 
 ## 1.2 既存の Phase 1 サーバー実装からの移行
 
-リポジトリには Phase 1 の実機確認用サーバーが既にある（`minutes_local/phase1.py` 1 ファイル、`minutes_local/__main__.py`、`server_tests/test_phase1_api.py` 10 件、`pyproject.toml` の名前は `minutes-local-phase1`）。本書の実装はこれを**置き換える**。Step 2-a（§25）で次の順に行う。
+リポジトリには Phase 1 の実機確認用サーバーが既にある（`minutes_local/phase1.py` 1 ファイル、`minutes_local/__main__.py`、`server_tests/test_phase1_api.py` 12 件、`pyproject.toml` の名前は `minutes-local-phase1`）。本書の実装はこれを**置き換える**。Step 2-a（§25）で次の順に行う。
 
 | # | 作業 | 完了の確かめ方 |
 | --- | --- | --- |
-| 1 | 本書のパッケージ構成（`minutes_local/api/` ほか）を `phase1.py` と並べて追加する。この時点では `phase1.py` と `__main__.py` を変えない | 既存の `server_tests` 10 件が通ったまま |
+| 1 | 本書のパッケージ構成（`minutes_local/api/` ほか）を `phase1.py` と並べて追加する。この時点では `phase1.py` と `__main__.py` を変えない | 既存の `server_tests` 12 件が通ったまま |
 | 2 | `tests/`（本書 §23）を追加し、`pyproject.toml` を §2 の内容にする（`testpaths = ["tests"]`、依存に `httpx`・`psutil`、dev に `pytest-asyncio`） | `tests/test_phase1_contract.py` と `tests/test_phase1_server_compat.py`（§23.3.1）が通る |
-| 3 | `__main__.py` を §22 の CLI に差し替え、`phase1.py` と `server_tests/` を削除する | `server_tests` の 10 件の内容は `tests/test_phase1_server_compat.py` に移してある（§23.3.1 の対応表）。削除後に `pytest` が全件通る |
+| 3 | `__main__.py` を §22 の CLI に差し替え、`phase1.py` と `server_tests/` を削除する | `server_tests` の 12 件の内容は `tests/test_phase1_server_compat.py` に移してある（§23.3.1 の対応表）。削除後に `pytest` が全件通る |
 | 4 | 実データでの確認。**データディレクトリの既定値が変わる**：Phase 1 は `private/phase1-data/`（リポジトリ内）、本書は OS の利用者データディレクトリ（§5）。既存の録音を引き継ぐには `MINUTES_DATA_DIR=private/phase1-data` を付けて起動する | 既存会議が `GET /v1/meetings` に出る。`doctor` が `sqlite` の場所を表示する。既存 DB は §7 の列補完で上がり、行は保たれる |
 | 5 | 起動コマンドの変更を README に反映する：`python -m minutes_local` → `python -m minutes_local serve`（または `minutes-local serve`） | README の手順どおりに起動してブラウザから PUT が届く |
 
@@ -5999,7 +5999,9 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     動いている 1 つ目のサーバーのトークンと `token` の表示が食い違う（DB のジョブも 2 つのプロセスが取り合う）。
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
+    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform.startswith("win"):
@@ -6017,7 +6019,7 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
 async def build_context(settings: Settings, *, stt_provider: STTProvider | None = None,
                         vad_provider: VADProvider | None = None, llm_provider: SummaryProvider | None = None,
                         hardware: Hardware | None = None) -> AppContext:
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)   # 作成の瞬間から 0700（acquire_data_dir_lock と同じ）
     restrict_to_current_user(settings.data_dir)   # 録音・トークン・DB を置く。他の OS ユーザーに読ませない
     db = Database(settings.db_path)
     migrate(db)
@@ -6925,7 +6927,7 @@ async def test_list_and_finalize(client: httpx.AsyncClient, ctx: AppContext) -> 
 
 ### 23.3.1 Phase 1 の実装から引き継ぐ検証規則
 
-`server_tests/test_phase1_api.py`（Phase 1 サーバーのテスト 10 件）の各項目を、本書のハーネスへ移したもの。§21.1・§21.2 の表の各行に対応する。Step 2-a の完了条件であり、これが通るまで Phase 1 のサーバーを置き換えない（§25）。
+`server_tests/test_phase1_api.py`（Phase 1 サーバーのテスト 12 件）の各項目を、本書のハーネスへ移したもの。§21.1・§21.2 の表の各行に対応する。Step 2-a の完了条件であり、これが通るまで Phase 1 のサーバーを置き換えない（§25）。
 
 ```python
 # tests/test_phase1_server_compat.py
@@ -6954,12 +6956,17 @@ import httpx
 import pytest
 
 from minutes_local.api.app import DEV_ORIGIN, create_app
-from minutes_local.bootstrap import acquire_data_dir_lock, bind_listen_socket, read_token, restrict_to_current_user, rotate_token
+from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
+                                     restrict_to_current_user, rotate_token)
+from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
+from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.storage.files import build_wav, sha256_hex, write_atomic
-from tests.conftest import BASE, TOKEN, finalize, recording_dir, sine_pcm
+from minutes_local.stt.fake_provider import FakeSTTProvider
+from minutes_local.vad.fake_provider import FakeVADProvider
+from tests.conftest import BASE, CPU_HW, TOKEN, finalize, recording_dir, sine_pcm
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MEETING = {"meetingId": "m-1", "title": "定例", "sessionStartEpochMs": 1000, "nativeSampleRate": 48000, "consentConfirmedAt": 900}
@@ -7387,6 +7394,26 @@ def test_rotate_token_changes_value_and_keeps_owner_only_permission(tmp_path: Pa
         assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_rotate_token_creates_token_owner_only_from_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """作成後に締めるだけでは、その間は umask どおりの権限で読める（確認項目書 AU-02 の作成時の権限）。"""
+    # Arrange: まだ無いトークン。トークンのパスへの os.open の引数を記録する
+    path = tmp_path / "data" / "token"
+    opened: list[tuple[int, int]] = []
+    real_open = os.open
+
+    def recording_open(file: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if Path(file) == path:
+            opened.append((flags, mode))
+        return real_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    # Act
+    rotate_token(path)
+    # Assert
+    assert opened
+    assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in opened)
+
+
 def test_acquire_data_dir_lock_allows_only_one_server(tmp_path: Path) -> None:
     # Arrange: 1 つ目の serve がロックを持つ
     data_dir = tmp_path / "data"
@@ -7401,6 +7428,53 @@ def test_acquire_data_dir_lock_allows_only_one_server(tmp_path: Path) -> None:
     again = acquire_data_dir_lock(data_dir)
     assert again is not None
     os.close(again)
+
+
+def _record_created_dir_modes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:
+    """実際に作れた os.mkdir の mode だけを記録する（確認項目書 AU-02 の作成時の権限）。
+
+    Path.mkdir(exist_ok=True) は既にあるディレクトリにも os.mkdir(path, 0o777) を呼んで FileExistsError を捨てる
+    （Database の path.parent.mkdir など）。全呼び出しを記録すると、作成と関係ない 0o777 が残る。
+    """
+    created: dict[Path, int] = {}
+    real_mkdir = os.mkdir
+
+    def recording_mkdir(path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        created[Path(path)] = mode
+
+    monkeypatch.setattr(os, "mkdir", recording_mkdir)
+    return created
+
+
+def test_acquire_data_dir_lock_creates_data_dir_owner_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """serve で最初にデータディレクトリを作るのはロック。作成後に締めるだけでは、その間は umask どおりの権限で開ける。"""
+    # Arrange: まだ無いデータディレクトリ
+    data_dir = tmp_path / "data"
+    created = _record_created_dir_modes(monkeypatch)
+    # Act
+    fd = acquire_data_dir_lock(data_dir)
+    assert fd is not None
+    os.close(fd)
+    # Assert
+    assert created[data_dir] == 0o700
+
+
+async def test_build_context_creates_data_dir_owner_only(settings: Settings, stt_provider: FakeSTTProvider,
+                                                         llm_provider: FakeSummaryProvider,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """serve を通らない入口（doctor など）で最初に作るのは build_context。ctx フィクスチャは mkdir を包む前に作られるので直接呼ぶ。"""
+    # Arrange: まだ無いデータディレクトリ
+    assert not settings.data_dir.exists()
+    created = _record_created_dir_modes(monkeypatch)
+    # Act
+    c = await build_context(settings, stt_provider=stt_provider, vad_provider=FakeVADProvider(), llm_provider=llm_provider, hardware=CPU_HW)
+    try:
+        # Assert
+        assert created[settings.data_dir] == 0o700
+    finally:
+        c.stt.shutdown()
+        c.db.close()
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows の st_mode は ACL を表さない。ACL は下の Windows のテストで確かめる")
@@ -11163,6 +11237,8 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | `test_concurrent_finalize_keeps_first_result_in_db_and_snapshot`、`test_concurrent_atomic_writes_to_same_path_do_not_share_temp_file` | 同名のテスト |
 | `test_stop_metadata_persists_across_restart_and_first_finalize_wins`、`test_invalid_stop_metadata_is_rejected_and_legacy_request_stays_unknown` | `test_stop_metadata_is_stored_and_first_finalize_wins`、`test_invalid_stop_metadata_is_rejected_and_legacy_request_stays_unknown` |
 | `test_existing_database_gets_nullable_stop_columns_without_changing_recordings` | §23.4.1 の `test_phase1_db_gains_missing_columns_and_keeps_rows` |
+| `test_start_server_state_creates_data_dir_and_token_owner_only_from_creation` | `test_acquire_data_dir_lock_creates_data_dir_owner_only`、`test_build_context_creates_data_dir_owner_only`（データディレクトリを作る 2 つの入口）、`test_rotate_token_creates_token_owner_only_from_creation` |
+| `test_start_server_state_tightens_loose_existing_permissions` | `test_restrict_to_current_user_sets_owner_only_mode_on_unix`、`test_rotate_token_changes_value_and_keeps_owner_only_permission` |
 | （Phase 1 のテストにない規則） | `test_create_meeting_rejects_unsafe_id`、`test_put_chunk_rejects_meta_that_disagrees_with_url_or_wav`、`test_finalize_requires_both_sources_and_non_negative_counts`、`test_finalize_rejects_sequence_gap_even_when_count_matches`、`test_meeting_without_chunks_completes`、`test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api` ほか |
 
 ---
@@ -11190,7 +11266,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 
 | Step | 本書のセクション | 通過すべきテスト |
 | --- | --- | --- |
-| 2-a | §1.2（移行手順）、§5〜§8、§21.1・§21.2 | `test_phase1_contract.py`、`test_phase1_server_compat.py`、`test_imports.py`。移行前は既存の `server_tests` 10 件も通ったまま |
+| 2-a | §1.2（移行手順）、§5〜§8、§21.1・§21.2 | `test_phase1_contract.py`、`test_phase1_server_compat.py`、`test_imports.py`。移行前は既存の `server_tests` 12 件も通ったまま |
 | 2-b | §9、§10.2、§13.1（`jobs/selection.py`）、§21.4、§22 | `doctor` の出力確認。`test_stt_runtime.py` のうちデバイスの選定とモデル取得の 7 件（`test_apple_silicon_*`・`test_cuda_*`・`test_cpu_only_*`・`test_whisper_files_*`・`test_download_*`）。**Apple Silicon の実機では `doctor` の `stt` 行が `<モデル名>/int8` になること**を確かめる |
 | 2-c | §11〜§15、§17 | `test_jobs.py` |
 | 2-d | §16、§20（`handle_transcribe`）、§21.3、§21.5 | `test_pipeline.py`、`test_sse_and_outage.py`、`test_stt_runtime.py` の残り（Provider・プール・ダウングレード・モデルの選び直し）、`test_route_guards.py` |
