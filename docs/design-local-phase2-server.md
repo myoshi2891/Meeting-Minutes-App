@@ -3606,11 +3606,12 @@ def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tup
     """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。
 
     STT の再実行で失敗し、前の行を残した Chunk（§12 request_rerun_stt）は gap にしない。行の有無は版を問わずに見る
-    （merge で重複として外れた行だけの Chunk も、文字起こしはできている）。
+    （merge で重複として外れた行だけの Chunk も、文字起こしはできている）。数えるのは merge を通った行（merge_reason が付く）だけ。
+    merge を通っていない行はどの版にも載らないので、数えると STT に失敗した Chunk の gap を隠す（Phase 3 の Live の行）。
     """
     segs = repo.list_segments(conn, meeting_id, merged_version=version)
     lines = [TranscriptLine(s.id, s.source, s.start_ms, s.end_ms, s.text) for s in segs]
-    with_rows = {s.chunk_id for s in repo.list_segments(conn, meeting_id)}
+    with_rows = {s.chunk_id for s in repo.list_segments(conn, meeting_id) if s.merge_reason is not None}
     gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms)
             for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed" and c.id not in with_rows]
     return lines, gaps
