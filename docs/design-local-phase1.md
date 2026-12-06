@@ -1079,7 +1079,7 @@ v4.0 §17 を継承する。論理一意キーは `meetingId + source + sequence
 
 Phase 1 の実機検証用に `minutes_local/phase1.py` がこの5 APIを実装する。STT・LLM・ジョブ処理は Phase 2 に残す。ベース URL は既定 `http://127.0.0.1:43117`、すべて `Authorization: Bearer {token}` 必須（`/v1/health` は認証なしでも `status` と `service` のみ返す）。
 
-サーバーは `127.0.0.1` のみに bind し、`http://127.0.0.1:5173` のみを CORS 許可する。OPTIONS は認証前に処理し、401・422・507 などのエラー応答にも CORS ヘッダを付ける。起動時に32バイトの乱数トークンを再生成して0600の `token` に保存する。録音ファイルと SQLite は再起動後も保持する。Phase 1 の `meetings` / `audio_chunks` は Phase 2 §7 のカラムと CHECK 制約に合わせる。
+サーバーは `127.0.0.1` のみに bind し、`http://127.0.0.1:5173` のみを CORS 許可する。OPTIONS は認証前に処理し、401・422・507 などのエラー応答にも CORS ヘッダを付ける。起動時に32バイトの乱数トークンを再生成して0600の `token` に保存する。データディレクトリは作成の瞬間から 0700 で作り（作成後の `chmod` だけでは、その間は umask どおりの権限で他の OS ユーザーから開ける）、既存のディレクトリ・`token` の権限が緩ければ 0700 / 0600 に締め直す。録音ファイルと SQLite は再起動後も保持する。Phase 1 の `meetings` / `audio_chunks` は Phase 2 §7 のカラムと CHECK 制約に合わせる。
 
 | メソッド | パス | リクエスト | 成功レスポンス | 失敗 |
 | --- | --- | --- | --- | --- |
@@ -1230,7 +1230,7 @@ Finalizer は保存値を確定 API へ渡す。サーバーは片方だけ指�
 # 13. ファイル配置規約
 
 ```text
-{dataDir}/
+{dataDir}/                           # 0700（作成時から。既存なら締め直す）
   token                              # 0600、サーバー起動時に生成
   minutes.sqlite                     # Phase 2 で meetings / audio_chunks / processing_jobs
   recordings/
