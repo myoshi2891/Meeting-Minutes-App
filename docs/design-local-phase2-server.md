@@ -2450,6 +2450,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..db import repo
 from ..db.connection import now_ms
@@ -2462,6 +2463,9 @@ log = logging.getLogger(__name__)
 
 Handler = Callable[[AppContext, Job], Awaitable[str | None]]
 """ハンドラは成功時に None（または使用モデル名）を返し、失敗時に JobError を送出する。"""
+
+JobEvent = tuple[str, dict[str, Any]]
+"""流すイベント（会議 ID, イベント）。書き込みトランザクションの中で組み立て、コミットの後に流す（JobRunner._job_events）。"""
 
 HEARTBEAT_INTERVAL_S = 60.0
 LEASE_MS = 300_000
@@ -2537,7 +2541,10 @@ class JobRunner:
                 return  # Sweeper に回収済み
             if job.job_type == "synthesize_minutes":
                 pipeline.on_summary_started(conn, job.meeting_id)
-        self._publish_job(job.id)
+            # 流す行はこのトランザクションの中で読んで確定する（_job_events）。コミットの後に読み直すと、その読み取りの失敗で
+            # ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う
+            processing_events = self._job_events(conn, job.id)
+        self._publish(processing_events)
 
         hb = asyncio.create_task(self._heartbeat(job.id))
         started = time.monotonic()
@@ -2566,14 +2573,19 @@ class JobRunner:
                     # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
                     # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
                     # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
-                    # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
+                    # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する（_job_events）
+                events = self._job_events(conn, job.id, removed=removed)
+                if followup is not None:
+                    events += self._job_events(conn, followup)
         except Exception:
             # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
-            # 流すのは読み直した行だけ（このトランザクションはロールバックした）。失敗は隠さず、そのまま送出する
+            # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
+            # 失敗は隠さず、そのまま送出する
             if job.job_type == "synthesize_minutes":
                 try:
                     self._publish_job(job.id)
@@ -2581,9 +2593,7 @@ class JobRunner:
                     log.exception("publishing the committed summary job failed")
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     async def _on_failure(self, job: Job, err: JobError, duration_ms: int) -> None:
         now = now_ms()
@@ -2606,7 +2616,7 @@ class JobRunner:
                     self._downgrade_stt(conn, job.meeting_id, job.model_name)
                 if d.next_status == "failed":
                     # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後の _publish_job は行を引けず、失敗のイベントが流れない（完了時と同じ）
+                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
                     failed_row = repo.get_job(conn, job.id)
                     followup = pipeline.on_job_failed(conn, job)
                     if repo.get_job(conn, job.id) is None:
@@ -2615,10 +2625,12 @@ class JobRunner:
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
                 repo.record_metric(conn, f"job_error_{err.error_class.lower()}", 1, meeting_id=job.meeting_id)
+            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する（_job_events）
+            events = self._job_events(conn, job.id, removed=removed)
+            if followup is not None:
+                events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -2663,19 +2675,39 @@ class JobRunner:
         except asyncio.CancelledError:
             return
 
-    def _publish_job(self, job_id: str, *, removed: Job | None = None) -> None:
-        """removed はコミット済みのトランザクションで消した行の控え。消した行は読み直せないので控えを流す。"""
-        with self.ctx.db.read() as conn:
-            job = removed if removed is not None else repo.get_job(conn, job_id)
-            meeting = repo.get_meeting(conn, job.meeting_id) if job else None
+    @staticmethod
+    def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
+        """流す job と meeting_status を、書き込みトランザクションの接続で読んで組み立てる（流すのはコミットの後に _publish で）。
+
+        コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。読み直しが失敗すると、開始ではハンドラもハートビートも
+        始まらずに lease 切れまで止まり（試行を 1 回失う）、完了・失敗ではイベントが二度と流れない（画面は processing のまま）。
+        removed はこのトランザクションで消した行の控え（消した行は読み直せないので控えを流す）。
+        """
+        job = removed if removed is not None else repo.get_job(conn, job_id)
         if job is None:
-            return
-        self.ctx.events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
+            return []
+        events: list[JobEvent] = [(job.meeting_id, {"type": "job", "job": job.model_dump()})]
+        meeting = repo.get_meeting(conn, job.meeting_id)
         if meeting is not None:
-            self.ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
+            events.append((job.meeting_id, {"type": "meeting_status", "status": meeting.status}))
+        return events
+
+    def _publish(self, events: list[JobEvent]) -> None:
+        """_job_events で確定したイベントを流す。DB を読まない。"""
+        for meeting_id, event in events:
+            self.ctx.events.publish(meeting_id, event)
+
+    def _publish_job(self, job_id: str) -> None:
+        """コミットの後に読み直して流す。要約のコミット後に完了の記録が失敗した経路（_execute）だけが使う。
+        その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
+        with self.ctx.db.read() as conn:
+            events = self._job_events(conn, job_id)
+        self._publish(events)
 ```
 
 `_execute` の `except BaseException` は `CancelledError` を再送出し、それ以外を `JobError` に正規化して記録するためのもので、握りつぶしではない。
+
+Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は要約のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
 
 ---
 
@@ -2707,7 +2739,7 @@ VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で�
 
 再試行（`retry_job`）は `attempts` を 0 に戻す。vad / merge の失敗で会議を `failed` にしないのは、会議の `failed` が「merge が 1 回は終わった」を意味するためである（§21.1 `MERGED_STATUSES`。無音 Chunk の手動 STT などがこれで判定する）。vad の失敗で Chunk を `failed` にしないのは、`failed` が `BLOCKING_STT` に含まれず、他の Chunk の完了を契機にその Chunk を欠いたまま merge が作られるためである。
 
-回収したジョブ（`pending` に戻したもの・`failed` にしたもの）と、その会議の状態は、書き込みトランザクションのコミット後に `events` へ流す（Runner の `_publish_job` と同じ `job` / `meeting_status` の形。会議の状態は会議ごとに 1 回）。流さないと、SSE で見ている画面は `processing` のまま止まる。コミット前に流すと、受け取ったブラウザの `GET /jobs` が回収前の状態を読む。流す内容（ジョブは `UPDATE ... RETURNING` の行と、`on_job_failed` が作ったジョブ（戻り値の id。Phase 2 では作らないが、Phase 3 の差し替え版は分離の失敗で merge を作る）をトランザクションの中で読んだ行、会議は `on_job_failed` の後に読んだ行）はトランザクションの中で確定させ、コミット後に DB を読み直さない。読み直しが失敗すると、次の周は回収済みのジョブを選ばないので、そのイベントは二度と流れない。このため `sweep_once` / `run_forever` は `EventBroker` を受け取り、`repo.sweep_expired` は戻したジョブを返す。
+回収したジョブ（`pending` に戻したもの・`failed` にしたもの）と、その会議の状態は、書き込みトランザクションのコミット後に `events` へ流す（Runner の `_job_events` と同じ `job` / `meeting_status` の形。会議の状態は会議ごとに 1 回）。流さないと、SSE で見ている画面は `processing` のまま止まる。コミット前に流すと、受け取ったブラウザの `GET /jobs` が回収前の状態を読む。流す内容（ジョブは `UPDATE ... RETURNING` の行と、`on_job_failed` が作ったジョブ（戻り値の id。Phase 2 では作らないが、Phase 3 の差し替え版は分離の失敗で merge を作る）をトランザクションの中で読んだ行、会議は `on_job_failed` の後に読んだ行）はトランザクションの中で確定させ、コミット後に DB を読み直さない。読み直しが失敗すると、次の周は回収済みのジョブを選ばないので、そのイベントは二度と流れない。このため `sweep_once` / `run_forever` は `EventBroker` を受け取り、`repo.sweep_expired` は戻したジョブを返す。
 
 常駐ループ（`sweeper.run_forever`、`JobRunner.run_forever`）は、1 周の失敗（DB のロック、ディスク満杯）を記録して次の周へ進む。例外でループを抜けると、その `asyncio.Task` は誰も待っていないので黙って終わり、サーバーは Chunk を受け取り続けるのにジョブが 1 件も動かない状態になる。記録は標準の `logging`（`minutes_local.jobs.*`）に `ERROR` で出す。ハンドラを設定していなくても標準エラーに出る。
 
@@ -2805,7 +2837,7 @@ async def sweep_once(db: Database, events: EventBroker) -> int:
 
 
 def _publish(events: EventBroker, jobs: list[Job], meetings: dict[str, Meeting | None]) -> None:
-    """回収したジョブと会議の状態を、Runner._publish_job と同じ形で流す。会議の状態は会議ごとに 1 回。"""
+    """回収したジョブと会議の状態を、Runner._job_events と同じ形で流す。会議の状態は会議ごとに 1 回。"""
     for job in jobs:
         events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
     for meeting_id, meeting in meetings.items():
@@ -3984,11 +4016,18 @@ _TIME = r"(?:(?:午前|午後)?\d{1,2}時(?!間)(?:\d{1,2}分|半)?|\d{1,2}:\d{2
 # 切り出して am / pm を落とさない）。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず、別の表現として比べる（通さない側に倒す）。
 # 時刻が前に来る言い方（「5pm next friday」）は時刻と曜日を別々に切り出すので、「next friday 5pm」とは別の表現になる（通さない側）
 _TIME_EN = r"\d{1,2}(?::\d{2})? ?(?:am|pm)"
-# 日付・曜日の後ろに付く時刻（「の」は挟んでよい）。日付（「11月20日」「来月20日」）と曜日（「来週金曜」「月曜日」）で共有する。
+# 日本語の時間帯（「来週金曜午後」の「午後」）。時刻（_TIME）の付かない「午前」「午後」だけで、日付・曜日などの後ろに付くとき
+# （_TIME_SUFFIX）に限って 1 つの表現に含める。落とすと、quote の「来週金曜午前」が deadline の「来週金曜午後」を裏付けてしまう
+# （英語の時間帯「friday afternoon」を落とさないのと同じ。_EN_UNPAIRED_QUALIFIER）。「午前中」は「午前」まで取る（「中」は期限を変えない）。
+# 時間帯だけの表現（日付の付かない「午後」）は切り出さない（何日の午後かを quote から言えない。deadline の「午後」は句として比べる）。
+# 「朝」「昼」「夕方」「夜」は含めない。「朝会」「昼休み」「今夜」のように語の中に現れ、時間帯として切り出すと誤って当たる
+_TIME_OF_DAY_JA = r"(?:午前|午後)"
+# 日付・曜日の後ろに付く時刻と時間帯（「の」は挟んでよい）。日付（「11月20日」「来月20日」）と曜日（「来週金曜」「月曜日」）で共有する。
+# 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
 # 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）
 # 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
-_TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}))?"
+_TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
 _WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
 # 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
 _EN_DAY = (
@@ -4189,7 +4228,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     deadline に期限の表現（_DEADLINE_HINTS）があれば、そのすべてが quote にも現れることを求める
     （「来週中に11月20日」は「来週」と「11月20日」の両方。quote の「来週」は deadline の「月末」「11月20日」を裏付けない）。
     「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
-    日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付と曜日（「11月20日金曜」）も同じで、
+    日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付・曜日などの後ろの日本語の時間帯
+    （「来週金曜午後」。_TIME_OF_DAY_JA）も同じで、quote の「来週金曜午前」や「来週金曜に確認し、午後に提出」の寄せ集めでは通らない。日付と曜日（「11月20日金曜」）も同じで、
     quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
     相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・月の時期と曜日（「11月末金曜」）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
@@ -8259,6 +8299,45 @@ async def test_sweeper_publishes_recovered_jobs_without_reading_after_commit(cli
         ("job", "pending"), ("meeting_status", "transcribing")]
 
 
+@pytest.mark.parametrize("outcome", ["completed", "retrying"])
+async def test_runner_publishes_job_events_without_reading_after_commit(client: httpx.AsyncClient, ctx: AppContext,
+                                                                       runner: JobRunner, monkeypatch: pytest.MonkeyPatch,
+                                                                       outcome: str) -> None:
+    """Runner は流す job と meeting_status を書き込みトランザクションの中で確定し、コミット後に読み直さない（§13。Sweeper と同じ）。
+    開始の後の読み直しが失敗するとハンドラが走らずに lease 切れまで止まり、完了・失敗の後の読み直しが失敗するとイベントが二度と流れない。"""
+    # Arrange: vad ジョブだけを lease させ（allowed_types は DB を読むので固定する）、ハンドラは DB を読まない Fake にする。
+    # lease の後の読み取りはすべて失敗する
+    await _seed(client, 1)
+    ran: list[str] = []
+
+    async def fake_handler(_ctx: AppContext, job: Job) -> str | None:
+        ran.append(job.id)
+        if outcome == "retrying":
+            raise RuntimeError("handler failed")   # INTERNAL の再試行可能な失敗。1 回目なので retrying
+        return None
+
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["vad_chunk"])
+    monkeypatch.setitem(runner.handlers, "vad_chunk", fake_handler)
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: events.append(event))
+    committed_read = ctx.db.read
+
+    def broken_read() -> Any:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(ctx.db, "read", broken_read)
+    # Act
+    assert await runner.run_once()
+    # Assert: ハンドラは走り、開始と終わりの job と meeting_status を、コミット済みの状態で流す
+    assert len(ran) == 1
+    with committed_read() as conn:
+        job = repo.get_job(conn, ran[0])
+        meeting = repo.get_meeting(conn, "m-1")
+    assert job is not None and job.status == outcome and meeting is not None
+    assert [(e["type"], e["job"]["status"] if e["type"] == "job" else e["status"]) for e in events] == [
+        ("job", "processing"), ("meeting_status", meeting.status), ("job", outcome), ("meeting_status", meeting.status)]
+
+
 async def test_sweeper_keeps_chunk_completed_by_worker_before_lease_expired(client: httpx.AsyncClient, ctx: AppContext,
                                                                             runner: JobRunner) -> None:
     """ハンドラが Chunk を completed にした後、finish_job の前に lease が切れて回数切れで回収されても、Chunk を failed に戻さない。"""
@@ -9980,6 +10059,33 @@ def test_relative_day_and_time_are_one_expression() -> None:
     assert reasons_for("明日", "鈴木さんが明日までに見積もりを出します") == []
 
 
+def test_japanese_time_of_day_is_part_of_the_deadline_expression() -> None:
+    """日付・曜日などの後ろの「午前」「午後」は時刻と同じく 1 つの表現（「来週金曜午後」）。quote の「来週金曜午前」や、別の句の
+    「午後」を寄せ集めても裏付けない（段 5。英語の「friday afternoon」と同じく時間帯を落とさない）。"""
+    # Arrange
+    sid = "dfdfdfdf-4848-4000-8000-000000000048"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert: 同じ組（「の」の有無・「午前中」の「中」は問わない）なら通る
+    assert reasons_for("来週金曜午後", "鈴木さんが来週金曜の午後に見積もりを出します") == []
+    assert reasons_for("11月20日午後", "鈴木さんが11月20日午後に見積もりを出します") == []
+    assert reasons_for("明日午前中", "鈴木さんが明日の午前中に見積もりを出します") == []
+    # 時間帯の違う同じ日、別の句の時間帯との寄せ集めは通さない
+    assert reasons_for("来週金曜午後", "鈴木さんが来週金曜午前に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("11月20日午後", "鈴木さんが11月20日午前に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来週金曜午後", "鈴木さんが来週金曜に確認し、午後に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 時間帯の付いた quote は、時間帯の無い deadline を裏付けない（時刻の付いた quote と同じ）
+    assert reasons_for("来週金曜", "鈴木さんが来週金曜午後に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 時刻は従来どおり時刻として比べる（「午後5時」は「午後」と別の表現）
+    assert reasons_for("来週金曜午後5時", "鈴木さんが来週金曜の午後5時に見積もりを出します") == []
+    assert reasons_for("来週金曜午後5時", "鈴木さんが来週金曜午後に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
 def test_deadline_year_must_match_the_quote() -> None:
     """年の付いた日付は年まで 1 つの表現。quote の 2026 年は deadline の 2027 年の同じ月日を裏付けない（段 5）。"""
     # Arrange
@@ -11204,7 +11310,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | duplicate job / duplicate segment | `test_lease_is_exclusive`、`test_list_and_finalize`（finalize 冪等） |
 | DLQ = failed + 再試行 | `test_retry_failed_job_via_api`、`test_failed_chunk_blocks_until_excluded` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | AI 再生成 / Manual Notes 保護 | `test_regenerate_creates_new_version_and_keeps_notes` |
 | Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing` |
@@ -11213,6 +11319,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost` |
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
 | ハンドラ・完了処理で作った merge を pending のうちに流す | `test_runner_publishes_job_events`、`test_created_merge_job_is_published_while_pending` |
+| Runner と Sweeper は流す job・meeting_status を書き込みトランザクションの中で確定し、コミットの後に読み直さない（読み直しの失敗でハンドラが止まらず、イベントも落ちない。§13・§14） | `test_runner_publishes_job_events_without_reading_after_commit`、`test_sweeper_publishes_recovered_jobs_without_reading_after_commit` |
 | VAD false negative の手動 STT（merge の実行中に受け付け・完了しても、作り直した merge が入れる） | `test_manual_transcribe_of_skipped_chunk_reaches_the_transcript`、`test_manual_transcribe_is_refused_unless_the_chunk_is_skipped`、`test_manual_transcribe_is_refused_before_the_transcript_exists`、`test_manual_stt_committed_during_merge_schedules_followup_merge`、`test_manual_stt_finishing_after_running_merge_remerges` |
 | 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent`、`test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_finds_silent` |
 | 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed` |
