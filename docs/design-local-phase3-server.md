@@ -1328,6 +1328,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
@@ -1340,6 +1341,9 @@ log = logging.getLogger(__name__)
 
 Handler = Callable[[AppContext, Job], Awaitable[str | None]]
 """ハンドラは成功時に None（または使用モデル名）を返し、失敗時に JobError を送出する。"""
+
+JobEvent = tuple[str, dict[str, Any]]
+"""流すイベント（会議 ID, イベント）。書き込みトランザクションの中で組み立て、コミットの後に流す（JobRunner._job_events）。"""
 
 HEARTBEAT_INTERVAL_S = 60.0
 LEASE_MS = 300_000
@@ -1457,7 +1461,10 @@ class JobRunner:
                 return  # Sweeper に回収済み
             if job.job_type == "synthesize_minutes":
                 pipeline.on_summary_started(conn, job.meeting_id)
-        self._publish_job(job.id)
+            # 流す行はこのトランザクションの中で読んで確定する（_job_events）。コミットの後に読み直すと、その読み取りの失敗で
+            # ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う
+            processing_events = self._job_events(conn, job.id)
+        self._publish(processing_events)
 
         hb = asyncio.create_task(self._heartbeat(job.id))
         started = time.monotonic()
@@ -1486,16 +1493,21 @@ class JobRunner:
                     # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
                     # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
                     # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
-                    # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
+                    # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
                 if ok and job.job_type == "diarize_meeting":
                     followup = pipeline.on_diarize_finished(conn, job.meeting_id)
+                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する（_job_events）
+                events = self._job_events(conn, job.id, removed=removed)
+                if followup is not None:
+                    events += self._job_events(conn, followup)
         except Exception:
             # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
-            # 流すのは読み直した行だけ（このトランザクションはロールバックした）。失敗は隠さず、そのまま送出する
+            # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
+            # 失敗は隠さず、そのまま送出する
             if job.job_type == "synthesize_minutes":
                 try:
                     self._publish_job(job.id)
@@ -1503,9 +1515,7 @@ class JobRunner:
                     log.exception("publishing the committed summary job failed")
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     async def _run_handler(self, handler: Handler, job: Job) -> str | None:
         """ハンドラを実行する。STT は抜けるまで ctx.stt_in_flight に数える（allowed_types が分離を lease しない）。
@@ -1547,7 +1557,7 @@ class JobRunner:
                     self._downgrade_stt(conn, job.meeting_id, job.model_name)
                 if d.next_status == "failed":
                     # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後の _publish_job は行を引けず、失敗のイベントが流れない（完了時と同じ）
+                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
                     failed_row = repo.get_job(conn, job.id)
                     followup = pipeline.on_job_failed(conn, job)
                     if repo.get_job(conn, job.id) is None:
@@ -1556,10 +1566,12 @@ class JobRunner:
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
                 repo.record_metric(conn, f"job_error_{err.error_class.lower()}", 1, meeting_id=job.meeting_id)
+            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する（_job_events）
+            events = self._job_events(conn, job.id, removed=removed)
+            if followup is not None:
+                events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -1604,19 +1616,39 @@ class JobRunner:
         except asyncio.CancelledError:
             return
 
-    def _publish_job(self, job_id: str, *, removed: Job | None = None) -> None:
-        """removed はコミット済みのトランザクションで消した行の控え。消した行は読み直せないので控えを流す。"""
-        with self.ctx.db.read() as conn:
-            job = removed if removed is not None else repo.get_job(conn, job_id)
-            meeting = repo.get_meeting(conn, job.meeting_id) if job else None
+    @staticmethod
+    def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
+        """流す job と meeting_status を、書き込みトランザクションの接続で読んで組み立てる（流すのはコミットの後に _publish で）。
+
+        コミットの後に別の接続で読み直さない（Phase 2 §14 の Sweeper と同じ）。読み直しが失敗すると、開始ではハンドラもハートビートも
+        始まらずに lease 切れまで止まり（試行を 1 回失う）、完了・失敗ではイベントが二度と流れない（画面は processing のまま）。
+        removed はこのトランザクションで消した行の控え（消した行は読み直せないので控えを流す）。
+        """
+        job = removed if removed is not None else repo.get_job(conn, job_id)
         if job is None:
-            return
-        self.ctx.events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
+            return []
+        events: list[JobEvent] = [(job.meeting_id, {"type": "job", "job": job.model_dump()})]
+        meeting = repo.get_meeting(conn, job.meeting_id)
         if meeting is not None:
-            self.ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
+            events.append((job.meeting_id, {"type": "meeting_status", "status": meeting.status}))
+        return events
+
+    def _publish(self, events: list[JobEvent]) -> None:
+        """_job_events で確定したイベントを流す。DB を読まない。"""
+        for meeting_id, event in events:
+            self.ctx.events.publish(meeting_id, event)
+
+    def _publish_job(self, job_id: str) -> None:
+        """コミットの後に読み直して流す。要約のコミット後に完了の記録が失敗した経路（_execute）だけが使う。
+        その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
+        with self.ctx.db.read() as conn:
+            events = self._job_events(conn, job_id)
+        self._publish(events)
 ```
 
 `diarize_meeting` が `MODEL_MISSING` / `PROVIDER_UNREACHABLE` で無期限 retry になる場合、Phase 2 の規則では 5 分ごとに待ち続け、その間 merge も summary も進まない。話者分離はプレビュー性の機能なので、`_on_failure` の冒頭で `RetryDecision("failed")` に置き換え、merge へ進める（§2.2「分離失敗は merge を止めない」の具体化）。時間切れ（`TIMEOUT`。§21 `handle_diarize` が固まった分離を見放したとき）も同じく再試行せず `failed` にする。見放したスレッドが枠を持ったままなので、再試行しても分離は始められない。その間に待っている別の会議の分離も、lease してその場で同じ `TIMEOUT` の `failed` にする（GPU を使わないので STT の実行中でも lease する。新しい STT を待たせるのはその 1 件の間だけ。lease の直後に枠が空き、STT が走っていれば `pending` に戻す）。入れ替え待ちを公開する merge を作り直しても回数切れになったときの扱い（自動では作り直さず、merge の再試行か後の merge まで待つ）は Phase 2 §14 と同じ。
+
+流す `job` / `meeting_status` を書き込みトランザクションの中で確定し、コミットの後に読み直さない扱い（`_job_events`・`_publish`）は Phase 2 §13 と同じ。分離の完了で作った merge（`on_diarize_finished`）も、後続のジョブとして同じトランザクションの中で読む。
 
 ---
 
