@@ -115,7 +115,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 
 * `LanguageDetector` 抽象（`detect(pcm) -> (language, probability)`）。faster-whisper の `detect_language` を使う実 Provider + Fake
 * `settings.language == "auto"` のとき Chunk ごとに判定。確信度 < 0.6（設定値）なら会議の主言語（`meetings.language_ratio_json` の最大）にフォールバック、主言語未確定なら `ja`
-* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごとに更新
+* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごとに更新。数えるのは次の merge が公開する行で、撮り直し・STT の再実行の入れ替え待ちは `staged_segments` の行で数え、再実行でやり直しを待つ Chunk の前の行（merge 済み）は数えない（公開中の行は消さずに残す。§8 `request_rerun_stt`。やり直しの STT に失敗した Chunk は、除外すると前の行のまま merge するので数える）。再実行は比率を空に戻し、確信度の低い Chunk は、やり直しの結果の主言語にフォールバックする（前の実行の主言語に戻らない）
 * 要約の言語：主言語比率 ≥ 0.6 なら主言語で system prompt を選ぶ。混在（< 0.6）なら `settings.summary_language`（既定 `ja`）に従い、プロンプトに「他言語の発言は原文のまま引用する」注記を加える
 * Merger の類似度は既に言語別（文字 / 単語）。エコー検出も同じ関数を使う
 * 実測項目：短い Chunk（部分 Chunk）での判定精度、混在 Chunk の認識品質
@@ -849,10 +849,26 @@ def staged_segments_of_meeting(conn: sqlite3.Connection, meeting_id: str) -> lis
 # ---- 言語 ----
 
 def language_ratio(conn: sqlite3.Connection, meeting_id: str) -> dict[str, float]:
-    """セグメントの時間加重比率。"""
+    """セグメントの時間加重比率（§2.3）。次の merge が公開する行で数える。
+
+    撮り直しの入れ替え待ち（segment_replacements）がある Chunk は、公開中の行ではなく staged_segments の行を数える（空の入れ替えは 0）。
+    やり直しを待っている Chunk（pipeline.BLOCKING_STT）の merge を通った行は、STT の再実行（pipeline.request_rerun_stt）が残した
+    前の実行の結果なので数えない。公開中の行は閲覧用に残したまま、比率だけをやり直しの結果で作る。transcript_segments だけで
+    数えると、再実行の最初の Chunk の完了が前の実行の比率に戻し（やり直しの結果は staged にある）、以後の確信度の低い Chunk が
+    前の実行の主言語にフォールバックする。merge を通っていない行（Live の結果・初めての完了）は従来どおり数える。
+    やり直しの STT に失敗した Chunk（failed）は待っていないので前の行を数える（除外（exclude-failed）すると前の行のまま merge する）。
+    merge の後（入れ替え待ちが無く、全 Chunk が終わっている）は公開中の行の比率と同じ
+    """
     rows = conn.execute(
-        "SELECT language, SUM(end_ms - start_ms) AS d FROM transcript_segments WHERE meeting_id = ? AND language IS NOT NULL GROUP BY language",
-        (meeting_id,),
+        "SELECT language, SUM(end_ms - start_ms) AS d FROM ("
+        " SELECT language, start_ms, end_ms FROM staged_segments WHERE meeting_id = ?"
+        " UNION ALL"
+        " SELECT s.language, s.start_ms, s.end_ms FROM transcript_segments s JOIN audio_chunks c ON c.id = s.chunk_id"
+        " WHERE s.meeting_id = ?"
+        " AND NOT EXISTS (SELECT 1 FROM segment_replacements r WHERE r.chunk_id = s.chunk_id)"
+        " AND NOT (s.merge_reason IS NOT NULL AND c.stt_status IN ('pending', 'queued', 'processing'))"   # pipeline.BLOCKING_STT
+        ") WHERE language IS NOT NULL GROUP BY language",
+        (meeting_id, meeting_id),
     ).fetchall()
     total = sum(float(r["d"]) for r in rows)
     if total <= 0:
@@ -1299,6 +1315,7 @@ def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str 
     conn.execute("DELETE FROM transcript_segments WHERE meeting_id = ? AND merge_reason IS NULL", (meeting_id,))
     for chunk in repo.list_chunks(conn, meeting_id):
         repo.update_chunk(conn, chunk.id, stt_status="pending")
+    # 言語比率は空に戻し、やり直しの結果から数え直す（公開中の前の行は数えない。repo_phase3.language_ratio）
     repo.update_meeting(conn, meeting_id, stt_model_used=stt_model, status="transcribing", language_ratio_json=None)
     return on_finalized(conn, meeting_id)
 
@@ -5003,7 +5020,8 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
-        # 撮り直しの結果は handle_transcribe の時点では transcript_segments に無い。入れ替えた後の segments で言語比率を取り直す
+        # handle_transcribe の時点の比率は、入れ替え待ちを staged の行で数えている（repo_phase3.language_ratio）。
+        # 入れ替えた後の segments（公開中の行）で取り直す
         repo_phase3.save_language_ratio(conn, job.meeting_id, repo_phase3.language_ratio(conn, job.meeting_id))
         pipeline.on_merge_completed(conn, job.meeting_id)
         repo.record_metric(conn, "merge_echo", report.echo, meeting_id=job.meeting_id)
@@ -7559,7 +7577,7 @@ from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.prompts import MIXED_NOTE_JA, SYSTEM_EN, SYSTEM_JA
 from minutes_local.stt.fake_provider import FakeSTTProvider
-from minutes_local.stt.language import LanguageGuess, resolve_chunk_language
+from minutes_local.stt.language import FakeLanguageDetector, LanguageGuess, resolve_chunk_language
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
 
@@ -7604,6 +7622,39 @@ async def test_dominant_language_selects_prompt(client3: httpx.AsyncClient, ctx3
     await runner3.run_until_idle()
     req = llm_provider.requests[0]
     assert req.system == SYSTEM_EN and MIXED_NOTE_JA not in req.user
+    with ctx3.db.read() as conn:
+        assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+
+
+async def test_rerun_language_ratio_counts_staged_results(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                          stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行中の言語比率は、やり直しの結果（staged）で数える。公開中の前の行は残したまま、確信度の低い Chunk は
+    やり直しの主言語にフォールバックする（§2.3・repo_phase3.language_ratio）。"""
+    # Arrange: 前の実行は 2 Chunk とも ja と判定して merge まで終える
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    # 再実行では最初の STT を en と確信し、次の STT は確信度が低い（判定は ja）
+    guesses = iter([LanguageGuess("en", 0.95), LanguageGuess("ja", 0.3)])
+    ctx3.language = FakeLanguageDetector(lambda pcm: next(guesses))
+    calls_before = len(stt_provider.calls)
+    # Act: 再実行し、最初の STT が終わるまで 1 件ずつ進める
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    while len(stt_provider.calls) == calls_before:
+        assert await runner3.run_once()
+    with ctx3.db.read() as conn:
+        mid_ratio = json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)
+        published = repo.list_segments(conn, "m-1", merged_version=1)
+    await runner3.run_until_idle()
+    # Assert: 途中の比率はやり直した Chunk の結果だけ（前の行も、やり直しを待つ Chunk の前の行も数えない）。前の行は公開したまま
+    assert mid_ratio == {"en": 1.0}
+    assert published and {s.language for s in published} == {"ja"}
+    # 確信度の低い 2 つ目の STT は、前の実行の ja ではなく、やり直しの主言語 en にフォールバックする
+    assert [c.language for c in stt_provider.calls[calls_before:]] == ["en", "en"]
     with ctx3.db.read() as conn:
         assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
 ```
@@ -9198,6 +9249,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 実 Provider：無音 Chunk を挟んでも話者区間の時刻がずれない、上限は `max_speakers`、一時ファイルはデータディレクトリの中 | `test_assemble_timeline_pads_gaps_with_silence`、`test_pyannote_provider_keeps_absolute_time_across_skipped_chunk`、`test_speaker_after_silent_chunk_is_not_shifted` |
 | エコー除去 | `test_echo_from_system_is_dropped_on_mic` |
 | Chunk 単位言語判定・比率・混在時の要約言語 | `test_auto_detects_per_chunk_and_mixed_summary_language`、`test_dominant_language_selects_prompt`、`test_resolve_chunk_language_rules` |
+| STT の再実行中の言語比率はやり直しの結果（staged）で数え、公開中の前の行は残す。確信度の低い Chunk はやり直しの主言語にフォールバックする（§2.3・`repo_phase3.language_ratio`） | `test_rerun_language_ratio_counts_staged_results` |
 | 圧縮の往復検証・不一致時の保持 | `test_compress_replaces_wav_after_roundtrip`、`test_compress_keeps_wav_when_roundtrip_mismatches`、`test_flac_codec_roundtrip_is_bit_exact`（実コーデック。`soundfile` がなければ skip） |
 | 圧縮と他の処理の競合（読み取りの読み直し・再実行後は切り替えない・残った WAV の掃除） | `test_reader_follows_chunk_replaced_by_compression`、`test_compress_does_not_switch_after_job_was_withdrawn`、`test_compress_retry_removes_wav_left_by_crash` |
 | バックアップ・整合性・再構築・逆同期 | `test_backup_prune_and_restore`、`test_rebuild_from_recordings`、`test_rebuild_keeps_end_time_from_phase2_snapshot`、`test_missing_chunk_is_reported_for_resync` |
