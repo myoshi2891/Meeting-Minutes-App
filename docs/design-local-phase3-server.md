@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（37 ファイル。うち 14 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 の 131 件と本書の 62 件（計 20 ファイル 193 件）が Fake Provider による pytest で全件通過することを確認している（2026-11-13、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 の 131 件と本書の 62 件（計 20 ファイル 193 件）が Fake Provider による pytest で全件通過することを確認している（2026-11-13、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -15,8 +15,8 @@
 
 | 区分 | ファイル | 内容 |
 | --- | --- | --- |
-| 変更禁止 | `api/routes_jobs.py`、`api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
-| 変更（全文再掲） | `pyproject.toml`（§1.1）、`config.py`、`db/models.py`、`jobs/context.py`、`jobs/pipeline.py`、`jobs/runner.py`、`jobs/handlers.py`、`merge/merger.py`、`llm/prompts.py`、`storage/files.py`、`api/app.py`、`api/routes_phase1.py`、`api/routes_meetings.py`、`bootstrap.py`、`__main__.py` | §4〜§22 で全文を示す |
+| 変更禁止 | `api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
+| 変更（全文再掲） | `pyproject.toml`（§1.1）、`config.py`、`db/models.py`、`jobs/context.py`、`jobs/pipeline.py`、`jobs/runner.py`、`jobs/handlers.py`、`merge/merger.py`、`llm/prompts.py`、`storage/files.py`、`api/app.py`、`api/routes_phase1.py`、`api/routes_meetings.py`、`api/routes_jobs.py`、`bootstrap.py`、`__main__.py` | §4〜§22 で全文を示す |
 | 新規 | `db/migrations_phase3.py`、`db/repo_phase3.py`、`jobs/live.py`、`jobs/scheduler.py`、`diarization/*`、`merge/echo.py`、`stt/language.py`、`storage/codec.py`、`storage/backup.py`、`storage/rebuild.py`、`auth/users.py`、`auth/tls.py`、`api/routes_phase3.py` | — |
 
 ## 1.1 依存の追加 `pyproject.toml`（変更）
@@ -115,7 +115,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 
 * `LanguageDetector` 抽象（`detect(pcm) -> (language, probability)`）。faster-whisper の `detect_language` を使う実 Provider + Fake
 * `settings.language == "auto"` のとき Chunk ごとに判定。確信度 < 0.6（設定値）なら会議の主言語（`meetings.language_ratio_json` の最大）にフォールバック、主言語未確定なら `ja`。主言語は音声の読み取り・判定を待った後に比率を読み直して決める（読む前の会議の行は、その間に完了した Chunk の比率を見ない）
-* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごと（やり直しの STT に失敗して `failed` にしたときも）に更新。数えるのは次の merge が公開する行で、撮り直し・STT の再実行の入れ替え待ちは `staged_segments` の行で数え、再実行でやり直しを待つ Chunk の前の行（merge 済み）は数えない（公開中の行は消さずに残す。§8 `request_rerun_stt`。やり直しの STT に失敗した Chunk は、除外すると前の行のまま merge するので数える）。再実行は比率を空に戻し、確信度の低い Chunk は、やり直しの結果の主言語にフォールバックする（前の実行の主言語に戻らない）
+* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごと（やり直しの STT に失敗して `failed` にしたとき、その Chunk を再試行で `queued` に戻したときも）に更新。数えるのは次の merge が公開する行で、merge が除いた行（`dup_of`・`echo_of`）は数えず、撮り直し・STT の再実行の入れ替え待ちは `staged_segments` の行で数え、再実行でやり直しを待つ Chunk の前の行（merge 済み）は数えない（公開中の行は消さずに残す。§8 `request_rerun_stt`。やり直しの STT に失敗した Chunk は、除外すると前の行のまま merge するので数える）。再実行は比率を空に戻し、確信度の低い Chunk は、やり直しの結果の主言語にフォールバックする（前の実行の主言語に戻らない）
 * 要約の言語：主言語比率 ≥ 0.6 なら主言語で system prompt を選ぶ。混在（< 0.6）なら `settings.summary_language`（既定 `ja`）に従い、プロンプトに「他言語の発言は原文のまま引用する」注記を加える
 * Merger の類似度は既に言語別（文字 / 単語）。エコー検出も同じ関数を使う
 * 実測項目：短い Chunk（部分 Chunk）での判定精度、混在 Chunk の認識品質
@@ -129,7 +129,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * 圧縮の原子性：メモリ上で符号化 → 復元して `build_wav(pcm)` の sha256 が `audio_chunks.sha256`（WAV 値、不変）と一致することを確かめる → `write_atomic` で `.flac` を書く → `local_path` / `codec='flac'` / `sha256_flac` 更新 → WAV 削除。不一致は `.flac` を書かずに `INVALID_AUDIO`（non-retryable）。WAV は残る
 * 圧縮と他の処理の競合：(a) 切り替えの更新は lease の現行の所有者だけが行い、Chunk の `local_path` / `sha256` が読んだ時のままであることも確かめる。STT の再実行（ジョブを行ごと消す）や再 PUT の修復（WAV に書き戻す）が先に起きていたら、WAV のまま残して作った `.flac` を消す。圧縮ファイルは試行ごとに別の一時ファイル（`*.staging`）に書き、lease の確認と同じ書き込みロックの下で最終パスへ置き換える。後始末で消すのはその試行の一時ファイルだけなので、lease を失った旧い試行が、別の試行の確定した圧縮ファイルを上書き・削除することはない。(b) 音声を読む側（VAD・STT・話者分離）は、読み取りに失敗したら Chunk の行を読み直し、パスが変わっていれば新しいパスから読む（`read_chunk_pcm()`。存在確認の後に消えて OSError になった場合も同じ）。読み直さないと、置き換わった直後の読み取りが「ファイルなし」になり、正常な Chunk を `missing` にしてしまう。VAD・STT・圧縮の読み取りはイベントループの外のデーモンのスレッドで行い、上限で打ち切る（§21 `_read_off_loop`。話者分離は分離のスレッドの中で読む）。どちらのスレッドでも、行の読み直しはイベントループと共有の接続（`ctx.db.read()` の `_read_conn`）を使わず、そのスレッドで開いて閉じる専用の接続で行う（`_lookup_chunk_isolated`）。共有の接続の上で止まると、ループ側の読み取り（API・SSE・heartbeat）がその接続を待ってループごと止まり、上限の打ち切りも働かない。(c) WAV を消すのは、更新のコミットの後の通常の経路も、コミット後・WAV の削除前に落ちた回のやり直しのジョブも、書き込みロックの下で lease が現行で、Chunk がまだ圧縮済み（通常の経路は切り替えた先のパス、やり直しは読んだときと同じパス）のときだけ（`_unlink_wav_if_still_compressed`）。コミットの後・読んだ後に再 PUT の修復が WAV に書き戻していれば、その WAV が正なので残す
 * `read_pcm` は拡張子で分岐し、FLAC の場合も WAV sha256 で照合する（`sha256` 列の意味を変えない）
-* 圧縮の WAV の読み取りは、VAD・STT と同じくイベントループの外で打ち切るが、枠は確定のジョブ（VAD・STT・Live STT）と分ける（`COMPRESS_READ_MAX_WORKERS`。§21 `_read_off_loop`）。古いファイルだけが止まる記憶装置で、圧縮の止まった読み取りが録ったばかりの会議の読み取りの枠を埋めない
+* 圧縮の WAV の読み取りは、VAD・STT と同じくイベントループの外で打ち切るが、枠は確定のジョブ（VAD・STT）と分ける（`COMPRESS_READ_MAX_WORKERS`。§21 `_read_off_loop`）。古いファイルだけが止まる記憶装置で、圧縮の止まった読み取りが録ったばかりの会議の読み取りの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`）で行う。Live は失敗しても後続に影響しない（確定の STT が後から救う）ので、止まった Live の読み取り（試行ごとに 1 つずつ枠を占める）が、確定の VAD・STT の読み取りの枠を埋めない
 * バックアップ：`VACUUM INTO {dataDir}/backups/minutes-{世代番号}-{epoch ms}.sqlite`。**直近のバックアップから 24 時間たっていたら作る**（起動時と 1 時間ごとに判定。基準はファイル名の時刻で、プロセスの起動からの経過ではない）。世代数 `backup_generations`（既定 7）。起動のたびに作ると、短時間に再起動を 7 回くり返しただけで古い世代がすべて押し出される。使うたびにサーバーを起動する使い方でも 1 日 1 世代になる。世代管理・復元元の選択・期日の判定の「新しい順」は名前の時刻ではなく世代番号（既存の最大 + 1、ファイル名に残る）で決める。時刻で並べると、時計が戻った後に作った世代が前の世代より古い扱いになり、時計が追いつくと元の順に戻って、どちらでも新しい世代を消す・古い世代から復元する。最新の世代の時刻が現在より未来なら（作った後に時計が戻った）期日として作る（戻った後に作った世代は番号が最大なので、作った直後に消さず、毎周作り直さない）。`completed` 遷移ごとのバックアップは行わない（DB 全体の複製なので会議 1 件ごとには重く、世代もその分早く回る。判定は 1 時間ごとなので、バックアップの間隔は 24 時間を超えて最長でほぼ 25 時間になり、作成が失敗すれば次の成功までさらに延びる。その間の要約とノートは失われうる。録音と transcript は録音ファイルから作り直せる）
 * バックアップは `.part` に書いてから名前を付け替える。書きかけ・失敗したファイルは正規の名前では残らず、復元元にも世代管理の対象にもならない
 * 起動時 `PRAGMA integrity_check`。`ok` 以外なら、壊れたファイルを `minutes.sqlite.corrupt-{epoch}` に退避し、**検査に通る最も新しいバックアップ**を復元して開く（最新が壊れている・このアプリのスキーマ（`schema_version`）を持たなければ 1 つ古いものへ下がる）。使えるバックアップが 1 つもなければ**空の DB で起動する**（起動を止めない。サーバーが動いていなければブラウザは Chunk を送れない）
@@ -472,7 +472,8 @@ class Thresholds:
 
 # Runner の本数（max_concurrent_stt）の上限。音声の読み取りの枠（jobs.handlers.CHUNK_READ_MAX_WORKERS = 8）より小さくする。
 # 普段同時に読むのは Runner の数までなので、全 Runner が読んでいても、止まった読み取りが占める分の枠が残る。
-# 既定の選定（hw.tiers.max_concurrent_stt）は 2 まで。settings テーブルの 1〜上限の外の値は with_overrides が捨てる
+# 既定の選定（hw.tiers.max_concurrent_stt）は 2 まで。settings テーブルの 1〜上限の外の値は with_overrides が捨てる。
+# Live STT の読み取りの枠（jobs.handlers.LIVE_READ_MAX_WORKERS）はこの値と同じ（全 Runner が Live を読んでも枠不足にしない）
 MAX_CONCURRENT_STT_LIMIT = 4
 
 
@@ -858,6 +859,8 @@ def language_ratio(conn: sqlite3.Connection, meeting_id: str) -> dict[str, float
     数えると、再実行の最初の Chunk の完了が前の実行の比率に戻し（やり直しの結果は staged にある）、以後の確信度の低い Chunk が
     前の実行の主言語にフォールバックする。merge を通っていない行（Live の結果・初めての完了）は従来どおり数える。
     やり直しの STT に失敗した Chunk（failed）は待っていないので前の行を数える（除外（exclude-failed）すると前の行のまま merge する）。
+    merge が除いた行（dup_of・echo_of。どの版にも載らない）は数えない。数えると、重なった Chunk の重複とエコーの言語を二重に数える。
+    数えるのは merge を通っていない行（merge_reason が NULL）と、merge が残した行（'kept'）だけ。
     merge の後（入れ替え待ちが無く、全 Chunk が終わっている）は公開中の行の比率と同じ
     """
     rows = conn.execute(
@@ -867,6 +870,7 @@ def language_ratio(conn: sqlite3.Connection, meeting_id: str) -> dict[str, float
         " SELECT s.language, s.start_ms, s.end_ms FROM transcript_segments s JOIN audio_chunks c ON c.id = s.chunk_id"
         " WHERE s.meeting_id = ?"
         " AND NOT EXISTS (SELECT 1 FROM segment_replacements r WHERE r.chunk_id = s.chunk_id)"
+        " AND (s.merge_reason IS NULL OR s.merge_reason = 'kept')"   # merge が除いた行（dup_of・echo_of）は公開されない
         " AND NOT (s.merge_reason IS NOT NULL AND c.stt_status IN ('pending', 'queued', 'processing'))"   # pipeline.BLOCKING_STT
         ") WHERE language IS NOT NULL GROUP BY language",
         (meeting_id, meeting_id),
@@ -1160,7 +1164,8 @@ def on_transcribe_failed(conn: sqlite3.Connection, chunk: AudioChunk) -> None:
     completed の Chunk は変えない。ハンドラが結果を書いた後、finish_job の前に lease が切れて Sweeper が回数切れで
     回収すると、ここに来る。failed にすると書き込み済みの segments が gap になる（Phase 2 §14）。
     言語比率は failed にした後で数え直して保存する（handle_transcribe の完了と同じ）。再実行でやり直しを待っていた Chunk の前の行は、
-    failed になると数える行に戻る（repo_phase3.language_ratio）。保存しないと、次の完了か merge まで、残す前の行を除いた比率のままになる
+    failed になると数える行に戻る（repo_phase3.language_ratio）。保存しないと、次の完了か merge まで、残す前の行を除いた比率のままになる。
+    再試行（§20.5 routes_jobs.retry）で queued に戻すと、その行はまた数えない（再試行のトランザクションで保存し直す）
     """
     current = repo.get_chunk(conn, chunk.id)
     if current is not None and current.stt_status == "completed":
@@ -3883,7 +3888,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 ## 20.3 会議ルート `api/routes_meetings.py`（変更）
 
-変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（変更禁止）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`routes_jobs` を変更せずに済むよう `pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。
+変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -4235,6 +4240,82 @@ async def me(request: Request) -> Any:
     return {"userId": uid, "name": name, "multiUser": ctx.multi_user}
 ```
 
+## 20.5 ジョブルート `api/routes_jobs.py`（変更）
+
+Phase 2 §21.4 からの変更点：`POST /jobs/{id}/retry` が transcribe の Chunk を `queued` に戻したとき、同じトランザクションで言語比率を数え直して保存する（§2.3）。STT の再実行で failed になった Chunk の前の行は、failed の間は数え、再試行でやり直しを待つ間は数えない（§6 `repo_phase3.language_ratio`）。`exclude-failed` は Phase 2 のまま `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ（§21 の後の互換の既定値）。
+
+```python
+# minutes_local/api/routes_jobs.py
+"""ジョブの一覧・再試行・failed の除外。Phase 3 で再試行の言語比率の保存を追加。"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from ..db import repo, repo_phase3
+from ..jobs import pipeline
+from .common import error_body, get_ctx
+
+router = APIRouter(prefix="/v1")
+
+STATUSES = ("pending", "leased", "processing", "retrying", "completed", "failed", "cancelled")
+
+
+def job_view(j: Any) -> dict[str, Any]:
+    return {"jobId": j.id, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
+            "errorClass": j.error_class, "lastError": j.last_error, "modelName": j.model_name,
+            "durationMs": j.duration_ms, "updatedAt": j.updated_at}
+
+
+@router.get("/meetings/{meeting_id}/jobs")
+async def list_jobs(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        jobs = repo.list_jobs(conn, meeting_id)
+    counts = {s: 0 for s in STATUSES}
+    for j in jobs:
+        counts[j.status] += 1
+    return {"meetingId": meeting_id, "jobs": [job_view(j) for j in jobs], "counts": counts}
+
+
+@router.post("/jobs/{job_id}/retry")
+async def retry(job_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        ok = repo.retry_job(conn, job_id)
+        job = repo.get_job(conn, job_id)
+        # queued に戻すのは transcribe だけ。vad の再試行で queued にすると、VAD の結果が適用済みの Chunk
+        # （completed など）を戻してしまい、transcribe ジョブは既存なので作り直されず止まる（§14）
+        # transcribe でも completed の Chunk は戻さない。結果のコミット後に lease 切れで回収されたジョブの再試行で queued にすると、
+        # 再試行が失敗したとき on_transcribe_failed が completed を見られず failed（書き込み済みの segments が gap）にする。
+        # 再試行が成功すれば on_transcribe_completed が completed を書き直す
+        if ok and job is not None and job.chunk_id is not None and job.job_type == "transcribe_chunk":
+            chunk = repo.get_chunk(conn, job.chunk_id)
+            if chunk is not None and chunk.stt_status != "completed":
+                repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+                # Phase 3：queued に戻した Chunk の前の行（STT の再実行が残した merge 済みの行）は、やり直しを待つ間は数えない
+                # （repo_phase3.language_ratio）。failed の間はその行を数えた比率を保存している（§8 on_transcribe_failed）。
+                # 同じトランザクションで保存し直さないと、再試行の STT が確信度の低いとき、前の実行の主言語にフォールバックする（§21 _run_stt）
+                repo_phase3.save_language_ratio(conn, chunk.meeting_id, repo_phase3.language_ratio(conn, chunk.meeting_id))
+    if not ok:
+        return JSONResponse(error_body("VALIDATION", "job is not failed"), status_code=422)
+    return {"jobId": job_id, "status": "pending"}
+
+
+@router.post("/meetings/{meeting_id}/jobs/exclude-failed")
+async def exclude_failed(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        n = pipeline.exclude_failed(conn, meeting_id)
+    return {"meetingId": meeting_id, "excluded": n}
+```
+
+
 ---
 
 # 21. ジョブハンドラ `jobs/handlers.py`（変更）
@@ -4259,6 +4340,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 
+from ..config import MAX_CONCURRENT_STT_LIMIT
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job, Segment, SummaryVersion
@@ -4294,19 +4376,25 @@ VAD_RECHECK_MAX_WORKERS = 2
 # 打ち切った後も止まったままの読み取りがあると、サーバーの終了（インタープリタの終了）がその読み取りを待って止まる。
 # デーモンのスレッドは読むだけで何も書かないので、終了時に置き去りにしてよい。同時に動く数は _recheck_slots が抑える
 _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
-# ジョブ（VAD・STT・Live STT・圧縮）の最初の音声の読み取りの上限（秒）と枠（圧縮の枠は下の _compress_read_slots）。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
+# ジョブ（VAD・STT・Live STT・圧縮）の最初の音声の読み取りの上限（秒）と枠（Live STT と圧縮の枠は下の _live_read_slots・_compress_read_slots）。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
 # 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
 # 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）。Runner の本数は config.MAX_CONCURRENT_STT_LIMIT（4）までに
 # 抑えてあり（settings テーブルの範囲外の値は with_overrides が捨てる）、この枠より小さい。枠が尽きるのは止まった読み取りが溜まったときだけ
 CHUNK_READ_TIMEOUT_S = 30.0
 CHUNK_READ_MAX_WORKERS = 8
 _read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
-# 圧縮（compress_chunk）の読み取りは、確定のジョブ（VAD・STT・Live STT）の枠（_read_slots）とは別の枠で行う。圧縮は completed から
+# 圧縮（compress_chunk）の読み取りは、確定のジョブ（VAD・STT）の枠（_read_slots）とは別の枠で行う。圧縮は completed から
 # compress_after_days を過ぎた会議の Chunk ごとに 1 件あり、古いファイルだけが止まる記憶装置（クラウドの同期が手元から外したファイル・
 # 傷んだ領域など）では、圧縮の止まった読み取りが試行のたびに枠を 1 つずつ占め続ける。共有すると、録ったばかりの会議の VAD・STT の
 # 読み取りが枠不足の TIMEOUT で回数を使い切る。圧縮は最低優先で急がないので、枠は小さくてよい。枠が無いときの扱い（読まずに TIMEOUT）は同じ
 COMPRESS_READ_MAX_WORKERS = 2
 _compress_read_slots = threading.BoundedSemaphore(COMPRESS_READ_MAX_WORKERS)
+# Live STT（live_transcribe_chunk）の読み取りも、確定のジョブの枠とは別の枠で行う。Live は録音中の Chunk ごとに 1 件あり、失敗しても
+# 後続に影響しない（確定の STT が後から救う。§8 on_job_failed）。記憶装置が止まると、止まった Live の読み取りが試行ごとに枠を 1 つずつ
+# 占める。共有すると、確定の VAD・STT の読み取りが枠不足の TIMEOUT で回数を使い切る。Live の読み取りは Runner が 1 件ずつ行うので、
+# 普段同時に読むのは Runner の数（上限 config.MAX_CONCURRENT_STT_LIMIT）まで。同じ数にして、止まった読み取りが無い間は枠不足にしない
+LIVE_READ_MAX_WORKERS = MAX_CONCURRENT_STT_LIMIT
+_live_read_slots = threading.BoundedSemaphore(LIVE_READ_MAX_WORKERS)
 _T = TypeVar("_T")
 
 
@@ -4386,7 +4474,7 @@ async def _read_off_loop(fn: Callable[[], bytes], what: str, slots: threading.Bo
     fn はループと共有するもの（ctx.db.read() の _read_conn など）を使わない。止まった fn がそれを握ると、ループ側が待ってループごと止まる
     （read_chunk_pcm の行の読み直しは専用の接続。_lookup_chunk_isolated）。
     CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すれば確定のジョブの _read_slots。圧縮は _compress_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに JobTimeoutError にする
     （待たない。確かめ直しの _recheck_stored_pcm と同じ理由）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
@@ -4547,7 +4635,8 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
     try:
-        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id)
+        # Live STT（with_overlap=False）は Live の枠で読む。止まった Live の読み取りが確定の VAD・STT の枠を埋めない
+        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id, _read_slots if with_overlap else _live_read_slots)
     except (InvalidWavError, OSError) as e:
         if not with_overlap:
             # Live STT は save_status を変えない。録音中の一時的な失敗で missing にすると、後で読めても確定の処理が欠損として扱う。
@@ -5219,7 +5308,7 @@ HANDLERS = {
 }
 ```
 
-`routes_jobs.py`（変更禁止）は `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ。§8 の `exclude_failed` は `diarize` を必須にしたため、互換のため既定値を持たせる。§8 のコードは次の 1 行を差し替えたものとする。
+`routes_jobs.py`（§20.5。`exclude-failed` は Phase 2 のまま）は `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ。§8 の `exclude_failed` は `diarize` を必須にしたため、互換のため既定値を持たせる。§8 のコードは次の 1 行を差し替えたものとする。
 
 ```text
 def exclude_failed(conn: sqlite3.Connection, meeting_id: str, diarize: bool = False) -> int:
@@ -7612,10 +7701,11 @@ from contextlib import closing
 import httpx
 import pytest
 
-from minutes_local.db import repo
+from minutes_local.db import repo, repo_phase3
 from minutes_local.db.models import AudioChunk
 from minutes_local.jobs import handlers as handlers_module, pipeline
 from minutes_local.jobs.context import AppContext
+from minutes_local.jobs.retry import InvalidAudioError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.prompts import MIXED_NOTE_JA, SYSTEM_EN, SYSTEM_JA
@@ -7727,6 +7817,53 @@ async def test_failed_rerun_chunk_counts_its_previous_rows_in_saved_ratio(client
     with ctx3.db.read() as conn:
         ratio = json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)
     assert set(ratio) == {"en", "ja"}
+
+
+async def test_retried_rerun_chunk_excludes_its_previous_rows_from_saved_ratio(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                               stt_provider: FakeSTTProvider) -> None:
+    """再実行で failed になった Chunk を再試行（POST /jobs/{id}/retry）で queued に戻したら、やり直しを待つその Chunk の前の行を
+    数えない比率を同じトランザクションで保存し直す（§20.5 routes_jobs.retry）。"""
+    # Arrange: 前の実行は 2 Chunk とも ja。再実行では最初の STT が再試行しない失敗で failed になり、もう 1 つは en で完了する
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("en", 0.95))
+    stt_provider.fail_first = InvalidAudioError("corrupt")
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    await runner3.run_until_idle()
+    with ctx3.db.read() as conn:
+        failed = next(j for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk" and j.status == "failed")
+        assert set(json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)) == {"en", "ja"}
+    # Act
+    assert (await client3.post(f"/v1/jobs/{failed.id}/retry")).status_code == 200
+    # Assert: 再試行を待つ Chunk の前の行（ja）を数えない（再試行の STT が確信度の低いとき、前の実行の ja にフォールバックしない）
+    with ctx3.db.read() as conn:
+        assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+
+
+async def test_language_ratio_counts_only_rows_the_merge_publishes(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
+    """merge が除いた行（dup_of・echo_of）は公開されないので数えない。merge の後の比率は公開中の行の比率と同じ（repo_phase3.language_ratio）。"""
+    # Arrange: 2 Chunk とも ja で merge まで終え、公開中の 2 行を en の重複・エコーとして除いた行にする
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    async with ctx3.db.write() as conn:
+        kept = conn.execute("SELECT id FROM transcript_segments WHERE meeting_id = 'm-1' AND merge_reason = 'kept' ORDER BY start_ms, id").fetchall()
+        assert len(kept) >= 3
+        for row, reason in ((kept[1], f"dup_of:{kept[0]['id']}"), (kept[2], f"echo_of:{kept[0]['id']}")):
+            conn.execute("UPDATE transcript_segments SET language = 'en', merge_reason = ?, merged_version = NULL WHERE id = ?", (reason, row["id"]))
+        # Act
+        ratio = repo_phase3.language_ratio(conn, "m-1")
+    # Assert: 除いた行の en を数えない
+    assert ratio == {"ja": 1.0}
 
 
 async def test_low_confidence_fallback_rereads_ratio_after_audio_read(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
@@ -8421,7 +8558,7 @@ async def test_compress_read_runs_off_event_loop_and_times_out(client3: httpx.As
 
 async def test_stalled_compress_reads_leave_read_slots_for_final_jobs(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    """止まった圧縮の読み取りは圧縮の枠だけを占め、確定のジョブ（VAD・STT・Live STT）の読み取りの枠（_read_slots）を残す。"""
+    """止まった圧縮の読み取りは圧縮の枠だけを占め、確定のジョブ（VAD・STT）の読み取りの枠（_read_slots）を残す。"""
     # Arrange: 枠はどちらも 1。圧縮の WAV の読み取りが止まり、打ち切った後もスレッドが枠を持ったまま残る
     from minutes_local.jobs import handlers as handlers_module
     from minutes_local.jobs.retry import JobTimeoutError
@@ -8443,6 +8580,38 @@ async def test_stalled_compress_reads_leave_read_slots_for_final_jobs(client3: h
         with pytest.raises(JobTimeoutError):
             await asyncio.wait_for(handle_compress(ctx3, job), 5)
         # Act: 止まった圧縮の読み取りが残ったまま、確定のジョブの読み取りをする
+        pcm = await asyncio.wait_for(handlers_module._read_off_loop(lambda: b"final", "vad"), 5)
+    finally:
+        release.set()
+    # Assert: 枠不足の TIMEOUT にならずに読める
+    assert pcm == b"final"
+
+
+async def test_stalled_live_reads_leave_read_slots_for_final_jobs(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """止まった Live STT の読み取りは Live の枠だけを占め、確定のジョブ（VAD・STT）の読み取りの枠（_read_slots）を残す。"""
+    # Arrange: 枠はどちらも 1。Live の Chunk の読み取りが止まり、打ち切った後もスレッドが枠を持ったまま残る
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import JobTimeoutError
+    await create_meeting(client3)
+    assert (await client3.put("/v1/meetings/m-1/live", json={"enabled": True})).json()["allowed"] is True
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    async with ctx3.db.write() as conn:
+        live_job = repo_phase3.lease_job_fair(conn, "w-1", ["live_transcribe_chunk"], now_ms())
+        assert live_job is not None
+    release = threading.Event()
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", hanging)
+    monkeypatch.setattr(handlers_module, "_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "_live_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    try:
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handlers_module.handle_live_transcribe(ctx3, live_job), 5)
+        # Act: 止まった Live の読み取りが残ったまま、確定のジョブの読み取りをする
         pcm = await asyncio.wait_for(handlers_module._read_off_loop(lambda: b"final", "vad"), 5)
     finally:
         release.set()
@@ -9377,6 +9546,8 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | Chunk 単位言語判定・比率・混在時の要約言語 | `test_auto_detects_per_chunk_and_mixed_summary_language`、`test_dominant_language_selects_prompt`、`test_resolve_chunk_language_rules` |
 | STT の再実行中の言語比率はやり直しの結果（staged）で数え、公開中の前の行は残す。確信度の低い Chunk はやり直しの主言語にフォールバックする（§2.3・`repo_phase3.language_ratio`） | `test_rerun_language_ratio_counts_staged_results` |
 | やり直しの STT に失敗して failed にした Chunk は前の行を数え直し、その比率を保存する（§8 `on_transcribe_failed`） | `test_failed_rerun_chunk_counts_its_previous_rows_in_saved_ratio` |
+| その Chunk を再試行（`POST /jobs/{id}/retry`）で queued に戻したら、前の行を数えない比率を同じトランザクションで保存し直す（§20.5 `routes_jobs.retry`） | `test_retried_rerun_chunk_excludes_its_previous_rows_from_saved_ratio` |
+| 比率は merge が除いた行（`dup_of`・`echo_of`）を数えない。merge の後は公開中の行の比率と同じ（§6 `repo_phase3.language_ratio`） | `test_language_ratio_counts_only_rows_the_merge_publishes` |
 | 確信度の低い Chunk のフォールバック先の主言語は、音声の読み取り・判定を待った後に読み直した比率で決める（空なら ja。§21 `_run_stt`） | `test_low_confidence_fallback_rereads_ratio_after_audio_read` |
 | 圧縮の往復検証・不一致時の保持 | `test_compress_replaces_wav_after_roundtrip`、`test_compress_keeps_wav_when_roundtrip_mismatches`、`test_flac_codec_roundtrip_is_bit_exact`（実コーデック。`soundfile` がなければ skip） |
 | 圧縮と他の処理の競合（読み取りの読み直し・再実行後は切り替えない・残った WAV の掃除） | `test_reader_follows_chunk_replaced_by_compression`、`test_compress_does_not_switch_after_job_was_withdrawn`、`test_compress_retry_removes_wav_left_by_crash` |
@@ -9387,7 +9558,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD・STT（`_run_stt`）の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `_recover_unreadable_chunk`）。Live STT（`with_overlap=False`）は確かめ直さず、save_status を変えずに INVALID_AUDIO で止める（欠損の判定は確定の VAD・STT に任せ、後で読めれば確定の処理は進む） | `test_vad_rechecks_chunk_when_read_raises_os_error`、`test_stt_rechecks_chunk_when_read_raises_os_error`、`test_live_stt_read_failure_does_not_mark_chunk_missing` |
-| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（§21 `_read_off_loop`）。圧縮の読み取りは確定のジョブ（VAD・STT・Live STT）とも別の枠（`COMPRESS_READ_MAX_WORKERS`）で行い、止まった圧縮の読み取りが確定のジョブの枠を埋めない。圧縮の置き換えを追う行の読み直しは、共有の `_read_conn` ではなく読み取りのスレッドで開く専用の接続で行う（§21 `_lookup_chunk_isolated`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out`、`test_stalled_compress_reads_leave_read_slots_for_final_jobs`、`test_reader_lookup_off_loop_does_not_use_shared_read_conn` |
+| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（§21 `_read_off_loop`）。圧縮の読み取りは確定のジョブ（VAD・STT）とも別の枠（`COMPRESS_READ_MAX_WORKERS`）で行い、止まった圧縮の読み取りが確定のジョブの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`。Runner の上限 `MAX_CONCURRENT_STT_LIMIT` と同じ数）で行い、止まった Live の読み取りが確定のジョブの枠を埋めない。圧縮の置き換えを追う行の読み直しは、共有の `_read_conn` ではなく読み取りのスレッドで開く専用の接続で行う（§21 `_lookup_chunk_isolated`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out`、`test_stalled_compress_reads_leave_read_slots_for_final_jobs`、`test_stalled_live_reads_leave_read_slots_for_final_jobs`、`test_reader_lookup_off_loop_does_not_use_shared_read_conn` |
 | 読み取り自体の `TimeoutError`（OSError の子。ETIMEDOUT など）は打ち切りと分け、読めないファイルとして確かめ直しを経て missing・INVALID_AUDIO にする。投げ直すのは上限の前に失敗で終わったときだけで、上限の時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT にする（§21 `_read_off_loop`） | `test_chunk_read_os_timeout_is_treated_as_unreadable`、Phase 2 `test_jobs.py` の `test_chunk_read_unfinished_at_deadline_is_job_timeout`・`test_chunk_read_failing_before_deadline_raises_read_error` |
 | STT が読めなかった Chunk も、lease が失効していれば missing にせず、修復済みなら missing にせず続ける。Overlap に使う前の Chunk が読めなければ Overlap なしで続け、どちらの Chunk も missing にしない（§21 `_run_stt`） | Phase 2 `test_jobs.py` の `test_transcribe_from_expired_lease_does_not_mark_chunk_missing`・`test_transcribe_does_not_mark_chunk_missing_after_repair`・`test_transcribe_with_unreadable_previous_chunk_runs_without_overlap`（Phase 3 の handlers でも通る） |
 | 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す。読み取りは共有の executor ではなく専用の上限付きのスレッド（`VAD_RECHECK_MAX_WORKERS`）で行い、打ち切った読み取りもスレッドが終わるまで枠を占め、枠が無ければ読み取りを始めずに TIMEOUT にする（枠は待たず、打ち切りと同じく回数 `max_attempts` を 1 回使う。VAD と STT で共有する。§21 `_recover_unreadable_chunk`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`・`test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run`（Phase 3 の handlers でも通る） |
