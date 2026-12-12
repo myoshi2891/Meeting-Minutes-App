@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 344 個。うち Phase 2 から引き継ぐ 12 ファイルに 217 個、本書で足す 6 ファイルに 127 個。pytest が展開して集めるのは 457 件）が Fake Provider による pytest で全件通過することを確認している（2026-12-10、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 347 個。うち Phase 2 から引き継ぐ 12 ファイルに 217 個、本書で足す 6 ファイルに 130 個。pytest が展開して集めるのは 462 件）が Fake Provider による pytest で全件通過することを確認している（2026-12-12、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -3359,6 +3359,7 @@ from __future__ import annotations
 
 import datetime as dt
 import ipaddress
+import os
 from pathlib import Path
 
 
@@ -3387,8 +3388,15 @@ def generate_self_signed(cert_path: Path, key_path: Path, hostnames: list[str], 
         .sign(key, hashes.SHA256())
     )
     cert_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    key_path.chmod(0o600)
+    # 鍵は作成の時点から 0600 にする（write_bytes の後で chmod すると、その間だけ umask どおりの権限で他者が読める。確認項目書 TL-03）。
+    # 既にある鍵の権限が緩かった場合も、内容を書く前に締める。Windows の Python 3.12 以前には fchmod がないのでパスで行う（rotate_token と同じ）
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(key_path, 0o600)
+        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
@@ -5329,8 +5337,8 @@ Phase 2 §22 からの変更点。
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
-| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
-| `user add <name>` | 同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
+| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は作成の時点から 0600 で、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
+| `user add <name>` | DB を開く前に、データディレクトリを作成の瞬間から 0700 にし、既にあれば締める（serve より先に実行しても。確認項目書 AU-02。`user remove`・`user list` も同じ経路）。同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
 | `user remove <id>` | 利用者を削除する。トークンは次の要求から通らない。会議と録音は消さない。最後の 1 人のときは、再起動で単一利用者に戻ることを表示する。該当なしは終了コード 1 |
 
 ```python
@@ -5579,7 +5587,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
+from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, restrict_to_current_user, rotate_token
 from .config import NetworkDataDirError, Settings, settings_from_env
 from .storage.backup import Recovery, finish_recovery
 
@@ -5650,6 +5658,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.init_tls:
         from .auth.tls import generate_self_signed
         hosts = args.host or ["127.0.0.1"]
+        # serve より先に実行しても、鍵を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも締めてから作る（確認項目書 AU-02・TL-03。
+        # generate_self_signed の mkdir は無いデータディレクトリを umask どおりに作る。Windows の鍵は締めたディレクトリの ACL を継承する）
+        s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restrict_to_current_user(s.data_dir)
         generate_self_signed(s.tls_cert_path, s.tls_key_path, hosts)
         print(f"tls          : generated {s.tls_cert_path} for {hosts}")
         print("               ブラウザで初回に証明書の受け入れが必要です（§3）。")
@@ -5703,6 +5715,10 @@ def _cmd_user(args: argparse.Namespace) -> int:
     from .db.migrate import migrate
     from .db.migrations_phase3 import apply_phase3
     s = settings_from_env()
+    # serve より先に user add を実行しても、DB を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも DB を開く前に締める
+    # （確認項目書 AU-02。Database の path.parent.mkdir は無いデータディレクトリを umask どおりに作る）。list・remove も同じ経路
+    s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_to_current_user(s.data_dir)
     db = Database(s.db_path)
     migrate(db)
     apply_phase3(db, s.data_dir)
@@ -9329,6 +9345,7 @@ async def test_rebuild_tolerates_snapshot_that_is_not_an_object(client3: httpx.A
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import httpx
@@ -9422,6 +9439,95 @@ def test_generate_self_signed_certificate(tmp_path: Path) -> None:
     assert cert.exists() and key.exists()
     assert (key.stat().st_mode & 0o777) == 0o600
     assert set(certificate_hostnames(cert)) == {"minutes.local", "192.168.1.10"}
+
+
+def test_generate_self_signed_creates_key_owner_only_from_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """鍵を書いた後に締めるだけでは、その間は umask どおりの権限で読める（確認項目書 TL-03・AU-02 の作成時の権限）。"""
+    # Arrange: 既にある鍵の権限は緩い。鍵のパスへの os.open の引数を記録する
+    cert, key = tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem"
+    key.parent.mkdir()
+    key.write_bytes(b"old")
+    key.chmod(0o644)
+    opened: list[tuple[int, int]] = []
+    real_open = os.open
+
+    def recording_open(file: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if Path(file) == key:
+            opened.append((flags, mode))
+        return real_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    # Act
+    generate_self_signed(cert, key, ["minutes.local"])
+    # Assert: 作成の時点から 0600 で開き、既にあった鍵も締め直して書き換える
+    assert opened
+    assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in opened)
+    if not sys.platform.startswith("win"):   # Windows の st_mode は ACL を表さない（データディレクトリの ACL で守る）
+        assert key.stat().st_mode & 0o777 == 0o600
+    assert key.read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
+
+
+def _record_created_dir_modes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:
+    """実際に作れた os.mkdir の mode だけを記録する（Phase 2 の test_phase1_server_compat.py と同じ。exist_ok の no-op を除く）。"""
+    created: dict[Path, int] = {}
+    real_mkdir = os.mkdir
+
+    def recording_mkdir(path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        created[Path(path)] = mode
+
+    monkeypatch.setattr(os, "mkdir", recording_mkdir)
+    return created
+
+
+@pytest.mark.parametrize("argv", [["doctor", "--init-tls", "--host", "minutes.local"], ["user", "add", "alice"]])
+def test_cli_before_serve_creates_data_dir_owner_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """serve より先に doctor --init-tls・user add を実行しても、データディレクトリは作成の瞬間から 0700（確認項目書 AU-02）。
+
+    Database の path.parent.mkdir と generate_self_signed の cert_path.parent.mkdir は、無いデータディレクトリを umask どおりに作る。
+    """
+    from minutes_local.__main__ import main
+    # Arrange: まだ無いデータディレクトリ
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    created = _record_created_dir_modes(monkeypatch)
+    # Act
+    code = main(argv)
+    # Assert
+    assert code == 0
+    assert created[data_dir] == 0o700
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows の st_mode は ACL を表さない。ACL は Phase 2 の restrict_to_current_user のテストで確かめる")
+@pytest.mark.parametrize("argv", [["doctor", "--init-tls"], ["user", "add", "alice"]])
+def test_cli_before_serve_tightens_existing_data_dir_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """既にあるデータディレクトリの権限が緩くても、鍵を作る・DB を開く前に締める（確認項目書 AU-02・TL-03）。"""
+    from minutes_local.__main__ import main
+    from minutes_local.auth import tls
+    from minutes_local.db import connection
+    # Arrange: 緩い権限のデータディレクトリ。鍵を作る・DB を開く時点のディレクトリの権限を記録する
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    data_dir.chmod(0o755)
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    modes: list[int] = []
+    real_generate, real_init = tls.generate_self_signed, connection.Database.__init__
+
+    def recording_generate(cert_path: Path, key_path: Path, hostnames: list[str]) -> None:
+        modes.append(data_dir.stat().st_mode & 0o777)
+        real_generate(cert_path, key_path, hostnames)
+
+    def recording_init(self: connection.Database, path: Path) -> None:
+        modes.append(data_dir.stat().st_mode & 0o777)
+        real_init(self, path)
+
+    monkeypatch.setattr(tls, "generate_self_signed", recording_generate)
+    monkeypatch.setattr(connection.Database, "__init__", recording_init)
+    # Act
+    code = main(argv)
+    # Assert
+    assert code == 0
+    assert modes and all(m == 0o700 for m in modes)
 
 
 @pytest.mark.parametrize("bind", ["0.0.0.0", "localhost", "::1"])
@@ -9567,6 +9673,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | CLI：同名の利用者の拒否と削除、serve の動作中は `doctor --rebuild` を断る | `test_user_cli_rejects_duplicate_name_and_removes_user`、`test_doctor_rebuild_refuses_while_server_is_running` |
+| CLI：serve より先の `doctor --init-tls`・`user add` も、データディレクトリを作成の瞬間から 0700 にし、既にあれば鍵を作る・DB を開く前に締める。鍵は作成の時点から 0600（§19 `generate_self_signed`・§22 `_cmd_doctor`・`_cmd_user`） | `test_generate_self_signed_creates_key_owner_only_from_creation`、`test_cli_before_serve_creates_data_dir_owner_only`、`test_cli_before_serve_tightens_existing_data_dir_first` |
 | マイグレーション 009〜012 | `test_apply_phase3_moves_files_and_extends_job_types`、`test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id` |
 | Phase 2 の回帰 | Phase 2 §23 のテストの全件（`test_phase1_contract.py` は物理パスのみ更新。`test_phase1_server_compat.py` は `recording_dir()` 経由なので無変更） |
 
