@@ -4367,7 +4367,7 @@ from ..stt.provider import STTRequest, STTResult
 from ..storage.files import InvalidWavError, PcmTooLongError, build_wav, read_pcm, sha256_hex, write_atomic
 from . import pipeline
 from .context import MAX_CONCURRENT_DIARIZE, AppContext, count_running_stt
-from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, normalize_exception
+from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
 from .selection import refresh_llm, refresh_stt
 
 log = logging.getLogger(__name__)
@@ -4388,18 +4388,19 @@ _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
 # 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
 # 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）。Runner の本数は config.MAX_CONCURRENT_STT_LIMIT（4）までに
 # 抑えてあり（settings テーブルの範囲外の値は with_overrides が捨てる）、この枠より小さい。枠が尽きるのは止まった読み取りが溜まったときだけ
+# （そのときのジョブは読み取りを始めずに ReadSlotBusyError で、回数を使わずに待つ）
 CHUNK_READ_TIMEOUT_S = 30.0
 CHUNK_READ_MAX_WORKERS = 8
 _read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
 # 圧縮（compress_chunk）の読み取りは、確定のジョブ（VAD・STT）の枠（_read_slots）とは別の枠で行う。圧縮は completed から
 # compress_after_days を過ぎた会議の Chunk ごとに 1 件あり、古いファイルだけが止まる記憶装置（クラウドの同期が手元から外したファイル・
 # 傷んだ領域など）では、圧縮の止まった読み取りが試行のたびに枠を 1 つずつ占め続ける。共有すると、録ったばかりの会議の VAD・STT の
-# 読み取りが枠不足の TIMEOUT で回数を使い切る。圧縮は最低優先で急がないので、枠は小さくてよい。枠が無いときの扱い（読まずに TIMEOUT）は同じ
+# 読み取りが枠不足で待ち続ける（ReadSlotBusyError。回数は使わない）。圧縮は最低優先で急がないので、枠は小さくてよい。枠が無いときの扱い（読まずに ReadSlotBusyError）は同じ
 COMPRESS_READ_MAX_WORKERS = 2
 _compress_read_slots = threading.BoundedSemaphore(COMPRESS_READ_MAX_WORKERS)
 # Live STT（live_transcribe_chunk）の読み取りも、確定のジョブの枠とは別の枠で行う。Live は録音中の Chunk ごとに 1 件あり、失敗しても
 # 後続に影響しない（確定の STT が後から救う。§8 on_job_failed）。記憶装置が止まると、止まった Live の読み取りが試行ごとに枠を 1 つずつ
-# 占める。共有すると、確定の VAD・STT の読み取りが枠不足の TIMEOUT で回数を使い切る。Live の読み取りは Runner が 1 件ずつ行うので、
+# 占める。共有すると、確定の VAD・STT の読み取りが枠不足で待ち続ける（ReadSlotBusyError）。Live の読み取りは Runner が 1 件ずつ行うので、
 # 普段同時に読むのは Runner の数（上限 config.MAX_CONCURRENT_STT_LIMIT）まで。同じ数にして、止まった読み取りが無い間は枠不足にしない
 LIVE_READ_MAX_WORKERS = MAX_CONCURRENT_STT_LIMIT
 _live_read_slots = threading.BoundedSemaphore(LIVE_READ_MAX_WORKERS)
@@ -4483,12 +4484,14 @@ async def _read_off_loop(fn: Callable[[], bytes], what: str, slots: threading.Bo
     （read_chunk_pcm の行の読み直しは専用の接続。_lookup_chunk_isolated）。
     CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
     枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots）は読み取りのスレッドが実際に終わったときに返す。
-    枠が無ければ読み取りを始めずに JobTimeoutError にする
-    （待たない。確かめ直しの _recheck_stored_pcm と同じ理由）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
+    枠が無ければ読み取りを始めずに ReadSlotBusyError にする（枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。
+    ReadSlotBusyError は TIMEOUT として記録し、回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、
+    無事なファイルのジョブを回数切れにしない。確定のジョブ・Live STT・圧縮のどの枠でも同じ）。確かめ直しの _recheck_stored_pcm の枠が
+    無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
     slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
     if not slots.acquire(blocking=False):
-        raise JobTimeoutError(f"chunk read skipped: all read workers are busy ({what})")
+        raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:
         future = _start_daemon_read(fn, "chunk-read")
     except BaseException:
@@ -4518,6 +4521,7 @@ async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | Non
     枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）。
     枠が空くのを待たない。枠が無いときも打ち切りと同じ JobTimeoutError（TIMEOUT）で、回数（max_attempts）を 1 回使う。
     回数を使わない待ちにすると、止まった読み取りが枠を占め続ける間、VAD ジョブが回数切れにならずに再試行を繰り返す
+    （_read_off_loop の枠が無いとき（ReadSlotBusyError。回数を使わない）と違い、このジョブのファイルは最初の読み取りで読めなかった）
     """
     slots = _recheck_slots   # 返す先を取った時点のものに固定する
     if not slots.acquire(blocking=False):
@@ -9664,7 +9668,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD・STT（`_run_stt`）の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `_recover_unreadable_chunk`）。Live STT（`with_overlap=False`）は確かめ直さず、save_status を変えずに INVALID_AUDIO で止める（欠損の判定は確定の VAD・STT に任せ、後で読めれば確定の処理は進む） | `test_vad_rechecks_chunk_when_read_raises_os_error`、`test_stt_rechecks_chunk_when_read_raises_os_error`、`test_live_stt_read_failure_does_not_mark_chunk_missing` |
-| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（§21 `_read_off_loop`）。圧縮の読み取りは確定のジョブ（VAD・STT）とも別の枠（`COMPRESS_READ_MAX_WORKERS`）で行い、止まった圧縮の読み取りが確定のジョブの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`。Runner の上限 `MAX_CONCURRENT_STT_LIMIT` と同じ数）で行い、止まった Live の読み取りが確定のジョブの枠を埋めない。圧縮の置き換えを追う行の読み直しは、共有の `_read_conn` ではなく読み取りのスレッドで開く専用の接続で行う（§21 `_lookup_chunk_isolated`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out`、`test_stalled_compress_reads_leave_read_slots_for_final_jobs`、`test_stalled_live_reads_leave_read_slots_for_final_jobs`、`test_reader_lookup_off_loop_does_not_use_shared_read_conn` |
+| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。どの枠でも同じ。§21 `_read_off_loop`）。圧縮の読み取りは確定のジョブ（VAD・STT）とも別の枠（`COMPRESS_READ_MAX_WORKERS`）で行い、止まった圧縮の読み取りが確定のジョブの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`。Runner の上限 `MAX_CONCURRENT_STT_LIMIT` と同じ数）で行い、止まった Live の読み取りが確定のジョブの枠を埋めない。圧縮の置き換えを追う行の読み直しは、共有の `_read_conn` ではなく読み取りのスレッドで開く専用の接続で行う（§21 `_lookup_chunk_isolated`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`・`test_busy_read_slots_retry_without_using_attempts`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out`、`test_stalled_compress_reads_leave_read_slots_for_final_jobs`、`test_stalled_live_reads_leave_read_slots_for_final_jobs`、`test_reader_lookup_off_loop_does_not_use_shared_read_conn` |
 | 読み取り自体の `TimeoutError`（OSError の子。ETIMEDOUT など）は打ち切りと分け、読めないファイルとして確かめ直しを経て missing・INVALID_AUDIO にする。投げ直すのは上限の前に失敗で終わったときだけで、上限の時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT にする（§21 `_read_off_loop`） | `test_chunk_read_os_timeout_is_treated_as_unreadable`、Phase 2 `test_jobs.py` の `test_chunk_read_unfinished_at_deadline_is_job_timeout`・`test_chunk_read_failing_before_deadline_raises_read_error` |
 | STT が読めなかった Chunk も、lease が失効していれば missing にせず、修復済みなら missing にせず続ける。Overlap に使う前の Chunk が読めなければ Overlap なしで続け、どちらの Chunk も missing にしない（§21 `_run_stt`） | Phase 2 `test_jobs.py` の `test_transcribe_from_expired_lease_does_not_mark_chunk_missing`・`test_transcribe_does_not_mark_chunk_missing_after_repair`・`test_transcribe_with_unreadable_previous_chunk_runs_without_overlap`（Phase 3 の handlers でも通る） |
 | 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す。読み取りは共有の executor ではなく専用の上限付きのスレッド（`VAD_RECHECK_MAX_WORKERS`）で行い、打ち切った読み取りもスレッドが終わるまで枠を占め、枠が無ければ読み取りを始めずに TIMEOUT にする（枠は待たず、打ち切りと同じく回数 `max_attempts` を 1 回使う。VAD と STT で共有する。§21 `_recover_unreadable_chunk`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`・`test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run`（Phase 3 の handlers でも通る） |
