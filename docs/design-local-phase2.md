@@ -679,7 +679,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 | `OOM` | CUDA OOM、Ollama 5xx（メモリ） | yes | STT：会議単位でモデルを 1 段ダウングレード（§7.3）。LLM：`num_ctx` を半減、次に 1 段小さいモデル |
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
-| `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない） |
+| `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない。詳細設計 server §11 `ReadSlotBusyError`）。例外は STT が Overlap に使う前の Chunk の読み取りで、打ち切り・枠が無いときとも待たず、再試行にもせず、Overlap なしで続ける（§10.3。詳細設計 server §20 `handle_transcribe`） |
 | `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致 | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
 | `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | yes（1 回のみ） | 再生成時は temperature を下げる。2 回目失敗で `failed` |
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
@@ -759,11 +759,11 @@ stateDiagram-v2
 
 ## 10.3 Overlap の扱い
 
-v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ、前 Chunk が無い（最初の Chunk）・読めない・読み取りを打ち切ったときは 0（Overlap なしで続ける。§9.4）。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
+v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ、前 Chunk が無い（最初の Chunk）・読めない・読み取りを打ち切った・読み取りの枠が無かったときは 0（Overlap なしで続ける。§9.4）。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
 
 ```mermaid
 flowchart LR
-    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・読めなければ 0）"] --- B["Chunk N（30s）"]
+    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・読めない・枠が無ければ 0）"] --- B["Chunk N（30s）"]
     A -.->|"連結して STT 入力（30s + P）"| C["セグメント列"]
     C --> D{"end ≤ P?"}
     D -->|yes| E["捨てる<br/>（N-1 が担当済み。P = 0 なら長さ 0 のものだけ）"]

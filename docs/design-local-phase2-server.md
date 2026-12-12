@@ -1991,6 +1991,8 @@ class JobTimeoutError(JobError):
 class ReadSlotBusyError(JobTimeoutError):
     """音声の読み取りの枠が無く、読み取りを始めなかった（handlers._read_off_loop）。記録は TIMEOUT のまま、回数を使わずに待つ。
 
+    JobTimeoutError の子なので、handle_transcribe が Overlap に使う前の Chunk の読み取りでは打ち切りと同じく捕まえ、待たずに Overlap なしで続ける。
+
     ジョブのファイルは読んでいないので、無事かどうかは分からない。回数を使うと、止まった読み取りが枠を占める間に、
     無事なファイルのジョブまで回数切れの failed になる。読み取りを始めて打ち切った試行（JobTimeoutError）は回数を使う
     """
@@ -2900,13 +2902,13 @@ stateDiagram-v2
 | `retrying → pending` | 明示的な UPDATE はない。`lease_job` が `status IN ('pending','retrying') AND next_run_at <= now` で直接 `leased` にする | 基本設計 §9.1 の `retrying → pending` は論理遷移。DB 上は `retrying → leased` |
 | `OOM` 時のダウングレード | `JobRunner._downgrade_stt` | `meetings.stt_model_used` と、未実行 `transcribe_chunk` の `model_name` を一括更新 |
 | `MODEL_MISSING` / `PROVIDER_UNREACHABLE` | `retry.decide` が `consume_attempt=False`。Runner が `attempts` を戻す | 無期限 retry。5 分間隔 |
-| 音声の読み取りの枠が無い（`ReadSlotBusyError`。`TIMEOUT` として記録） | 同上（`JobTimeoutError` の子で `counts_attempt = False`） | 無期限 retry。5 分間隔。読み取りを始めていないので、ファイルが無事かは分からない。回数を使うと、止まった読み取りが枠を占める間に無事なファイルのジョブまで回数切れの `failed` になる |
+| 音声の読み取りの枠が無い（`ReadSlotBusyError`。`TIMEOUT` として記録） | 同上（`JobTimeoutError` の子で `counts_attempt = False`） | 無期限 retry。5 分間隔。読み取りを始めていないので、ファイルが無事かは分からない。回数を使うと、止まった読み取りが枠を占める間に無事なファイルのジョブまで回数切れの `failed` になる。STT が Overlap に使う前の Chunk の読み取りは例外で、再試行にせず Overlap なしで続ける（`handle_transcribe` が `JobTimeoutError` として捕まえる） |
 | 旧ワーカーの完了報告 | `repo.finish_job` の `lease_owner` + `attempts` 条件が 0 行 | Sweeper で回収後の二重完了を防ぐ |
 | lease 切れで回数切れ | `repo.fail_exhausted_expired` → `pipeline.on_job_failed` | `failed` の後続処理（Chunk を `failed` にする、会議を `failed` にする）は Runner の `_on_failure` と同じ関数を通る（§14） |
 | 旧ワーカーの結果書き込み | `repo.insert_segments` が `lease_is_current` で弾く | 失効した結果が UNIQUE 行を先取りし、正規の再試行の結果が捨てられるのを防ぐ |
 | 旧ワーカーの VAD 書き込み | `handlers.handle_vad` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば Chunk も `on_vad_completed` も書かない（モデル未配置の分岐も同じ） | 回数切れで `failed` になった vad ジョブを残したまま Chunk が進む |
 | 読めなかった Chunk の missing | `handlers._recover_unreadable_chunk`（`handle_vad`・`handle_transcribe` の共通）が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば missing を書かずに `InvalidAudioError` を投げる。現行なら同じロックの下で保存済みファイルを確かめ直し（`_recheck_stored_pcm`）、修復済みならその音声で続け、打ち切りなら missing にせず TIMEOUT。`handle_transcribe` は Overlap に使う前の Chunk が読めなくても Overlap なしで続け、どちらの Chunk も missing にしない | 失効した旧ワーカーが、再 PUT で修復済み・再試行中の Chunk を missing にし、再試行しない INVALID_AUDIO で止める。前の Chunk の欠損で、読める今の Chunk まで missing になる |
-| 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。確かめ直しの枠が無いときは回数を使う）。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す（投げ直すのは上限の前に失敗で終わったときだけ。終わったかどうかは上限の時点で決め、その時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT）。STT の前の Chunk の打ち切りは Overlap なしで続ける | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
+| 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。確かめ直しの枠が無いときは回数を使う）。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す（投げ直すのは上限の前に失敗で終わったときだけ。終わったかどうかは上限の時点で決め、その時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT）。STT の前の Chunk の打ち切り・枠が無いとき（`ReadSlotBusyError`）は Overlap なしで続ける（待たない） | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
 | lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
@@ -3248,7 +3250,7 @@ class FasterWhisperProvider(STTProvider):
 
 ## 16.4 Overlap `stt/overlap.py`
 
-基本設計 §10.3。前 Chunk 末尾 3 秒（`overlap_ms`）を連結し、結果のうち実際に付けた長さ（`prefix_ms`。前 Chunk が短ければその長さ、前 Chunk が無い・読めない・打ち切ったときは 0）に完全に収まるセグメント（`end_ms <= prefix_ms`）を捨て、残りを `chunk_start_ms - prefix_ms` だけずらして絶対時刻に補正する。`prefix_ms` が 0 なら、捨てるのは長さ 0 で時刻 0 に終わるセグメントだけで、時刻もずらさない。
+基本設計 §10.3。前 Chunk 末尾 3 秒（`overlap_ms`）を連結し、結果のうち実際に付けた長さ（`prefix_ms`。前 Chunk が短ければその長さ、前 Chunk が無い・読めない・打ち切った・読み取りの枠が無かったときは 0）に完全に収まるセグメント（`end_ms <= prefix_ms`）を捨て、残りを `chunk_start_ms - prefix_ms` だけずらして絶対時刻に補正する。`prefix_ms` が 0 なら、捨てるのは長さ 0 で時刻 0 に終わるセグメントだけで、時刻もずらさない。
 
 ```python
 # minutes_local/stt/overlap.py
@@ -4638,7 +4640,7 @@ _recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
 # 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
 # 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）。Runner の本数は config.MAX_CONCURRENT_STT_LIMIT（4）までに
 # 抑えてあり（settings テーブルの範囲外の値は with_overrides が捨てる）、この枠より小さい。枠が尽きるのは止まった読み取りが溜まったときだけ
-# （そのときのジョブは読み取りを始めずに ReadSlotBusyError で、回数を使わずに待つ）
+# （そのときのジョブは読み取りを始めずに ReadSlotBusyError で、回数を使わずに待つ。STT が Overlap に使う前の Chunk の読み取りは待たずに Overlap なしで続ける）
 CHUNK_READ_TIMEOUT_S = 30.0
 CHUNK_READ_MAX_WORKERS = 8
 _read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
@@ -4753,6 +4755,7 @@ async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
     確かめ直しの _recheck_stored_pcm の枠が無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。
+    ただし handle_transcribe が Overlap に使う前の Chunk の読み取りは、打ち切りと同じく呼び出し側が捕まえて Overlap なしで続ける（再試行しない）。
     fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
     slots = _read_slots   # 返す先を取った時点のものに固定する
@@ -4853,7 +4856,7 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         try:
             prev_pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, prev_chunk.local_path, prev_chunk.sha256),
                                             prev_chunk.id)
-        except (InvalidWavError, OSError, JobTimeoutError) as e:   # 打ち切りでも Overlap なしで続ける
+        except (InvalidWavError, OSError, JobTimeoutError) as e:   # 打ち切り・枠が無いとき（ReadSlotBusyError）も Overlap なしで続ける（待たない）
             log.warning("overlap skipped: previous chunk %s unreadable: %s", prev.id, e)
 
     th = ctx.settings.thresholds
@@ -7721,7 +7724,7 @@ from minutes_local.db.models import Job
 from minutes_local.hw.tiers import SttCandidate
 from minutes_local.jobs import handlers, sweeper
 from minutes_local.jobs.context import AppContext
-from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, decide, InvalidAudioError, ModelMissingError, normalize_exception
+from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, ReadSlotBusyError, decide, InvalidAudioError, ModelMissingError, normalize_exception
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.stt.fake_provider import FakeSTTProvider
@@ -8908,6 +8911,40 @@ async def test_transcribe_with_unreadable_previous_chunk_runs_without_overlap(cl
         after = repo.get_chunk(conn, second.id)
     assert after is not None and after.save_status != "missing" and after.stt_status == "completed"
     assert prev_after is not None and prev_after.save_status == first.save_status
+    assert len(stt_provider.calls[-1].pcm) == len(sine_pcm(30))
+
+
+async def test_transcribe_runs_without_overlap_when_no_read_slot_for_previous_chunk(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                    stt_provider: FakeSTTProvider,
+                                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overlap に使う前の Chunk の読み取りの枠が無ければ（ReadSlotBusyError）、待たずに Overlap なしで STT する（5 分後の再試行にしない）。"""
+    # Arrange: 2 Chunk の VAD を済ませ、seq 1 の transcribe ジョブを lease する。前の Chunk の読み取りだけ枠が無い
+    await _seed(client, 2)
+    async with ctx.db.write() as conn:
+        vads = [repo.lease_job(conn, "w-1", ["vad_chunk"], now_ms()) for _ in range(2)]
+    for vad in vads:
+        assert vad is not None
+        await handlers.handle_vad(ctx, vad)
+    async with ctx.db.write() as conn:
+        leased = [repo.lease_job(conn, "w-1", ["transcribe_chunk"], now_ms()) for _ in range(2)]
+        first = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+        second = repo.get_chunk_by_key(conn, "m-1", "mic", 1)
+    assert first is not None and second is not None
+    job = next(j for j in leased if j is not None and j.chunk_id == second.id)
+    prev_id = first.id
+    real_read = handlers._read_off_loop
+
+    async def busy_for_previous(fn: Any, what: str, *args: Any) -> bytes:
+        if what == prev_id:
+            raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
+        return await real_read(fn, what, *args)
+    monkeypatch.setattr(handlers, "_read_off_loop", busy_for_previous)
+    # Act
+    await handlers.handle_transcribe(ctx, job)
+    # Assert: seq 1 は完了し、STT への入力は seq 1 の音声だけ
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, second.id)
+    assert after is not None and after.stt_status == "completed"
     assert len(stt_provider.calls[-1].pcm) == len(sine_pcm(30))
 
 
