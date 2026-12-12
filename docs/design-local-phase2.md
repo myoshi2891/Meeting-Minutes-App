@@ -509,7 +509,9 @@ CREATE INDEX IF NOT EXISTS idx_segments_merged ON transcript_segments(meeting_id
 
 -- 完了済みの Chunk を撮り直した結果の置き場（§9.2 の表「結果の書き込み」）。次の merge_transcript が transcript_version を
 -- 上げるのと同じトランザクションで transcript_segments と入れ替える。0 件の結果も入れ替えるので、Chunk ごとの印と行を分ける。
--- STT 再実行（§10.5）のやり直しの結果も、前の行（merge を通った行）がある Chunk はここに置く。VAD が無音にした Chunk は行の無い印（空の入れ替え）
+-- STT 再実行（§10.5・§12.7）のやり直しの結果も、前の行（merge を通った行）があるか、会議に実行中の merge がある Chunk はここに置く。
+-- VAD が無音にした Chunk は、merge を通った行（repo.has_merged_segments）があるときだけ行の無い印（空の入れ替え）を置き、次の merge で前の行を消す。
+-- merge を通った行が無ければ置かない（公開中の版に載る行が無い。§12.7）
 CREATE TABLE IF NOT EXISTS segment_replacements (
   chunk_id            TEXT PRIMARY KEY REFERENCES audio_chunks(id) ON DELETE CASCADE,
   meeting_id          TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
