@@ -3360,6 +3360,7 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -3388,15 +3389,23 @@ def generate_self_signed(cert_path: Path, key_path: Path, hostnames: list[str], 
         .sign(key, hashes.SHA256())
     )
     cert_path.parent.mkdir(parents=True, exist_ok=True)
-    # 鍵は作成の時点から 0600 にする（write_bytes の後で chmod すると、その間だけ umask どおりの権限で他者が読める。確認項目書 TL-03）。
-    # 既にある鍵の権限が緩かった場合も、内容を書く前に締める。Windows の Python 3.12 以前には fchmod がないのでパスで行う（rotate_token と同じ）
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        else:
-            os.chmod(key_path, 0o600)
-        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    # 鍵は同じディレクトリの新しい一時ファイル（tempfile.mkstemp。O_CREAT | O_EXCL で、作成の時点から 0600）に書き、書き終えてから
+    # 鍵のパスへ置き換える（os.replace。同じディレクトリなので原子的）。作成の時点から 0600 にするのは確認項目書 TL-03（書いた後で chmod すると、
+    # その間だけ umask どおりの権限で他者が読める）。既にある鍵をその場で切り詰めて書き直すと、書き込みの途中で失敗した・落ちたときに
+    # 前の鍵も失い、権限が緩かった間に開かれたファイル記述子や別のハードリンクからは新しい鍵が読める（後から締めても、開いた記述子は読める）。
+    # 置き換えれば前の鍵の権限は引き継がない。失敗したら一時ファイルを消して投げ直す（前の鍵は残る）
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    fd, part_name = tempfile.mkstemp(prefix=f".{key_path.name}.", suffix=".part", dir=key_path.parent)
+    part = Path(part_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(pem)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, key_path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
@@ -5342,7 +5351,7 @@ Phase 2 §22 からの変更点。
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
-| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は作成の時点から 0600 で、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
+| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。失敗しても前の鍵が残る）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
 | `user add <name>` | DB を開く前に、データディレクトリを作成の瞬間から 0700 にし、既にあれば締める（serve より先に実行しても。確認項目書 AU-02。`user remove`・`user list` も同じ経路）。同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
 | `user remove <id>` | 利用者を削除する。トークンは次の要求から通らない。会議と録音は消さない。最後の 1 人のときは、再起動で単一利用者に戻ることを表示する。該当なしは終了コード 1 |
 
@@ -9349,9 +9358,11 @@ async def test_rebuild_tolerates_snapshot_that_is_not_an_object(client3: httpx.A
 # tests/test_users_lan.py
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -9448,7 +9459,7 @@ def test_generate_self_signed_certificate(tmp_path: Path) -> None:
 
 def test_generate_self_signed_creates_key_owner_only_from_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """鍵を書いた後に締めるだけでは、その間は umask どおりの権限で読める（確認項目書 TL-03・AU-02 の作成時の権限）。"""
-    # Arrange: 既にある鍵の権限は緩い。鍵のパスへの os.open の引数を記録する
+    # Arrange: 既にある鍵の権限は緩い。鍵のディレクトリの中の os.open（鍵を書く一時ファイル）の引数を記録する
     cert, key = tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem"
     key.parent.mkdir()
     key.write_bytes(b"old")
@@ -9457,19 +9468,55 @@ def test_generate_self_signed_creates_key_owner_only_from_creation(tmp_path: Pat
     real_open = os.open
 
     def recording_open(file: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-        if Path(file) == key:
+        if Path(file).parent == key.parent:
             opened.append((flags, mode))
         return real_open(file, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", recording_open)
     # Act
     generate_self_signed(cert, key, ["minutes.local"])
-    # Assert: 作成の時点から 0600 で開き、既にあった鍵も締め直して書き換える
+    # Assert: 新しいファイルを作成の時点から 0600 で作り（既にあるファイルは開かない）、既にあった鍵を置き換える
     assert opened
-    assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in opened)
+    assert all(flags & os.O_CREAT and flags & os.O_EXCL and mode == 0o600 for flags, mode in opened)
     if not sys.platform.startswith("win"):   # Windows の st_mode は ACL を表さない（データディレクトリの ACL で守る）
         assert key.stat().st_mode & 0o777 == 0o600
     assert key.read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
+
+
+def test_generate_self_signed_keeps_old_key_when_writing_new_key_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """鍵の書き込みが途中で失敗しても（ディスクの空きが無いなど）、前の鍵を消さず、書きかけのファイルも残さない。"""
+    # Arrange: 既にある鍵。鍵の書き込みは ENOSPC で失敗する（開いたファイルは閉じる）
+    cert, key = tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem"
+    key.parent.mkdir()
+    key.write_bytes(b"old key")
+    real_fdopen = os.fdopen
+
+    class FailingWriter:
+        def __init__(self, f: Any) -> None:
+            self._f = f
+
+        def __enter__(self) -> FailingWriter:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._f.close()
+
+        def fileno(self) -> int:
+            return int(self._f.fileno())
+
+        def flush(self) -> None:
+            self._f.flush()
+
+        def write(self, _data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *args, **kwargs: FailingWriter(real_fdopen(fd, *args, **kwargs)))
+    # Act
+    with pytest.raises(OSError):
+        generate_self_signed(cert, key, ["minutes.local"])
+    # Assert: 前の鍵がそのまま残り、一時ファイルも残らない
+    assert key.read_bytes() == b"old key"
+    assert sorted(p.name for p in key.parent.iterdir()) == ["key.pem"]
 
 
 def _record_created_dir_modes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:
@@ -9678,7 +9725,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | CLI：同名の利用者の拒否と削除、serve の動作中は `doctor --rebuild` を断る | `test_user_cli_rejects_duplicate_name_and_removes_user`、`test_doctor_rebuild_refuses_while_server_is_running` |
-| CLI：serve より先の `doctor --init-tls`・`user add` も、データディレクトリを作成の瞬間から 0700 にし、既にあれば鍵を作る・DB を開く前に締める。鍵は作成の時点から 0600（§19 `generate_self_signed`・§22 `_cmd_doctor`・`_cmd_user`） | `test_generate_self_signed_creates_key_owner_only_from_creation`、`test_cli_before_serve_creates_data_dir_owner_only`、`test_cli_before_serve_tightens_existing_data_dir_first` |
+| CLI：serve より先の `doctor --init-tls`・`user add` も、データディレクトリを作成の瞬間から 0700 にし、既にあれば鍵を作る・DB を開く前に締める。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換える（その場で書き直すと、書き込みの失敗で前の鍵を失い、緩かった間に開かれた記述子から新しい鍵が読める。§19 `generate_self_signed`・§22 `_cmd_doctor`・`_cmd_user`） | `test_generate_self_signed_creates_key_owner_only_from_creation`、`test_generate_self_signed_keeps_old_key_when_writing_new_key_fails`、`test_cli_before_serve_creates_data_dir_owner_only`、`test_cli_before_serve_tightens_existing_data_dir_first` |
 | マイグレーション 009〜012 | `test_apply_phase3_moves_files_and_extends_job_types`、`test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id` |
 | Phase 2 の回帰 | Phase 2 §23 のテストの全件（`test_phase1_contract.py` は物理パスのみ更新。`test_phase1_server_compat.py` は `recording_dir()` 経由なので無変更） |
 
