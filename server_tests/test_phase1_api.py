@@ -1,9 +1,13 @@
 import base64
 import hashlib
 import json
+import os
 import struct
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from minutes_local.phase1 import create_app, start_server_state
@@ -284,3 +288,57 @@ def test_existing_database_gets_nullable_stop_columns_without_changing_recording
         assert tuple(row) == (None, None)
         assert db.execute("SELECT COUNT(*) FROM audio_chunks").fetchone()[0] == 1
     assert (tmp_path / "recordings/m-1/mic/000000.wav").read_bytes() == before
+
+
+def record_created_dir_modes(monkeypatch):
+    """実際に作れた os.mkdir の mode だけを記録する。
+
+    Path.mkdir(exist_ok=True) は既にあるディレクトリにも os.mkdir(path, 0o777) を呼んで FileExistsError を捨てるので、
+    全呼び出しを記録すると作成と関係ない 0o777 が残る。
+    """
+    created = {}
+    real_mkdir = os.mkdir
+
+    def recording_mkdir(path, mode=0o777, *args, **kwargs):
+        real_mkdir(path, mode, *args, **kwargs)
+        created[Path(path)] = mode
+
+    monkeypatch.setattr(os, "mkdir", recording_mkdir)
+    return created
+
+
+def test_start_server_state_creates_data_dir_and_token_owner_only_from_creation(tmp_path, monkeypatch):
+    # Arrange: まだ無いデータディレクトリ。作成時の mode と token を開いた引数を記録する
+    #（作成後の chmod で締めるだけでは、その間は umask どおりの権限で他の利用者から開ける。確認項目書 AU-02）
+    data_dir = (tmp_path / "data").resolve()
+    created = record_created_dir_modes(monkeypatch)
+    opened = []
+    real_open = os.open
+
+    def recording_open(path, flags, mode=0o777, *args, **kwargs):
+        opened.append((Path(path), flags, mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    # Act
+    start_server_state(data_dir, token="token")
+    # Assert
+    assert created[data_dir] == 0o700
+    token_opens = [(flags, mode) for path, flags, mode in opened if path == data_dir / "token"]
+    assert token_opens
+    assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in token_opens)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows の st_mode は ACL を表さない")
+def test_start_server_state_tightens_loose_existing_permissions(tmp_path):
+    # Arrange: 既存のデータディレクトリと token の権限が緩い
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    data_dir.chmod(0o755)
+    (data_dir / "token").write_text("old")
+    (data_dir / "token").chmod(0o644)
+    # Act
+    start_server_state(data_dir, token="token")
+    # Assert: 作成時の mode が効かない既存のものも締め直す
+    assert data_dir.stat().st_mode & 0o777 == 0o700
+    assert (data_dir / "token").stat().st_mode & 0o777 == 0o600

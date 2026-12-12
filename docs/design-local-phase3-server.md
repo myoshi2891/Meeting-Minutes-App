@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（37 ファイル。うち 14 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 の 131 件と本書の 62 件（計 20 ファイル 193 件）が Fake Provider による pytest で全件通過することを確認している（2026-11-13、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 347 個。うち Phase 2 から引き継ぐ 12 ファイルに 217 個、本書で足す 6 ファイルに 130 個。pytest が展開して集めるのは 462 件）が Fake Provider による pytest で全件通過することを確認している（2026-12-12、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -15,8 +15,8 @@
 
 | 区分 | ファイル | 内容 |
 | --- | --- | --- |
-| 変更禁止 | `api/routes_jobs.py`、`api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
-| 変更（全文再掲） | `pyproject.toml`（§1.1）、`config.py`、`db/models.py`、`jobs/context.py`、`jobs/pipeline.py`、`jobs/runner.py`、`jobs/handlers.py`、`merge/merger.py`、`llm/prompts.py`、`storage/files.py`、`api/app.py`、`api/routes_phase1.py`、`api/routes_meetings.py`、`bootstrap.py`、`__main__.py` | §4〜§22 で全文を示す |
+| 変更禁止 | `api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
+| 変更（全文再掲） | `pyproject.toml`（§1.1）、`config.py`、`db/models.py`、`jobs/context.py`、`jobs/pipeline.py`、`jobs/runner.py`、`jobs/handlers.py`、`merge/merger.py`、`llm/prompts.py`、`storage/files.py`、`api/app.py`、`api/routes_phase1.py`、`api/routes_meetings.py`、`api/routes_jobs.py`、`bootstrap.py`、`__main__.py` | §4〜§22 で全文を示す |
 | 新規 | `db/migrations_phase3.py`、`db/repo_phase3.py`、`jobs/live.py`、`jobs/scheduler.py`、`diarization/*`、`merge/echo.py`、`stt/language.py`、`storage/codec.py`、`storage/backup.py`、`storage/rebuild.py`、`auth/users.py`、`auth/tls.py`、`api/routes_phase3.py` | — |
 
 ## 1.1 依存の追加 `pyproject.toml`（変更）
@@ -97,7 +97,7 @@ testpaths = ["tests"]
 * 実 Provider に渡す音声は、source ごとに Chunk を絶対時刻の位置へ置いて連続させる（`assemble_timeline()`）。話者分離に渡すのは STT が完了した Chunk だけなので、無音で STT を省いた Chunk の区間は無音で埋める。単純に連結すると、省いた Chunk 1 つにつき後ろの話者区間が 30 秒ずつ前へずれ、別の人の発言にラベルが付く
 * 話者分離はサーバーのプロセス内（デーモンスレッド。§21 `_start_diarize_thread`）で走らせる。STT のようなプロセスプールには入れない（1 会議 1 回で、ワーカーにモデルを持たせておく利点がない）。その代わり、メモリ不足で OS に止められるとサーバーごと落ちる。この場合も、lease 切れの回数上限（Phase 2 §14）で `failed` になり、話者分離なしで merge へ進む（落ち続けて会議が止まったままにはならない）。同時に走らせる分離は `MAX_CONCURRENT_DIARIZE`（1）本までに絞る（`AppContext.diarize_slots`。§7）。1 本分のピーク（全 Chunk の PCM とモデル。§3 の表）しか見積もっておらず、2 本分が載ることは確かめていないため。上げるのは §24 の実機確認で最大メモリを測ってから。`requeue_running_job` で `pending` に戻した分離の次の試行も、旧い試行のスレッド（スレッドは止められない）が抜けて枠を返すまで分離を始めない。分離を待つハンドラがキャンセルされたときも、枠はスレッドが抜けるまで返さない（§21 `handle_diarize` の `_release_when_done`）。キャンセルの後は待つ時間の上限（下記）は掛からず、スレッドを見放しにも数えない（走っているだけのスレッドを STT と要約の排他から外さない）。キャンセルの元はサーバーの終了（§21 `main` の終了処理）だけで、その後プロセスが終わってデーモンスレッドも止まるので、枠を持ったまま次の分離を待たせ続けることはない。分離を待つ間も Runner の heartbeat が lease を延ばすので、生きたまま固まった分離は lease 切れでは見つからない。待つ時間に上限（source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数、下限 600 秒。`Thresholds.diarize_timeout_*`）を設け、超えたらスレッドを見放す：ジョブは再試行せず `failed`（`TIMEOUT`）にして話者分離なしで merge へ進み、枠はスレッドが抜けるまで持つ（次の分離は始めない）。見放したスレッドは STT と要約の排他では数えない（`AppContext.diarize_abandoned`。固まったまま STT・要約まで止め続けない。VRAM を抱えていれば STT は OOM の扱いに任せる）。スレッドは結果を返せば捨てられて枠を返し、返さなければプロセスの終了で止まる（分離は既定の executor ではなくデーモンスレッドで走らせる。既定の executor のスレッドはインタープリタの終了時に join され、固まっているとサーバーを止められない）。抜けないまま枠が空かなければ、分離はサーバーを再起動するまで始まらない（ログに出す）。その間に来た分離は待たせず、lease してすぐ `failed`（`TIMEOUT`）にし、話者分離なしで merge へ進む（§9 `allowed_types`・§21 `_acquire_diarize_slot`）。
 * mic と system は**別々に**ダイアライズし、ラベルに source 接頭辞を付けない代わりに `meeting_speakers` で `(label → 名前)` を利用者が割り当てる。mic 側は通常 1 話者（利用者本人）だが、会議室のマイクで複数人が話す場合もあるため固定しない
-* ラベルは `S1..Sn`。名前は AI に推定させない（v4.0 §63、Invariant 9）
+* ラベルは `S1..Sn`。名前は AI に推定させない（v4.0 §63、Invariant 9）。`meeting_speakers` にあるラベル（名前を保存したラベル）は、分離の新しい話者に使わない（話者の付いた segments が無くても避けて振り直す。§21 `handle_diarize`）
 * 分離失敗（モデル未配置・OOM 上限到達・プロセスごと落ちる失敗の繰り返し）は `merge` を止めない。`speaker_id=NULL` のまま続行し、UI に「話者分離なし」を表示
 * エコー（system の音声を mic が拾う）は、mic/system 間で時間重なり ≥ 0.5 かつ正規化テキスト類似度 ≥ 0.8 のとき mic 側を `merge_reason='echo_of:<system_id>'` で除外する。話者埋め込みの類似は使わない（Provider 依存を避ける。Phase 2 基本設計 §21 からの変更）
 
@@ -114,8 +114,8 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 確定事項：
 
 * `LanguageDetector` 抽象（`detect(pcm) -> (language, probability)`）。faster-whisper の `detect_language` を使う実 Provider + Fake
-* `settings.language == "auto"` のとき Chunk ごとに判定。確信度 < 0.6（設定値）なら会議の主言語（`meetings.language_ratio_json` の最大）にフォールバック、主言語未確定なら `ja`
-* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごとに更新
+* `settings.language == "auto"` のとき Chunk ごとに判定。確信度 < 0.6（設定値）なら会議の主言語（`meetings.language_ratio_json` の最大）にフォールバック、主言語未確定なら `ja`。主言語は音声の読み取り・判定を待った後に比率を読み直して決める（読む前の会議の行は、その間に完了した Chunk の比率を見ない）
+* `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごと（やり直しの STT に失敗して `failed` にしたとき、その Chunk を再試行で `queued` に戻したときも）に更新。数えるのは次の merge が公開する行で、merge が除いた行（`dup_of`・`echo_of`）は数えず、撮り直し・STT の再実行の入れ替え待ちは `staged_segments` の行で数え、再実行でやり直しを待つ Chunk の前の行（merge 済み）は数えない（公開中の行は消さずに残す。§8 `request_rerun_stt`。やり直しの STT に失敗した Chunk は、除外すると前の行のまま merge するので数える）。再実行は比率を空に戻し、確信度の低い Chunk は、やり直しの結果の主言語にフォールバックする（前の実行の主言語に戻らない）
 * 要約の言語：主言語比率 ≥ 0.6 なら主言語で system prompt を選ぶ。混在（< 0.6）なら `settings.summary_language`（既定 `ja`）に従い、プロンプトに「他言語の発言は原文のまま引用する」注記を加える
 * Merger の類似度は既に言語別（文字 / 単語）。エコー検出も同じ関数を使う
 * 実測項目：短い Chunk（部分 Chunk）での判定精度、混在 Chunk の認識品質
@@ -127,8 +127,9 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * ブラウザ側 WAV 生成は変えない。`compress_chunk` ジョブ（`priority=400`、最低優先）が `completed` から `compress_after_days`（既定 7 日）経過した会議の Chunk を FLAC 化する
 * `AudioCodec` 抽象（`encode` / `decode`）。実 Provider は `soundfile`（libsndfile、extras）。Fake は「マジック + 無圧縮 PCM」の自前コンテナで、検証ロジック（復元一致・不一致時の保持）をテストする
 * 圧縮の原子性：メモリ上で符号化 → 復元して `build_wav(pcm)` の sha256 が `audio_chunks.sha256`（WAV 値、不変）と一致することを確かめる → `write_atomic` で `.flac` を書く → `local_path` / `codec='flac'` / `sha256_flac` 更新 → WAV 削除。不一致は `.flac` を書かずに `INVALID_AUDIO`（non-retryable）。WAV は残る
-* 圧縮と他の処理の競合：(a) 切り替えの更新は lease の現行の所有者だけが行い、Chunk の `local_path` / `sha256` が読んだ時のままであることも確かめる。STT の再実行（ジョブを行ごと消す）や再 PUT の修復（WAV に書き戻す）が先に起きていたら、WAV のまま残して作った `.flac` を消す。圧縮ファイルは試行ごとに別の一時ファイル（`*.staging`）に書き、lease の確認と同じ書き込みロックの下で最終パスへ置き換える。後始末で消すのはその試行の一時ファイルだけなので、lease を失った旧い試行が、別の試行の確定した圧縮ファイルを上書き・削除することはない。(b) 音声を読む側（VAD・STT・話者分離）は、読み取りに失敗したら Chunk の行を読み直し、パスが変わっていれば新しいパスから読む（`read_chunk_pcm()`。存在確認の後に消えて OSError になった場合も同じ）。読み直さないと、置き換わった直後の読み取りが「ファイルなし」になり、正常な Chunk を `missing` にしてしまう。(c) WAV を消すのは、更新のコミットの後の通常の経路も、コミット後・WAV の削除前に落ちた回のやり直しのジョブも、書き込みロックの下で lease が現行で、Chunk がまだ圧縮済み（通常の経路は切り替えた先のパス、やり直しは読んだときと同じパス）のときだけ（`_unlink_wav_if_still_compressed`）。コミットの後・読んだ後に再 PUT の修復が WAV に書き戻していれば、その WAV が正なので残す
+* 圧縮と他の処理の競合：(a) 切り替えの更新は lease の現行の所有者だけが行い、Chunk の `local_path` / `sha256` が読んだ時のままであることも確かめる。STT の再実行（ジョブを行ごと消す）や再 PUT の修復（WAV に書き戻す）が先に起きていたら、WAV のまま残して作った `.flac` を消す。圧縮ファイルは試行ごとに別の一時ファイル（`*.staging`）に書き、lease の確認と同じ書き込みロックの下で最終パスへ置き換える。後始末で消すのはその試行の一時ファイルだけなので、lease を失った旧い試行が、別の試行の確定した圧縮ファイルを上書き・削除することはない。(b) 音声を読む側（VAD・STT・話者分離）は、読み取りに失敗したら Chunk の行を読み直し、パスが変わっていれば新しいパスから読む（`read_chunk_pcm()`。存在確認の後に消えて OSError になった場合も同じ）。読み直さないと、置き換わった直後の読み取りが「ファイルなし」になり、正常な Chunk を `missing` にしてしまう。VAD・STT・圧縮の読み取りはイベントループの外のデーモンのスレッドで行い、上限で打ち切る（§21 `_read_off_loop`。話者分離は分離のスレッドの中で読む）。どちらのスレッドでも、行の読み直しはイベントループと共有の接続（`ctx.db.read()` の `_read_conn`）を使わず、そのスレッドで開いて閉じる専用の接続で行う（`_lookup_chunk_isolated`）。共有の接続の上で止まると、ループ側の読み取り（API・SSE・heartbeat）がその接続を待ってループごと止まり、上限の打ち切りも働かない。(c) WAV を消すのは、更新のコミットの後の通常の経路も、コミット後・WAV の削除前に落ちた回のやり直しのジョブも、書き込みロックの下で lease が現行で、Chunk がまだ圧縮済み（通常の経路は切り替えた先のパス、やり直しは読んだときと同じパス）のときだけ（`_unlink_wav_if_still_compressed`）。コミットの後・読んだ後に再 PUT の修復が WAV に書き戻していれば、その WAV が正なので残す
 * `read_pcm` は拡張子で分岐し、FLAC の場合も WAV sha256 で照合する（`sha256` 列の意味を変えない）
+* 圧縮の WAV の読み取りは、VAD・STT と同じくイベントループの外で打ち切るが、枠は確定のジョブ（VAD・STT）と分ける（`COMPRESS_READ_MAX_WORKERS`。§21 `_read_off_loop`）。古いファイルだけが止まる記憶装置で、圧縮の止まった読み取りが録ったばかりの会議の読み取りの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`）で行う。Live は失敗しても後続に影響しない（確定の STT が後から救う）ので、止まった Live の読み取り（試行ごとに 1 つずつ枠を占める）が、確定の VAD・STT の読み取りの枠を埋めない
 * バックアップ：`VACUUM INTO {dataDir}/backups/minutes-{世代番号}-{epoch ms}.sqlite`。**直近のバックアップから 24 時間たっていたら作る**（起動時と 1 時間ごとに判定。基準はファイル名の時刻で、プロセスの起動からの経過ではない）。世代数 `backup_generations`（既定 7）。起動のたびに作ると、短時間に再起動を 7 回くり返しただけで古い世代がすべて押し出される。使うたびにサーバーを起動する使い方でも 1 日 1 世代になる。世代管理・復元元の選択・期日の判定の「新しい順」は名前の時刻ではなく世代番号（既存の最大 + 1、ファイル名に残る）で決める。時刻で並べると、時計が戻った後に作った世代が前の世代より古い扱いになり、時計が追いつくと元の順に戻って、どちらでも新しい世代を消す・古い世代から復元する。最新の世代の時刻が現在より未来なら（作った後に時計が戻った）期日として作る（戻った後に作った世代は番号が最大なので、作った直後に消さず、毎周作り直さない）。`completed` 遷移ごとのバックアップは行わない（DB 全体の複製なので会議 1 件ごとには重く、世代もその分早く回る。判定は 1 時間ごとなので、バックアップの間隔は 24 時間を超えて最長でほぼ 25 時間になり、作成が失敗すれば次の成功までさらに延びる。その間の要約とノートは失われうる。録音と transcript は録音ファイルから作り直せる）
 * バックアップは `.part` に書いてから名前を付け替える。書きかけ・失敗したファイルは正規の名前では残らず、復元元にも世代管理の対象にもならない
 * 起動時 `PRAGMA integrity_check`。`ok` 以外なら、壊れたファイルを `minutes.sqlite.corrupt-{epoch}` に退避し、**検査に通る最も新しいバックアップ**を復元して開く（最新が壊れている・このアプリのスキーマ（`schema_version`）を持たなければ 1 つ古いものへ下がる）。使えるバックアップが 1 つもなければ**空の DB で起動する**（起動を止めない。サーバーが動いていなければブラウザは Chunk を送れない）
@@ -418,15 +419,23 @@ from pathlib import Path
 from typing import Any
 
 
+def _default_data_dir_base() -> str | None:
+    """default_data_dir の元にする環境変数の値（Path にする前の文字列）。macOS・未設定・空なら None。"""
+    if sys.platform == "darwin":
+        return None
+    return os.environ.get("LOCALAPPDATA" if sys.platform.startswith("win") else "XDG_DATA_HOME") or None
+
+
 def default_data_dir() -> Path:
     """OS 別の利用者データディレクトリ（Phase 1 §13）。クラウド同期対象になりやすい場所は避ける。"""
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "minutes-local"
+    base = _default_data_dir_base()
+    if base:
+        return Path(base) / "minutes-local"
     if sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA")
-        return Path(base) / "minutes-local" if base else Path.home() / "minutes-local"
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return Path(xdg) / "minutes-local" if xdg else Path.home() / ".local" / "share" / "minutes-local"
+        return Path.home() / "minutes-local"
+    return Path.home() / ".local" / "share" / "minutes-local"
 
 
 @dataclass(frozen=True)
@@ -459,6 +468,13 @@ class Thresholds:
     echo_text_similarity: float = 0.8
     live_degraded_after_s: int = 90
     live_stopped_after_s: int = 300
+
+
+# Runner の本数（max_concurrent_stt）の上限。音声の読み取りの枠（jobs.handlers.CHUNK_READ_MAX_WORKERS = 8）より小さくする。
+# 普段同時に読むのは Runner の数までなので、全 Runner が読んでいても、止まった読み取りが占める分の枠が残る。
+# 既定の選定（hw.tiers.max_concurrent_stt）は 2 まで。settings テーブルの 1〜上限の外の値は with_overrides が捨てる。
+# Live STT の読み取りの枠（jobs.handlers.LIVE_READ_MAX_WORKERS）はこの値と同じ（全 Runner が Live を読んでも枠不足にしない）
+MAX_CONCURRENT_STT_LIMIT = 4
 
 
 @dataclass(frozen=True)
@@ -516,7 +532,7 @@ class Settings:
         return self.data_dir / "tls" / "key.pem"
 
     def with_overrides(self, values: dict[str, Any]) -> "Settings":
-        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないものは捨てる。"""
+        """settings テーブルの値で上書きする。未知キーは無視し、型が合わないもの・範囲外か真偽値の max_concurrent_stt は捨てる。"""
         allowed = {
             "language": str, "stt_model": (str, type(None)), "llm_model": (str, type(None)),
             "max_concurrent_stt": (int, type(None)), "live_stt_enabled": bool,
@@ -527,23 +543,32 @@ class Settings:
         for key, expected in allowed.items():
             if key in values and isinstance(values[key], expected) and not (expected is float and isinstance(values[key], bool)):
                 kwargs[key] = values[key]
+        # 範囲外の Runner の本数は捨てる（MAX_CONCURRENT_STT_LIMIT。0・負は Runner が無くなり、上限超えは読み取りの枠を使い切る）。
+        # bool は int の派生型で上の isinstance を通るので、範囲を見る前に捨てる（True を 1 本として受け付けない）
+        concurrent = kwargs.get("max_concurrent_stt")
+        if isinstance(concurrent, bool) or (isinstance(concurrent, int) and not 1 <= concurrent <= MAX_CONCURRENT_STT_LIMIT):
+            del kwargs["max_concurrent_stt"]
         return replace(self, **kwargs)
 
 
 # ネットワーク上の場所（UNC パス「\\host\share」「//host/share」・拡張長の「\\?\UNC\…」、URL「scheme://」）。
-# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く
+# 拡張長・デバイスの名前空間のローカルのドライブ（「\\?\C:\…」「\\.\C:\…」）は除く。
+# URL の scheme は 2 文字以上に限る（1 文字にすると Windows のドライブ文字の「C://minutes」を URL とみなして拒否する。1 文字の scheme は登録されていない）
 _NETWORK_DATA_DIR = re.compile(r"^(?:[\\/]{2}(?![?.][\\/][A-Za-z]:)|[A-Za-z][A-Za-z0-9+.-]+://)")
 
 
 class NetworkDataDirError(ValueError):
-    """MINUTES_DATA_DIR がネットワーク上の場所を指している。"""
+    """データディレクトリ（MINUTES_DATA_DIR、無ければ既定）がネットワーク上の場所を指している。"""
 
 
 def settings_from_env(base: Settings | None = None) -> Settings:
-    """環境変数で上書きする。MINUTES_DATA_DIR がネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
+    """環境変数で上書きする。使うデータディレクトリがネットワーク上の場所なら NetworkDataDirError（どのコマンドも起動しない）。
 
     データディレクトリを作る・開く（mkdir・SQLite）と、Windows の ACL の設定（build_context の restrict_to_current_user が
     icacls に渡す）が、UNC パスなら SMB で外へ接続する（設計書 §4.4 Zero External Data Egress）。build_context より前のここで拒否する。
+    MINUTES_DATA_DIR が無いときの既定（default_data_dir。Windows の LOCALAPPDATA・XDG_DATA_HOME から作る）も同じく確かめる
+    （リダイレクトされたプロファイルなどで UNC パスになる）。MINUTES_DATA_DIR も既定の元の環境変数も Path にする前の文字列で確かめる
+    （POSIX の Path は「smb://host」の「//」を 1 つに縮め、URL の形を見分けられなくなる）。
     ネットワークドライブに割り当てたドライブ文字（「Z:\」）は文字列から見分けられないので対象外
     """
     s = base or Settings()
@@ -554,6 +579,12 @@ def settings_from_env(base: Settings | None = None) -> Settings:
         if _NETWORK_DATA_DIR.match(data_dir):
             raise NetworkDataDirError(f"MINUTES_DATA_DIR must be a local path, not a network location: {data_dir!r}")
         kwargs["data_dir"] = Path(data_dir)
+    else:
+        # 既定のままなら、元の環境変数を Path にする前の文字列でも確かめる（XDG_DATA_HOME=smb://host/share は Path で smb:/host/… になる）
+        raw = _default_data_dir_base() if s.data_dir == default_data_dir() else None
+        shown = raw if raw is not None and _NETWORK_DATA_DIR.match(raw) else str(s.data_dir)
+        if _NETWORK_DATA_DIR.match(shown):
+            raise NetworkDataDirError(f"the default data directory must be a local path, not a network location: {shown!r}. Set MINUTES_DATA_DIR to a local path")
     if port and port.isdigit():
         kwargs["port"] = int(port)
     web_dir = os.environ.get("MINUTES_WEB_DIR")
@@ -820,10 +851,29 @@ def staged_segments_of_meeting(conn: sqlite3.Connection, meeting_id: str) -> lis
 # ---- 言語 ----
 
 def language_ratio(conn: sqlite3.Connection, meeting_id: str) -> dict[str, float]:
-    """セグメントの時間加重比率。"""
+    """セグメントの時間加重比率（§2.3）。次の merge が公開する行で数える。
+
+    撮り直しの入れ替え待ち（segment_replacements）がある Chunk は、公開中の行ではなく staged_segments の行を数える（空の入れ替えは 0）。
+    やり直しを待っている Chunk（pipeline.BLOCKING_STT）の merge を通った行は、STT の再実行（pipeline.request_rerun_stt）が残した
+    前の実行の結果なので数えない。公開中の行は閲覧用に残したまま、比率だけをやり直しの結果で作る。transcript_segments だけで
+    数えると、再実行の最初の Chunk の完了が前の実行の比率に戻し（やり直しの結果は staged にある）、以後の確信度の低い Chunk が
+    前の実行の主言語にフォールバックする。merge を通っていない行（Live の結果・初めての完了）は従来どおり数える。
+    やり直しの STT に失敗した Chunk（failed）は待っていないので前の行を数える（除外（exclude-failed）すると前の行のまま merge する）。
+    merge が除いた行（dup_of・echo_of。どの版にも載らない）は数えない。数えると、重なった Chunk の重複とエコーの言語を二重に数える。
+    数えるのは merge を通っていない行（merge_reason が NULL）と、merge が残した行（'kept'）だけ。
+    merge の後（入れ替え待ちが無く、全 Chunk が終わっている）は公開中の行の比率と同じ
+    """
     rows = conn.execute(
-        "SELECT language, SUM(end_ms - start_ms) AS d FROM transcript_segments WHERE meeting_id = ? AND language IS NOT NULL GROUP BY language",
-        (meeting_id,),
+        "SELECT language, SUM(end_ms - start_ms) AS d FROM ("
+        " SELECT language, start_ms, end_ms FROM staged_segments WHERE meeting_id = ?"
+        " UNION ALL"
+        " SELECT s.language, s.start_ms, s.end_ms FROM transcript_segments s JOIN audio_chunks c ON c.id = s.chunk_id"
+        " WHERE s.meeting_id = ?"
+        " AND NOT EXISTS (SELECT 1 FROM segment_replacements r WHERE r.chunk_id = s.chunk_id)"
+        " AND (s.merge_reason IS NULL OR s.merge_reason = 'kept')"   # merge が除いた行（dup_of・echo_of）は公開されない
+        " AND NOT (s.merge_reason IS NOT NULL AND c.stt_status IN ('pending', 'queued', 'processing'))"   # pipeline.BLOCKING_STT
+        ") WHERE language IS NOT NULL GROUP BY language",
+        (meeting_id, meeting_id),
     ).fetchall()
     total = sum(float(r["d"]) for r in rows)
     if total <= 0:
@@ -1077,6 +1127,9 @@ def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: boo
         repo.insert_job(conn, chunk.meeting_id, "transcribe_chunk", chunk_id=chunk.id, model_name=model_name)
     else:
         repo.update_chunk(conn, chunk.id, stt_status="skipped")
+        if repo.has_merged_segments(conn, chunk.id):
+            # STT の再実行で無音になった Chunk の前の行は、空の入れ替えで次の merge が消す。ensure_merge_job より先に置く（Phase 2 §12）
+            repo.stage_replacement(conn, chunk.meeting_id, chunk.id)
     ensure_merge_job(conn, chunk.meeting_id, diarize)
     return True
 
@@ -1110,11 +1163,15 @@ def on_transcribe_failed(conn: sqlite3.Connection, chunk: AudioChunk) -> None:
 
     completed の Chunk は変えない。ハンドラが結果を書いた後、finish_job の前に lease が切れて Sweeper が回数切れで
     回収すると、ここに来る。failed にすると書き込み済みの segments が gap になる（Phase 2 §14）。
+    言語比率は failed にした後で数え直して保存する（handle_transcribe の完了と同じ）。再実行でやり直しを待っていた Chunk の前の行は、
+    failed になると数える行に戻る（repo_phase3.language_ratio）。保存しないと、次の完了か merge まで、残す前の行を除いた比率のままになる。
+    再試行（§20.5 routes_jobs.retry）で queued に戻すと、その行はまた数えない（再試行のトランザクションで保存し直す）
     """
     current = repo.get_chunk(conn, chunk.id)
     if current is not None and current.stt_status == "completed":
         return
     repo.update_chunk(conn, chunk.id, stt_status="failed")
+    repo_phase3.save_language_ratio(conn, chunk.meeting_id, repo_phase3.language_ratio(conn, chunk.meeting_id))
 
 
 def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
@@ -1251,18 +1308,23 @@ def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> Non
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:
-    """STT 再実行：segments を消し、chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
+    """STT 再実行：chunk を pending に戻し、vad からやり直す（基本設計 §10.5）。
 
-    消した segments を引用している要約は書き換えない（Phase 2 基本設計 §12.7「transcript が進んだ後の引用」）。
+    公開中の segments と話者の名前（meeting_speakers）は消さない（Phase 2 §12 request_rerun_stt）。やり直しの結果は staged に置いて
+    merge で入れ替え、前の行の話者を引き継ぐ（§21 handle_transcribe の carried）。分離が有効なら、その後の分離は話者の付いた行を
+    変えず、話者の無い行だけに前のラベルへ合わせて付ける（handle_diarize の作り直しの経路）。利用者が付けた名前はそのまま使える。
+    入れ替えで消えた segments を引用している要約は書き換えない（Phase 2 基本設計 §12.7「transcript が進んだ後の引用」）。
     """
     # ジョブは行ごと消す。実行中のハンドラは lease の検査（行がない）で結果を書けなくなる（§8 lease_is_current）
     conn.execute("DELETE FROM processing_jobs WHERE meeting_id = ?", (meeting_id,))
     # まだ merge されていない撮り直しの結果も捨てる（Phase 2 §12 request_rerun_stt）
     conn.execute("DELETE FROM segment_replacements WHERE meeting_id = ?", (meeting_id,))
+    # merge を通っていない行（Live の結果・merge 前の再実行・merge 待ちの手動 STT の結果）はどの版にも載っていないので捨てる
+    # （Phase 2 §12 request_rerun_stt）。残すと handle_transcribe が Live の結果として再利用し、やり直しにならない（選んだモデルも使わない）
+    conn.execute("DELETE FROM transcript_segments WHERE meeting_id = ? AND merge_reason IS NULL", (meeting_id,))
     for chunk in repo.list_chunks(conn, meeting_id):
-        repo.delete_segments_of_chunk(conn, chunk.id)
         repo.update_chunk(conn, chunk.id, stt_status="pending")
-    conn.execute("DELETE FROM meeting_speakers WHERE meeting_id = ?", (meeting_id,))
+    # 言語比率は空に戻し、やり直しの結果から数え直す（公開中の前の行は数えない。repo_phase3.language_ratio）
     repo.update_meeting(conn, meeting_id, stt_model_used=stt_model, status="transcribing", language_ratio_json=None)
     return on_finalized(conn, meeting_id)
 
@@ -1292,6 +1354,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
@@ -1304,6 +1367,9 @@ log = logging.getLogger(__name__)
 
 Handler = Callable[[AppContext, Job], Awaitable[str | None]]
 """ハンドラは成功時に None（または使用モデル名）を返し、失敗時に JobError を送出する。"""
+
+JobEvent = tuple[str, dict[str, Any]]
+"""流すイベント（会議 ID, イベント）。書き込みトランザクションの中で組み立て、コミットの後に流す（JobRunner._job_events）。"""
 
 HEARTBEAT_INTERVAL_S = 60.0
 LEASE_MS = 300_000
@@ -1421,7 +1487,10 @@ class JobRunner:
                 return  # Sweeper に回収済み
             if job.job_type == "synthesize_minutes":
                 pipeline.on_summary_started(conn, job.meeting_id)
-        self._publish_job(job.id)
+            # 流す行はこのトランザクションの中で読んで確定する（_job_events）。コミットの後に読み直すと、その読み取りの失敗で
+            # ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う
+            processing_events = self._job_events(conn, job.id)
+        self._publish(processing_events)
 
         hb = asyncio.create_task(self._heartbeat(job.id))
         started = time.monotonic()
@@ -1450,16 +1519,21 @@ class JobRunner:
                     # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
                     # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
                     # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
-                    # 消す前に完了を記録した行を控える。消した後の _publish_job は行を引けず、完了のイベントが流れない
+                    # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
                 if ok and job.job_type == "diarize_meeting":
                     followup = pipeline.on_diarize_finished(conn, job.meeting_id)
+                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する（_job_events）
+                events = self._job_events(conn, job.id, removed=removed)
+                if followup is not None:
+                    events += self._job_events(conn, followup)
         except Exception:
             # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
-            # 流すのは読み直した行だけ（このトランザクションはロールバックした）。失敗は隠さず、そのまま送出する
+            # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
+            # 失敗は隠さず、そのまま送出する
             if job.job_type == "synthesize_minutes":
                 try:
                     self._publish_job(job.id)
@@ -1467,9 +1541,7 @@ class JobRunner:
                     log.exception("publishing the committed summary job failed")
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     async def _run_handler(self, handler: Handler, job: Job) -> str | None:
         """ハンドラを実行する。STT は抜けるまで ctx.stt_in_flight に数える（allowed_types が分離を lease しない）。
@@ -1511,7 +1583,7 @@ class JobRunner:
                     self._downgrade_stt(conn, job.meeting_id, job.model_name)
                 if d.next_status == "failed":
                     # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後の _publish_job は行を引けず、失敗のイベントが流れない（完了時と同じ）
+                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
                     failed_row = repo.get_job(conn, job.id)
                     followup = pipeline.on_job_failed(conn, job)
                     if repo.get_job(conn, job.id) is None:
@@ -1520,10 +1592,12 @@ class JobRunner:
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
                 repo.record_metric(conn, f"job_error_{err.error_class.lower()}", 1, meeting_id=job.meeting_id)
+            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する（_job_events）
+            events = self._job_events(conn, job.id, removed=removed)
+            if followup is not None:
+                events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
-        self._publish_job(job.id, removed=removed)
-        if followup is not None:
-            self._publish_job(followup)
+        self._publish(events)
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -1568,19 +1642,39 @@ class JobRunner:
         except asyncio.CancelledError:
             return
 
-    def _publish_job(self, job_id: str, *, removed: Job | None = None) -> None:
-        """removed はコミット済みのトランザクションで消した行の控え。消した行は読み直せないので控えを流す。"""
-        with self.ctx.db.read() as conn:
-            job = removed if removed is not None else repo.get_job(conn, job_id)
-            meeting = repo.get_meeting(conn, job.meeting_id) if job else None
+    @staticmethod
+    def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
+        """流す job と meeting_status を、書き込みトランザクションの接続で読んで組み立てる（流すのはコミットの後に _publish で）。
+
+        コミットの後に別の接続で読み直さない（Phase 2 §14 の Sweeper と同じ）。読み直しが失敗すると、開始ではハンドラもハートビートも
+        始まらずに lease 切れまで止まり（試行を 1 回失う）、完了・失敗ではイベントが二度と流れない（画面は processing のまま）。
+        removed はこのトランザクションで消した行の控え（消した行は読み直せないので控えを流す）。
+        """
+        job = removed if removed is not None else repo.get_job(conn, job_id)
         if job is None:
-            return
-        self.ctx.events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
+            return []
+        events: list[JobEvent] = [(job.meeting_id, {"type": "job", "job": job.model_dump()})]
+        meeting = repo.get_meeting(conn, job.meeting_id)
         if meeting is not None:
-            self.ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
+            events.append((job.meeting_id, {"type": "meeting_status", "status": meeting.status}))
+        return events
+
+    def _publish(self, events: list[JobEvent]) -> None:
+        """_job_events で確定したイベントを流す。DB を読まない。"""
+        for meeting_id, event in events:
+            self.ctx.events.publish(meeting_id, event)
+
+    def _publish_job(self, job_id: str) -> None:
+        """コミットの後に読み直して流す。要約のコミット後に完了の記録が失敗した経路（_execute）だけが使う。
+        その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
+        with self.ctx.db.read() as conn:
+            events = self._job_events(conn, job_id)
+        self._publish(events)
 ```
 
 `diarize_meeting` が `MODEL_MISSING` / `PROVIDER_UNREACHABLE` で無期限 retry になる場合、Phase 2 の規則では 5 分ごとに待ち続け、その間 merge も summary も進まない。話者分離はプレビュー性の機能なので、`_on_failure` の冒頭で `RetryDecision("failed")` に置き換え、merge へ進める（§2.2「分離失敗は merge を止めない」の具体化）。時間切れ（`TIMEOUT`。§21 `handle_diarize` が固まった分離を見放したとき）も同じく再試行せず `failed` にする。見放したスレッドが枠を持ったままなので、再試行しても分離は始められない。その間に待っている別の会議の分離も、lease してその場で同じ `TIMEOUT` の `failed` にする（GPU を使わないので STT の実行中でも lease する。新しい STT を待たせるのはその 1 件の間だけ。lease の直後に枠が空き、STT が走っていれば `pending` に戻す）。入れ替え待ちを公開する merge を作り直しても回数切れになったときの扱い（自動では作り直さず、merge の再試行か後の merge まで待つ）は Phase 2 §14 と同じ。
+
+流す `job` / `meeting_status` を書き込みトランザクションの中で確定し、コミットの後に読み直さない扱い（`_job_events`・`_publish`）は Phase 2 §13 と同じ。分離の完了で作った merge（`on_diarize_finished`）も、後続のジョブとして同じトランザクションの中で読む。
 
 ---
 
@@ -2214,12 +2308,19 @@ class Gap:
 
 
 def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tuple[list[TranscriptLine], list[Gap]]:
-    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。"""
+    """確定 transcript を時系列に並べ、stt_status='failed' の Chunk を gap として返す。
+
+    STT の再実行で失敗し、前の行を残した Chunk は gap にしない（Phase 2 §18 render_lines）。
+    """
     segs = repo.list_segments(conn, meeting_id, merged_version=version)
     names = {sp.label: sp.name for sp in repo_phase3.list_speakers(conn, meeting_id)}
     lines = [TranscriptLine(s.id, s.source, s.start_ms, s.end_ms, s.text, s.speaker_id,
                             names.get(s.speaker_id) if s.speaker_id else None, s.language) for s in segs]
-    gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms) for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed"]
+    # merge を通った行（merge_reason が付く）だけを数える。版は問わない（前の版から残した行も文字起こしはできている）。
+    # merge を通っていない Live の行はどの版にも載らないので、数えると STT に失敗した Chunk の gap を隠す
+    with_rows = {s.chunk_id for s in repo.list_segments(conn, meeting_id) if s.merge_reason is not None}
+    gaps = [Gap(c.source, c.start_offset_ms, c.end_offset_ms)
+            for c in repo.list_chunks(conn, meeting_id) if c.stt_status == "failed" and c.id not in with_rows]
     return lines, gaps
 
 
@@ -2561,7 +2662,7 @@ def read_pcm(data_dir: Path, relative_path: str, expected_sha256: str | None = N
 | `create_backup` | `VACUUM INTO` で `minutes-{世代番号}-{epoch ms}.sqlite` を作る | `.part` に書いてから名前を付け替える。書きかけを正規の名前で残さない。世代番号は既存の最大 + 1（同じミリ秒の 2 回目も前の世代を上書きしない） |
 | `list_backups` | 完成したバックアップを古い順に返す | ファイル名の世代番号で並べる（時刻で並べると時計の巻き戻りと追いつきで順が入れ替わる）。`.part` と規約外の名前は含めない |
 | `prune_backups` | 新しい方から `keep` 世代を残す | 中断で残った `.part` も消す |
-| `restore_latest` | 壊れた DB を退避し、復元元にできる最も新しいバックアップを置く | DB に触る前に復旧中の控え（`minutes.sqlite.recovering`）を置き、`build_context` が `rebuild` を終えてから消す（`finish_recovery`）。途中で止まれば次の起動が控えを見て、DB が無くても初回起動とみなさずにやり直す。コピーは別名に書いてから付け替える。候補ごとに `integrity_check` をかけ、壊れていれば 1 つ古いものへ下がる。空のファイルは検査に通るので、大きさも見る。`integrity_check` は表の無い DB や別のアプリの DB も通すので、`schema_version` が 1 以上・このビルドの最新（`LATEST_SCHEMA_VERSION`）以下であることも確かめ、満たさなければ 1 つ古いものへ下がる（`usable_backup`）。使えるものがなければ DB を置かない（空で起動し、§18 が作り直す）。`users` もバックアップの時点に戻るので、その後に失効させた利用者のトークンがまた通る。運用者は復元の後に、失効させたままにすべき利用者をもう一度消す（§2.5） |
+| `restore_latest` | 壊れた DB を退避し、復元元にできる最も新しいバックアップを置く | DB に触る前に復旧中の控え（`minutes.sqlite.recovering`）を置き、`build_context` が `rebuild` を終え、起動（`serve`・`doctor`）が復旧の警告を出してから消す（`_warn_recovery` → `finish_recovery`）。途中で止まれば次の起動が控えを見て、DB が無くても初回起動とみなさずにやり直す。警告を出す前に止まったときも、次の起動が作り直し（既存の行は上書きしない）をやり直してもう一度知らせる（そのときの作り直しの件数は 0 のことがある）。コピーは別名に書いてから付け替える。候補ごとに `integrity_check` をかけ、壊れていれば 1 つ古いものへ下がる。空のファイルは検査に通るので、大きさも見る。`integrity_check` は表の無い DB や別のアプリの DB も通すので、`schema_version` が 1 以上・このビルドの最新（`LATEST_SCHEMA_VERSION`）以下であることも確かめ、満たさなければ 1 つ古いものへ下がる（`usable_backup`）。使えるものがなければ DB を置かない（空で起動し、§18 が作り直す）。`users` もバックアップの時点に戻るので、その後に失効させた利用者のトークンがまた通る。運用者は復元の後に、失効させたままにすべき利用者をもう一度消す（§2.5） |
 | `Recovery` | 起動時に DB を作り直した記録（復元元・作り直した件数） | `AppContext.recovery` に載せ、`serve` / `doctor` が警告として出す（§22） |
 
 ```python
@@ -2724,7 +2825,7 @@ def usable_backup(path: Path) -> bool:
 
 
 def recovery_marker(db_path: Path) -> Path:
-    """復旧の途中を示す控え。restore_latest が DB に触る前に置き、build_context が rebuild を終えてから消す。"""
+    """復旧の途中を示す控え。restore_latest が DB に触る前に置き、rebuild を終えて利用者に知らせてから消す（_warn_recovery）。"""
     return db_path.with_name(db_path.name + ".recovering")
 
 
@@ -2743,7 +2844,7 @@ def pending_recovery(db_path: Path) -> Recovery | None:
 
 
 def finish_recovery(db_path: Path) -> None:
-    """rebuild まで終えた。控えを消す（次の起動は通常どおり）。"""
+    """rebuild まで終え、利用者に知らせた（__main__ の _warn_recovery）。控えを消す（次の起動は通常どおり）。"""
     recovery_marker(db_path).unlink(missing_ok=True)
 
 
@@ -3258,6 +3359,8 @@ from __future__ import annotations
 
 import datetime as dt
 import ipaddress
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -3286,8 +3389,23 @@ def generate_self_signed(cert_path: Path, key_path: Path, hostnames: list[str], 
         .sign(key, hashes.SHA256())
     )
     cert_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    key_path.chmod(0o600)
+    # 鍵は同じディレクトリの新しい一時ファイル（tempfile.mkstemp。O_CREAT | O_EXCL で、作成の時点から 0600）に書き、書き終えてから
+    # 鍵のパスへ置き換える（os.replace。同じディレクトリなので原子的）。作成の時点から 0600 にするのは確認項目書 TL-03（書いた後で chmod すると、
+    # その間だけ umask どおりの権限で他者が読める）。既にある鍵をその場で切り詰めて書き直すと、書き込みの途中で失敗した・落ちたときに
+    # 前の鍵も失い、権限が緩かった間に開かれたファイル記述子や別のハードリンクからは新しい鍵が読める（後から締めても、開いた記述子は読める）。
+    # 置き換えれば前の鍵の権限は引き継がない。失敗したら一時ファイルを消して投げ直す（前の鍵は残る）
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    fd, part_name = tempfile.mkstemp(prefix=f".{key_path.name}.", suffix=".part", dir=key_path.parent)
+    part = Path(part_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(pem)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, key_path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
@@ -3787,7 +3905,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 ## 20.3 会議ルート `api/routes_meetings.py`（変更）
 
-変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（変更禁止）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`routes_jobs` を変更せずに済むよう `pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。
+変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -3946,7 +4064,7 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             # 確定前（録音中）に通すと会議が transcribing に進み、以後の Chunk の PUT が「確定済み」の 409 になる
             return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         if req.sttModel is not None and req.sttModel not in ctx.models.installed_stt:
-            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（既存の transcript は消した後）
+            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（前の版のまま transcript が進まない）
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
     return {"jobsCreated": n}
@@ -4139,6 +4257,82 @@ async def me(request: Request) -> Any:
     return {"userId": uid, "name": name, "multiUser": ctx.multi_user}
 ```
 
+## 20.5 ジョブルート `api/routes_jobs.py`（変更）
+
+Phase 2 §21.4 からの変更点：`POST /jobs/{id}/retry` が transcribe の Chunk を `queued` に戻したとき、同じトランザクションで言語比率を数え直して保存する（§2.3）。STT の再実行で failed になった Chunk の前の行は、failed の間は数え、再試行でやり直しを待つ間は数えない（§6 `repo_phase3.language_ratio`）。`exclude-failed` は Phase 2 のまま `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ（§21 の後の互換の既定値）。
+
+```python
+# minutes_local/api/routes_jobs.py
+"""ジョブの一覧・再試行・failed の除外。Phase 3 で再試行の言語比率の保存を追加。"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from ..db import repo, repo_phase3
+from ..jobs import pipeline
+from .common import error_body, get_ctx
+
+router = APIRouter(prefix="/v1")
+
+STATUSES = ("pending", "leased", "processing", "retrying", "completed", "failed", "cancelled")
+
+
+def job_view(j: Any) -> dict[str, Any]:
+    return {"jobId": j.id, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
+            "errorClass": j.error_class, "lastError": j.last_error, "modelName": j.model_name,
+            "durationMs": j.duration_ms, "updatedAt": j.updated_at}
+
+
+@router.get("/meetings/{meeting_id}/jobs")
+async def list_jobs(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        jobs = repo.list_jobs(conn, meeting_id)
+    counts = {s: 0 for s in STATUSES}
+    for j in jobs:
+        counts[j.status] += 1
+    return {"meetingId": meeting_id, "jobs": [job_view(j) for j in jobs], "counts": counts}
+
+
+@router.post("/jobs/{job_id}/retry")
+async def retry(job_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        ok = repo.retry_job(conn, job_id)
+        job = repo.get_job(conn, job_id)
+        # queued に戻すのは transcribe だけ。vad の再試行で queued にすると、VAD の結果が適用済みの Chunk
+        # （completed など）を戻してしまい、transcribe ジョブは既存なので作り直されず止まる（§14）
+        # transcribe でも completed の Chunk は戻さない。結果のコミット後に lease 切れで回収されたジョブの再試行で queued にすると、
+        # 再試行が失敗したとき on_transcribe_failed が completed を見られず failed（書き込み済みの segments が gap）にする。
+        # 再試行が成功すれば on_transcribe_completed が completed を書き直す
+        if ok and job is not None and job.chunk_id is not None and job.job_type == "transcribe_chunk":
+            chunk = repo.get_chunk(conn, job.chunk_id)
+            if chunk is not None and chunk.stt_status != "completed":
+                repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+                # Phase 3：queued に戻した Chunk の前の行（STT の再実行が残した merge 済みの行）は、やり直しを待つ間は数えない
+                # （repo_phase3.language_ratio）。failed の間はその行を数えた比率を保存している（§8 on_transcribe_failed）。
+                # 同じトランザクションで保存し直さないと、再試行の STT が確信度の低いとき、前の実行の主言語にフォールバックする（§21 _run_stt）
+                repo_phase3.save_language_ratio(conn, chunk.meeting_id, repo_phase3.language_ratio(conn, chunk.meeting_id))
+    if not ok:
+        return JSONResponse(error_body("VALIDATION", "job is not failed"), status_code=422)
+    return {"jobId": job_id, "status": "pending"}
+
+
+@router.post("/meetings/{meeting_id}/jobs/exclude-failed")
+async def exclude_failed(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        n = pipeline.exclude_failed(conn, meeting_id)
+    return {"meetingId": meeting_id, "excluded": n}
+```
+
+
 ---
 
 # 21. ジョブハンドラ `jobs/handlers.py`（変更）
@@ -4155,10 +4349,15 @@ import functools
 import json
 import logging
 import os
+import sqlite3
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
+from typing import TypeVar
 
+from ..config import MAX_CONCURRENT_STT_LIMIT
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job, Segment, SummaryVersion
@@ -4177,12 +4376,44 @@ from ..stt.provider import STTRequest, STTResult
 from ..storage.files import InvalidWavError, PcmTooLongError, build_wav, read_pcm, sha256_hex, write_atomic
 from . import pipeline
 from .context import MAX_CONCURRENT_DIARIZE, AppContext, count_running_stt
-from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, normalize_exception
+from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
 from .selection import refresh_llm, refresh_stt
 
 log = logging.getLogger(__name__)
 
 DEFAULT_LLM_CTX_TOKENS = 8192
+# VAD・STT が音声を読めなかった後、書き込みロックの下で保存済みファイルを確かめ直す読み取りの上限（秒）。超えたら missing にせず TIMEOUT にする。
+# 名前は VAD のままだが、確かめ直し（_recover_unreadable_chunk）と枠（_recheck_slots）は VAD と STT で共有する
+VAD_RECHECK_TIMEOUT_S = 10.0
+# 確かめ直しの読み取りは既定の executor（asyncio.to_thread。VAD・STT なども使う）ではなく、専用の上限付きのスレッドで行う。
+# 打ち切った読み取りのスレッドは止められないので、終わるまで枠を占めたままにする。枠が無ければ読み取りを始めずに打ち切り扱いにする
+# （取り外し中の記憶装置で止まった読み取りが積み重なり、共有の executor を使い切って他のジョブまで止めないため）
+VAD_RECHECK_MAX_WORKERS = 2
+# 読み取りのスレッドはデーモンにする（ThreadPoolExecutor は使わない）。ThreadPoolExecutor のワーカーは終了時に join されるので、
+# 打ち切った後も止まったままの読み取りがあると、サーバーの終了（インタープリタの終了）がその読み取りを待って止まる。
+# デーモンのスレッドは読むだけで何も書かないので、終了時に置き去りにしてよい。同時に動く数は _recheck_slots が抑える
+_recheck_slots = threading.BoundedSemaphore(VAD_RECHECK_MAX_WORKERS)
+# ジョブ（VAD・STT・Live STT・圧縮）の最初の音声の読み取りの上限（秒）と枠（Live STT と圧縮の枠は下の _live_read_slots・_compress_read_slots）。普段は 1 秒未満。読み取りはイベントループの外のデーモンのスレッドで行う（_read_off_loop）。
+# 確かめ直し（VAD_RECHECK_* / _recheck_slots）とは枠を分ける。共有すると、普段の読み取りが確かめ直しの枠を埋める。
+# 普段同時に読むのは Runner の数（max_concurrent_stt）まで（ハンドラは 1 つずつ読む）。Runner の本数は config.MAX_CONCURRENT_STT_LIMIT（4）までに
+# 抑えてあり（settings テーブルの範囲外の値は with_overrides が捨てる）、この枠より小さい。枠が尽きるのは止まった読み取りが溜まったときだけ
+# （そのときのジョブは読み取りを始めずに ReadSlotBusyError で、回数を使わずに待つ。STT が Overlap に使う前の Chunk の読み取りは待たずに Overlap なしで続ける）
+CHUNK_READ_TIMEOUT_S = 30.0
+CHUNK_READ_MAX_WORKERS = 8
+_read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
+# 圧縮（compress_chunk）の読み取りは、確定のジョブ（VAD・STT）の枠（_read_slots）とは別の枠で行う。圧縮は completed から
+# compress_after_days を過ぎた会議の Chunk ごとに 1 件あり、古いファイルだけが止まる記憶装置（クラウドの同期が手元から外したファイル・
+# 傷んだ領域など）では、圧縮の止まった読み取りが試行のたびに枠を 1 つずつ占め続ける。共有すると、録ったばかりの会議の VAD・STT の
+# 読み取りが枠不足で待ち続ける（ReadSlotBusyError。回数は使わない）。圧縮は最低優先で急がないので、枠は小さくてよい。枠が無いときの扱い（読まずに ReadSlotBusyError）は同じ
+COMPRESS_READ_MAX_WORKERS = 2
+_compress_read_slots = threading.BoundedSemaphore(COMPRESS_READ_MAX_WORKERS)
+# Live STT（live_transcribe_chunk）の読み取りも、確定のジョブの枠とは別の枠で行う。Live は録音中の Chunk ごとに 1 件あり、失敗しても
+# 後続に影響しない（確定の STT が後から救う。§8 on_job_failed）。記憶装置が止まると、止まった Live の読み取りが試行ごとに枠を 1 つずつ
+# 占める。共有すると、確定の VAD・STT の読み取りが枠不足で待ち続ける（ReadSlotBusyError）。Live の読み取りは Runner が 1 件ずつ行うので、
+# 普段同時に読むのは Runner の数（上限 config.MAX_CONCURRENT_STT_LIMIT）まで。同じ数にして、止まった読み取りが無い間は枠不足にしない
+LIVE_READ_MAX_WORKERS = MAX_CONCURRENT_STT_LIMIT
+_live_read_slots = threading.BoundedSemaphore(LIVE_READ_MAX_WORKERS)
+_T = TypeVar("_T")
 
 
 def read_chunk_pcm(ctx: AppContext, chunk: AudioChunk, max_samples: int | None = None) -> bytes:
@@ -4192,15 +4423,31 @@ def read_chunk_pcm(ctx: AppContext, chunk: AudioChunk, max_samples: int | None =
     read_pcm の存在確認の後・読み取りの前に置き換わると OSError（FileNotFoundError）になるので、それも読み直しの対象にする。
     パスが変わっていなければ本当の欠損・破損なので、元の例外をそのまま返す。
     max_samples は read_pcm に渡す（超えれば PcmTooLongError。読み直しの対象ではない）。
+    イベントループの外のスレッド（_read_off_loop・分離のスレッド）から呼ぶ。行の読み直しは共有の接続を使わない（_lookup_chunk_isolated）
     """
     try:
         return read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, ctx.codec, max_samples)
     except (InvalidWavError, OSError):
-        with ctx.db.read() as conn:
-            fresh = repo.get_chunk(conn, chunk.id)
+        fresh = _lookup_chunk_isolated(ctx, chunk.id)
         if fresh is None or fresh.local_path == chunk.local_path:
             raise
         return read_pcm(ctx.settings.data_dir, fresh.local_path, fresh.sha256, ctx.codec, max_samples)
+
+
+def _lookup_chunk_isolated(ctx: AppContext, chunk_id: str) -> AudioChunk | None:
+    """read_chunk_pcm の行の読み直し。共有の _read_conn（ctx.db.read()）を使わず、呼んだスレッドで専用の接続を開いて閉じる。
+
+    共有の接続はイベントループの上の読み取り（API・SSE・heartbeat・ハンドラ）も使い、SQLite は 1 つの接続の呼び出しを 1 つずつ通す。
+    読み取りのスレッドがその接続の上で止まる（取り外し中の記憶装置・busy_timeout の待ち）と、ループ側の読み取りが接続を待ってループごと止まり、
+    CHUNK_READ_TIMEOUT_S の打ち切り（ループの上のタイマー）も働かない。専用の接続なら待つのはこのスレッドだけで、
+    _read_off_loop は上限で打ち切り、スレッドは接続ごと置き去りにする（デーモン。終われば接続を閉じ、枠を返す）。
+    読み直すのは失敗した読み取りの後だけなので、接続を開く手間は普段の読み取りにかからない。
+    _read_conn と同じく自動コミットの接続で、コミット済みの最新の行を読む（圧縮の切り替えを追える）。
+    待つ上限（timeout）は共有の接続の busy_timeout と同じ 5 秒
+    """
+    with closing(sqlite3.connect(ctx.db.path, isolation_level=None, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        return repo.get_chunk(conn, chunk_id)
 
 
 def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
@@ -4213,6 +4460,89 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
         return read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, ctx.codec)
     except (InvalidWavError, OSError):
         return None
+
+
+def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
+    """fn（音声の読み取り）をデーモンのスレッドで始め、その結果を Future で返す。
+
+    asyncio.wait_for の打ち切りで Future が取り消されたら（まだ始まっていなければ）読まずに終わる。
+    fn の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）。
+    既定の executor（asyncio.to_thread）は使わない。止まった読み取りのスレッドが VAD・STT の to_thread を埋め、終了時の join でサーバーの停止も止める
+    """
+    future: Future[_T] = Future()
+
+    def run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = fn()
+        except BaseException as exc:
+            future.set_exception(exc)
+            return
+        future.set_result(result)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return future
+
+
+async def _read_off_loop(fn: Callable[[], bytes], what: str, slots: threading.BoundedSemaphore | None = None) -> bytes:
+    """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
+
+    ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
+    fn はループと共有するもの（ctx.db.read() の _read_conn など）を使わない。止まった fn がそれを握ると、ループ側が待ってループごと止まる
+    （read_chunk_pcm の行の読み直しは専用の接続。_lookup_chunk_isolated）。
+    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠が無ければ読み取りを始めずに ReadSlotBusyError にする（枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。
+    ReadSlotBusyError は TIMEOUT として記録し、回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、
+    無事なファイルのジョブを回数切れにしない。確定のジョブ・Live STT・圧縮のどの枠でも同じ。ただし STT が Overlap に使う前の Chunk の読み取りは、
+    打ち切りと同じく _run_stt が捕まえて Overlap なしで続ける）。確かめ直しの _recheck_stored_pcm の枠が
+    無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
+    """
+    slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
+    try:
+        future = _start_daemon_read(fn, "chunk-read")
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    read = asyncio.wrap_future(future)
+    try:
+        done, _pending = await asyncio.wait({read}, timeout=CHUNK_READ_TIMEOUT_S)
+    except BaseException:
+        read.cancel()   # 呼び出し側の取り消し。読み取りのスレッドは止められないので、結果を捨てる
+        raise
+    if not done:
+        # 上限の時点で終わっていなければ、その後に何で終わっても打ち切り（JobTimeoutError）にする。
+        # 上限の後に Future の状態を見ると、直後に失敗で終わった読み取りの OSError（TimeoutError を含む）を投げ直し、
+        # 呼び出し側の except OSError が打ち切りを読めないファイルとして確かめ直しへ進めてしまう
+        read.cancel()   # 後から終わった結果・例外は捨てる（取り出されない例外の警告を出さない）
+        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}")
+    # 上限の前に終わった。読み取り自体の例外（InvalidWavError・OSError。ETIMEDOUT の TimeoutError も）はそのまま投げ直す
+    return read.result()
+
+
+async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
+    """_read_stored_pcm を専用のスレッドで行い、VAD_RECHECK_TIMEOUT_S で打ち切る（TimeoutError）。
+
+    枠（VAD_RECHECK_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。打ち切った後もスレッドが止まっている間は返さない。
+    枠が無ければ読み取りを始めずに TimeoutError にする（呼び出し側は打ち切りと同じく missing にせず再試行に回す）。
+    枠が空くのを待たない。枠が無いときも打ち切りと同じ JobTimeoutError（TIMEOUT）で、回数（max_attempts）を 1 回使う。
+    回数を使わない待ちにすると、止まった読み取りが枠を占め続ける間、VAD ジョブが回数切れにならずに再試行を繰り返す
+    （_read_off_loop の枠が無いとき（ReadSlotBusyError。回数を使わない）と違い、このジョブのファイルは最初の読み取りで読めなかった）
+    """
+    slots = _recheck_slots   # 返す先を取った時点のものに固定する
+    if not slots.acquire(blocking=False):
+        raise TimeoutError("stored audio recheck skipped: all recheck workers are busy")
+    try:
+        future = _start_daemon_read(lambda: _read_stored_pcm(ctx, chunk), "vad-recheck")
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    return await asyncio.wait_for(asyncio.wrap_future(future), VAD_RECHECK_TIMEOUT_S)
 
 
 def _stt_model_for(ctx: AppContext, meeting_id: str, conn) -> str | None:  # type: ignore[no-untyped-def]
@@ -4256,25 +4586,11 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn), ctx.diarization_active)
         return None
     try:
-        pcm = read_chunk_pcm(ctx, chunk)
+        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id)
     except (InvalidWavError, OSError) as e:
         # 読めないファイル（権限・取り外し。read_chunk_pcm は読み直しても読めなければ OSError のまま返す）も、壊れた WAV と同じく
         # 修復を確かめ直し、無事でなければ missing にする。OSError のまま投げると INTERNAL で再試行を回数切れまで繰り返し、Chunk も missing にならない
-        repaired: bytes | None = None
-        async with ctx.db.write() as conn:
-            # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（Phase 2 §12 handle_vad）。例外はそのまま投げる。
-            # 失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する
-            if repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
-                # 読めなかった後・このロックを取る前に再 PUT の修復（書き込みロックの下で書き戻す）が入っていれば、ファイルは無事。
-                # 同じトランザクションで行を読み直して照合し（_stored_chunk_intact と同じ規則）、無事なら missing にせず VAD を続ける。
-                # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO で VAD が止まる
-                current = repo.get_chunk(conn, chunk.id)
-                repaired = await asyncio.to_thread(_read_stored_pcm, ctx, current) if current is not None else None
-                if repaired is None:
-                    repo.update_chunk(conn, chunk.id, save_status="missing")
-        if repaired is None:
-            raise InvalidAudioError(str(e)) from e
-        pcm = repaired
+        pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     result = await asyncio.to_thread(ctx.vad.detect, pcm)
     async with ctx.db.write() as conn:
         # 失効した旧ワーカーが書くと、failed の vad ジョブを残したまま Chunk が進む（Phase 2 §12 handle_vad）
@@ -4284,6 +4600,44 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         if pipeline.on_vad_completed(conn, chunk, result.has_voice, _stt_model_for(ctx, job.meeting_id, conn), ctx.diarization_active):
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio, vad_source="server_silero")
     return None
+
+
+async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk, error: Exception) -> bytes:
+    """確定のジョブ（VAD・STT）が Chunk の音声を読めなかった後の扱い。修復済みならその PCM を返し、そうでなければ例外を投げる。
+
+    Live STT は呼ばない（_run_stt。Live の読み取りの失敗では save_status を変えず、欠損の判定は確定の VAD・STT に任せる）。
+
+    読めなければ（lease が現行なら）missing にして InvalidAudioError、確かめ直しを打ち切ったら missing にせず JobTimeoutError。
+    lease が失効していれば何も書かずに InvalidAudioError（失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する）
+    """
+    repaired: bytes | None = None
+    recheck_failure: str | None = None
+    async with ctx.db.write() as conn:
+        # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（Phase 2 §12 _recover_unreadable_chunk）。例外はそのまま投げる。
+        # 確かめずに missing にすると、失効した旧ワーカーが、修復済みで再試行中の Chunk を missing にしうる
+        if repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
+            # 読めなかった後・このロックを取る前に再 PUT の修復（書き込みロックの下で書き戻す）が入っていれば、ファイルは無事。
+            # 同じトランザクションで行を読み直して照合し（_stored_chunk_intact と同じ規則）、無事なら missing にせずジョブを続ける。
+            # 確かめずに missing にすると、修復した Chunk を欠損と記録し、再試行しない INVALID_AUDIO でジョブが止まる
+            current = repo.get_chunk(conn, chunk.id)
+            # 読み取りは書き込みロックを持ったまま行う。修復も同じロックの下で書き戻すので、確かめてから missing を書くまでに
+            # 割り込まない（行だけを読み直すのでは足りない。修復は同じパス・同じ sha256 で書き戻すことがある）。
+            # 読み取りが止まる（取り外し中の記憶装置など）と、ロックを待つ書き込み（PUT・他のジョブ）がすべて止まるので、
+            # VAD_RECHECK_TIMEOUT_S で打ち切る。打ち切ったら、無事かは分からないので missing にせず、ロックを手放してから
+            # JobTimeoutError（TIMEOUT。Runner が再試行する）にする。読み取りのスレッドは止められないが、読むだけで何も書かない。
+            # 止まったスレッドが共有の executor を埋めないよう、専用の上限付きのスレッドで読む（_recheck_stored_pcm）
+            if current is not None:
+                try:
+                    repaired = await _recheck_stored_pcm(ctx, current)
+                except TimeoutError as te:
+                    recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
+            if repaired is None and recheck_failure is None:
+                repo.update_chunk(conn, chunk.id, save_status="missing")
+    if recheck_failure is not None:
+        raise JobTimeoutError(recheck_failure) from error
+    if repaired is None:
+        raise InvalidAudioError(str(error)) from error
+    return repaired
 
 
 # ---- STT 共通 ----
@@ -4303,21 +4657,38 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
     try:
-        pcm = read_chunk_pcm(ctx, chunk)
-        prev_pcm = read_chunk_pcm(ctx, prev) if prev is not None else None
-    except InvalidWavError as e:
-        async with ctx.db.write() as conn:
-            repo.update_chunk(conn, chunk.id, save_status="missing")
-        raise InvalidAudioError(str(e)) from e
+        # Live STT（with_overlap=False）は Live の枠で読む。止まった Live の読み取りが確定の VAD・STT の枠を埋めない
+        pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, chunk), chunk.id, _read_slots if with_overlap else _live_read_slots)
+    except (InvalidWavError, OSError) as e:
+        if not with_overlap:
+            # Live STT は save_status を変えない。録音中の一時的な失敗で missing にすると、後で読めても確定の処理が欠損として扱う。
+            # 欠損の判定は確定の VAD・STT に任せ、Live は INVALID_AUDIO（再試行しない）で止める（Live の失敗は後続に影響しない。§8 on_job_failed）
+            raise InvalidAudioError(str(e)) from e
+        # handle_vad と同じく、OSError（権限・取り外し）も含めて lease の確認と修復の確かめ直しを通してから missing にする
+        pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
+    prev_pcm: bytes | None = None
+    if prev is not None:
+        # 前の Chunk は Overlap に使うだけ。読めなければ Overlap なしで続け、ここでは missing にしない（Phase 2 §12 handle_transcribe）
+        prev_chunk = prev   # lambda に渡す（mypy は外側の絞り込みを lambda の中へ持ち込まない）
+        try:
+            prev_pcm = await _read_off_loop(lambda: read_chunk_pcm(ctx, prev_chunk), prev_chunk.id)
+        except (InvalidWavError, OSError, JobTimeoutError) as e:   # 打ち切り・枠が無いとき（ReadSlotBusyError）も Overlap なしで続ける（待たない）
+            log.warning("overlap skipped: previous chunk %s unreadable: %s", prev.id, e)
 
     th = ctx.settings.thresholds
     stt_input, prefix_ms = build_input(prev_pcm, pcm, th.overlap_ms)
 
     # 言語（§2.3）：auto なら Chunk ごとに判定
     guess: LanguageGuess | None = None
-    primary, _ = repo_phase3.primary_language(json.loads(meeting.language_ratio_json) if meeting.language_ratio_json else {})
     if ctx.settings.language == "auto" and ctx.language is not None:
         guess = await asyncio.to_thread(ctx.language.detect, pcm)
+    # 確信度の低いときのフォールバック先（主言語）は、待った後（音声の読み取り・判定）に比率を読み直して決める。最初に読んだ meeting は、
+    # 読み取りの打ち切り（CHUNK_READ_TIMEOUT_S）と確かめ直しの分まで古くなりうり、その間に完了した別の Chunk が保存した比率
+    # （再実行の最初の結果を含む）を見ない。空（まだ結果が無い・再実行が戻した NULL）なら主言語なしで ja にする
+    with ctx.db.read() as conn:
+        fresh = repo.get_meeting(conn, job.meeting_id)
+    ratio_json = fresh.language_ratio_json if fresh is not None else None
+    primary, _ = repo_phase3.primary_language(json.loads(ratio_json) if ratio_json else {})
     language, _reason = resolve_chunk_language(ctx.settings.language, guess, primary, th.language_min_prob)
 
     # 係数は実行デバイス（STTRequest.device）で選ぶ。区分で選ぶと、gpu_* でも CPU で走る Apple Silicon を GPU の上限で切る
@@ -4374,8 +4745,11 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         existing = repo_phase3.segments_of_chunk(conn, chunk.id)
         meeting = repo.get_meeting(conn, job.meeting_id)
     # 再利用するのは Live の結果だけ。Chunk が既に completed なら、既存の segments は前の attempt の確定結果
-    # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）
-    if existing and chunk.stt_status != "completed":
+    # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）。
+    # merge を通った行（merge_reason が付く）は、STT の再実行（request_rerun_stt）が残した前の結果で、Live の結果ではない。
+    # 再利用するとやり直しにならないので、撮り直して置き換える。merge 前の再実行では、まだ merge を通っていない Live の行を
+    # request_rerun_stt が捨てる（§8）ので、ここで再利用しない（選んだモデルで撮り直す）
+    if existing and chunk.stt_status != "completed" and all(s.merge_reason is None for s in existing):
         # Live STT の結果を再利用（§2.1）。完了にするのは lease の現行の所有者だけ（Phase 2 基本設計 §9.3）
         async with ctx.db.write() as conn:
             if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
@@ -4394,13 +4768,15 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
             return model_name
         # この Chunk の結果を置き換える。前の結果で merge が終わっていれば作り直して版を上げる（Phase 2 詳細設計 §14・手動 STT と同じ）
         current = repo.get_chunk(conn, chunk.id)
-        replaced = current is not None and current.stt_status == "completed"
+        # STT の再実行は Chunk を pending に戻すが前の行を残す。merge を通った行があれば撮り直しと同じ扱い（Phase 2 §12 handle_transcribe）
+        replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
         # 話者分離が終わっていると、ensure_merge_job は diarize_meeting を作り直さず merge へ進む。
         # 置き換える前の segments の話者を、同じ source で時間の重なりが最大のものから新しい segments へ移す（§21 の割当と同じ規則）。
         # 分離を再実行しないのは、ラベル（S1, S2…）が振り直されて利用者が付けた名前と食い違うため。話者の無い segments は移さない
         # 既知の制限：分離の区間（turns）は保存していないので、引き継げるのは前の話者付き segments の時間範囲だけ。それと時間が
-        # 重ならない新しい segments（前の試行が拾わなかった発話）は話者なしで残る。ここに来るのはコミット後に lease が切れたジョブの
-        # 再試行（同じ音声・同じモデル）だけで、STT の再実行（request_rerun_stt）は segments を消して pending に戻すので通らない
+        # 重ならない新しい segments（前の試行が拾わなかった発話）は話者なしで残る。ここに来るのは、コミット後に lease が切れたジョブの
+        # 再試行（同じ音声・同じモデル）と、STT の再実行（request_rerun_stt。前の行を残して pending に戻す）。再実行では、分離が有効なら
+        # その後の分離が話者の無い segments に前のラベルへ合わせて付ける（handle_diarize の作り直しの経路）
         previous = repo_phase3.segments_of_chunk(conn, chunk.id) if replaced else []
         # 実行中の merge があれば、初めての完了（手動 STT）でも staged に置く。その merge の書き込みの後にコミットすると版に入らず、
         # 一意制約で merge も作れない。Runner が merge の完了で入れ替え待ちを見て作り直す（Phase 2 §12 handle_transcribe）。
@@ -4737,10 +5113,14 @@ async def handle_diarize(ctx: AppContext, job: Job) -> str | None:
             # 撮り直して入れ替え待ちの segments にも付ける（失敗した分離の再試行は merge の後に走りうる。入れ替えで話者を失わない）
             segments = repo.list_segments(conn, job.meeting_id) + repo_phase3.staged_segments_of_meeting(conn, job.meeting_id)
             turns = result.turns
-            if any(s.speaker_id is not None for s in segments):
+            saved = {sp.label for sp in repo_phase3.list_speakers(conn, job.meeting_id)}
+            if saved or any(s.speaker_id is not None for s in segments):
                 # 作り直した分離（無音と判定した Chunk を手動 STT した後。transcribe_silent_chunk）。話者の付いた segments は変えず、
-                # 話者の無い segments（拾い直した音声）だけに、前のラベルへ付け替えた区間で付ける。失敗すれば何も変えずに merge へ進む
-                taken = {s.speaker_id for s in segments if s.speaker_id is not None} | {sp.label for sp in repo_phase3.list_speakers(conn, job.meeting_id)}
+                # 話者の無い segments（拾い直した音声）だけに、前のラベルへ付け替えた区間で付ける。失敗すれば何も変えずに merge へ進む。
+                # 話者の付いた segments が無くても、meeting_speakers にラベルがあれば（名前は任意のラベルに保存できる。PUT /speakers）
+                # 同じく通す。対応付ける前のラベルが無いので、新しいラベルはすべて保存済みのラベルを避けて振り直す（_align_labels）。
+                # 振り直さないと、分離のラベルが保存済みのラベルと重なったとき、その名前が別の話者に付く
+                taken = {s.speaker_id for s in segments if s.speaker_id is not None} | saved
                 turns = _align_labels(segments, turns, taken)
                 segments = [s for s in segments if s.speaker_id is None]
             assignments = _assign_speakers(segments, turns)
@@ -4772,7 +5152,8 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
-        # 撮り直しの結果は handle_transcribe の時点では transcript_segments に無い。入れ替えた後の segments で言語比率を取り直す
+        # handle_transcribe の時点の比率は、入れ替え待ちを staged の行で数えている（repo_phase3.language_ratio）。
+        # 入れ替えた後の segments（公開中の行）で取り直す
         repo_phase3.save_language_ratio(conn, job.meeting_id, repo_phase3.language_ratio(conn, job.meeting_id))
         pipeline.on_merge_completed(conn, job.meeting_id)
         repo.record_metric(conn, "merge_echo", report.echo, meeting_id=job.meeting_id)
@@ -4889,7 +5270,10 @@ async def handle_compress(ctx: AppContext, job: Job) -> str | None:
     # 大きさはエンコードの前に測る。後で測ると、その間に lease を引き継いだ試行が確定して WAV を消していると失敗し、一時ファイルが残る
     wav_size = wav_path.stat().st_size
     try:
-        pcm = read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, None)
+        # VAD・STT と同じく、ループの外で読んで打ち切る（JobTimeoutError は TIMEOUT で再試行。WAV はそのまま）。
+        # 枠は圧縮の枠（_compress_read_slots）。止まった圧縮の読み取りが確定のジョブの枠を埋めない
+        pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256, None), chunk.id,
+                                   _compress_read_slots)
     except InvalidWavError as e:
         raise InvalidAudioError(str(e)) from e          # 壊れた WAV は圧縮しない（再試行しても直らない）
     encoded = await asyncio.to_thread(codec.encode, pcm)
@@ -4946,7 +5330,7 @@ HANDLERS = {
 }
 ```
 
-`routes_jobs.py`（変更禁止）は `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ。§8 の `exclude_failed` は `diarize` を必須にしたため、互換のため既定値を持たせる。§8 のコードは次の 1 行を差し替えたものとする。
+`routes_jobs.py`（§20.5。`exclude-failed` は Phase 2 のまま）は `pipeline.exclude_failed(conn, meeting_id)` を 2 引数で呼ぶ。§8 の `exclude_failed` は `diarize` を必須にしたため、互換のため既定値を持たせる。§8 のコードは次の 1 行を差し替えたものとする。
 
 ```text
 def exclude_failed(conn: sqlite3.Connection, meeting_id: str, diarize: bool = False) -> int:
@@ -4967,8 +5351,8 @@ Phase 2 §22 からの変更点。
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
-| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
-| `user add <name>` | 同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
+| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。失敗しても前の鍵が残る）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
+| `user add <name>` | DB を開く前に、データディレクトリを作成の瞬間から 0700 にし、既にあれば締める（serve より先に実行しても。確認項目書 AU-02。`user remove`・`user list` も同じ経路）。同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
 | `user remove <id>` | 利用者を削除する。トークンは次の要求から通らない。会議と録音は消さない。最後の 1 人のときは、再起動で単一利用者に戻ることを表示する。該当なしは終了コード 1 |
 
 ```python
@@ -5117,7 +5501,9 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     動いている 1 つ目のサーバーのトークンと `token` の表示が食い違う（DB のジョブも 2 つのプロセスが取り合う）。
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
+    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform.startswith("win"):
@@ -5143,7 +5529,7 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
     # STT の ProcessPool（spawn）のワーカーも、起動時の環境を受け継ぐ
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["PYANNOTE_METRICS_ENABLED"] = "false"
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)   # 作成の瞬間から 0700（acquire_data_dir_lock と同じ）
     restrict_to_current_user(settings.data_dir)   # 録音・トークン・DB を置く。他の OS ユーザーに読ませない
     db, recovery = open_database_with_recovery(settings) if recover else (Database(settings.db_path), None)
     migrate(db)
@@ -5154,8 +5540,9 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
         # 確定済みの会議は finalized で戻り、serve の resume_finalized がジョブを作る。要約とノートは作り直せない
         with db.write_sync() as conn:
             recovery.rebuilt = rebuild(conn, settings.data_dir, codec)
-        # 作り直しまで終えてから控えを消す。ここまでに止まれば、次の起動がやり直す（rebuild は既存の行を上書きしない）
-        backup.finish_recovery(settings.db_path)
+        # 控えはここでは消さない。呼び出し側（__main__ の _warn_recovery）が利用者に知らせてから消す。ここで消すと、知らせる前に
+        # 止まった（この後のモデル・Ollama の確認、bind の前など）とき、次の起動は復旧を知らせず、古い状態に戻ったことが伝わらない。
+        # 残った控えで次の起動がやり直すのは作り直しだけ（DB が無事なら復元はしない。rebuild は既存の行を上書きしない）
     with db.read() as conn:
         settings = settings.with_overrides(repo.get_settings(conn))
         multi_user = user_count(conn) > 0
@@ -5212,18 +5599,23 @@ import os
 import shutil
 import sqlite3
 import sys
+from pathlib import Path
 
-from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
+from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, restrict_to_current_user, rotate_token
 from .config import NetworkDataDirError, Settings, settings_from_env
-from .storage.backup import Recovery
+from .storage.backup import Recovery, finish_recovery
 
 # TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
 # localhost は名前の解決（hosts の書き換え）で loopback 以外に向きうる。::1 は Phase 2 が拒否しており、Phase 3 で TLS なしに広げない
 LOOPBACK = ("127.0.0.1",)
 
 
-def _warn_recovery(recovery: Recovery | None) -> None:
-    """起動時に壊れた DB を作り直したことを知らせる（§2.4）。黙って古い状態に戻さない。"""
+def _warn_recovery(recovery: Recovery | None, db_path: Path) -> None:
+    """起動時に壊れた DB を作り直したことを知らせる（§2.4）。黙って古い状態に戻さない。
+
+    知らせてから復旧の控えを消す（finish_recovery）。知らせる前に止まれば控えが残り、次の起動がもう一度知らせる。
+    その起動の作り直しは前回の分を上書きしないので、件数（meetings+…）は 0 のことがある（復元元は控えから読む）
+    """
     if recovery is None:
         return
     source = recovery.restored_from.name if recovery.restored_from is not None else "none (started from an empty database)"
@@ -5234,6 +5626,7 @@ def _warn_recovery(recovery: Recovery | None) -> None:
           "Users removed after the backup are restored and their tokens work again; run `minutes-local user list` "
           "and remove them again with `minutes-local user remove <id>`.", file=sys.stderr)
     _warn_unowned(r.owners_without_user)
+    finish_recovery(db_path)
 
 
 def _warn_unowned(owners: list[str]) -> None:
@@ -5279,6 +5672,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.init_tls:
         from .auth.tls import generate_self_signed
         hosts = args.host or ["127.0.0.1"]
+        # serve より先に実行しても、鍵を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも締めてから作る（確認項目書 AU-02・TL-03。
+        # generate_self_signed の mkdir は無いデータディレクトリを umask どおりに作る。Windows の鍵は締めたディレクトリの ACL を継承する）
+        s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restrict_to_current_user(s.data_dir)
         generate_self_signed(s.tls_cert_path, s.tls_key_path, hosts)
         print(f"tls          : generated {s.tls_cert_path} for {hosts}")
         print("               ブラウザで初回に証明書の受け入れが必要です（§3）。")
@@ -5302,7 +5699,7 @@ def _doctor_report(s: Settings, *, rebuild_requested: bool, recover: bool) -> in
         # recover=False（serve が動いている）で DB が壊れていた場合。使用中の DB は動かさない
         print(f"ERROR: cannot open {s.db_path} ({e}). Restart the server to recover from the latest backup.", file=sys.stderr)
         return 1
-    _warn_recovery(ctx.recovery)
+    _warn_recovery(ctx.recovery, s.db_path)
     if rebuild_requested:
         from .storage.rebuild import rebuild
         with ctx.db.write_sync() as conn:
@@ -5332,6 +5729,10 @@ def _cmd_user(args: argparse.Namespace) -> int:
     from .db.migrate import migrate
     from .db.migrations_phase3 import apply_phase3
     s = settings_from_env()
+    # serve より先に user add を実行しても、DB を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも DB を開く前に締める
+    # （確認項目書 AU-02。Database の path.parent.mkdir は無いデータディレクトリを umask どおりに作る）。list・remove も同じ経路
+    s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_to_current_user(s.data_dir)
     db = Database(s.db_path)
     migrate(db)
     apply_phase3(db, s.data_dir)
@@ -5401,7 +5802,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         # 前回の強制終了で残った一時ファイル（話者分離に渡した WAV）を消す。ロックを持っているので、使用中のものはない
         shutil.rmtree(s.tmp_dir, ignore_errors=True)
         ctx = await build_context(s, tls_enabled=bool(args.tls))
-        _warn_recovery(ctx.recovery)
+        _warn_recovery(ctx.recovery, s.db_path)
         try:
             sock = bind_listen_socket(args.bind, s.port)
         except OSError as e:
@@ -5480,7 +5881,7 @@ if __name__ == "__main__":
 
 ## 23.1 ハーネス（変更）と Phase 2 テストの回帰
 
-Phase 2 §23.1 の `tests/conftest.py` を、Phase 3 の Fake（話者分離・言語判定・コーデック）を注入できる `ctx3` / `client3` / `runner3` 付きに差し替える。既定の `ctx` は Phase 2 と同じ構成（Phase 3 の Provider なし）にし、Phase 2 の 131 件がそのまま通ることを回帰条件とする。物理パスを見るテストは `conftest.py` の `recording_dir()`（Phase 3 は利用者階層を挟む）を通すので変更不要。唯一の例外は `test_phase1_contract.py` の「ファイルの物理パス」の期待値で、§2.5 の利用者階層に合わせて更新する（API 契約は不変）。
+Phase 2 §23.1 の `tests/conftest.py` を、Phase 3 の Fake（話者分離・言語判定・コーデック）を注入できる `ctx3` / `client3` / `runner3` 付きに差し替える。既定の `ctx` は Phase 2 と同じ構成（Phase 3 の Provider なし）にし、Phase 2 のテスト（§23）がそのまま通ることを回帰条件とする。物理パスを見るテストは `conftest.py` の `recording_dir()`（Phase 3 は利用者階層を挟む）を通すので変更不要。唯一の例外は `test_phase1_contract.py` の「ファイルの物理パス」の期待値で、§2.5 の利用者階層に合わせて更新する（API 契約は不変）。
 
 ```python
 # tests/conftest.py
@@ -5975,6 +6376,7 @@ from minutes_local.db.connection import now_ms
 from minutes_local.jobs import live
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
+from minutes_local.merge.merger import render_lines
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
@@ -6026,6 +6428,73 @@ async def test_live_job_created_on_put_and_reused_after_finalize(client3: httpx.
     assert m.status == "completed" and len(segs) == 6
     assert len(stt_provider.calls) == calls_before                                     # Live 結果を再利用し STT を呼ばない
     assert (await client3.get("/v1/meetings/m-1")).json()["liveState"] == "STOPPED"     # recording 終了
+
+
+async def test_rerun_after_live_reuse_transcribes_again(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                        stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 handle_transcribe）。"""
+    # Arrange: Live の結果を再利用して merge まで終えた会議
+    await create_meeting(client3)
+    await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await runner3.run_until_idle()
+    await finalize(client3, "m-1", mic=1)
+    await runner3.run_until_idle()
+    calls_before = len(stt_provider.calls)
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    await runner3.run_until_idle()
+    # Assert: STT を呼び直し、版が上がる（前の行と混ざらない）
+    with ctx3.db.read() as conn:
+        m = repo.get_meeting(conn, "m-1")
+        segs = repo.list_segments(conn, "m-1")
+    assert len(stt_provider.calls) == calls_before + 1
+    assert m.status == "completed" and m.transcript_version == 2
+    assert len(segs) == 6 and all(s.merged_version == 2 for s in segs)
+
+
+async def test_rerun_before_merge_does_not_reuse_live_rows(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                           stt_provider: FakeSTTProvider) -> None:
+    """merge 前の再実行は、まだ merge を通っていない Live の行も捨てて STT をやり直す（§8 request_rerun_stt・§21 handle_transcribe）。"""
+    # Arrange: Live の結果がある Chunk を確定し、merge の前に別のモデルで再実行する
+    await create_meeting(client3)
+    await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await runner3.run_until_idle()
+    await finalize(client3, "m-1", mic=1)
+    with ctx3.db.read() as conn:
+        live_rows = repo.list_segments(conn, "m-1")
+    assert live_rows and all(s.merge_reason is None for s in live_rows)
+    calls_before = len(stt_provider.calls)
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    await runner3.run_until_idle()
+    # Assert: 選んだモデルで STT を呼び直し、Live の行は版に入らない
+    with ctx3.db.read() as conn:
+        m = repo.get_meeting(conn, "m-1")
+        segs = repo.list_segments(conn, "m-1")
+    assert len(stt_provider.calls) == calls_before + 1
+    assert m.status == "completed" and m.transcript_version == 1
+    assert segs and all(s.text.startswith("base-") and s.merged_version == 1 for s in segs)
+
+
+async def test_failed_chunk_with_only_unmerged_live_rows_is_a_gap(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
+    """merge を通っていない Live の行（merge_reason が無い）はどの版にも載らないので、STT に失敗した Chunk の gap を隠さない（§18 render_lines）。"""
+    # Arrange: Live の行だけがある Chunk を、確定の STT に失敗した状態にする
+    await create_meeting(client3)
+    await client3.put("/v1/meetings/m-1/live", json={"enabled": True})
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await runner3.run_until_idle()
+    async with ctx3.db.write() as conn:
+        chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+        repo.update_chunk(conn, chunk.id, stt_status="failed")
+    # Act
+    with ctx3.db.read() as conn:
+        assert repo.list_segments(conn, "m-1") and all(s.merge_reason is None for s in repo.list_segments(conn, "m-1"))
+        lines, gaps = render_lines(conn, "m-1", 0)
+    # Assert: 行を出さず、その区間を gap として返す
+    assert lines == []
+    assert [(g.source, g.start_ms, g.end_ms) for g in gaps] == [("mic", chunk.start_offset_ms, chunk.end_offset_ms)]
 
 
 async def test_live_state_degrades_with_lag(client3: httpx.AsyncClient, ctx3: AppContext) -> None:
@@ -6149,6 +6618,43 @@ async def test_transcribe_retry_after_diarize_keeps_speakers(client3: httpx.Asyn
     assert m.transcript_version == 2 and len(diarization_provider.calls) == 1
     assert {s.speaker_id for s in segs if s.source == "mic"} == {"S1"}
     assert {s.speaker_id for s in segs if s.source == "system"} == {"S2", "S3"}
+
+
+async def test_rerun_keeps_speaker_names_and_carries_speakers(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                              diarization_provider: FakeDiarizationProvider,
+                                                              stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行は利用者が付けた話者の名前を消さず、新しい segments は前の話者を引き継ぐ（§8 request_rerun_stt）。"""
+    # Arrange: 分離と merge まで終え、S1 に名前を付ける
+    await _two_source_meeting(client3, stt_provider)
+    await runner3.run_until_idle()
+    await client3.put("/v1/meetings/m-1/speakers", json={"speakers": [{"label": "S1", "name": "田中"}]})
+    # Act
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    during = (await client3.get("/v1/meetings/m-1/transcript")).json()
+    await runner3.run_until_idle()
+    # Assert: やり直しの間も後も、mic の行は S1（田中）のまま
+    assert during["transcriptVersion"] == 1 and during["segments"]
+    tr = (await client3.get("/v1/meetings/m-1/transcript")).json()
+    assert tr["transcriptVersion"] == 2
+    mic = [s for s in tr["segments"] if s["source"] == "mic"]
+    system = [s for s in tr["segments"] if s["source"] == "system"]
+    assert mic and all(s["speakerId"] == "S1" and s["speakerName"] == "田中" for s in mic)
+    assert system and {s["speakerId"] for s in system} == {"S2", "S3"}
+
+
+async def test_diarize_without_labelled_segments_does_not_reuse_saved_labels(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                                             runner3: JobRunner, stt_provider: FakeSTTProvider) -> None:
+    """話者の付いた segments が無くても、meeting_speakers にあるラベルは新しい話者に使わない（保存済みの名前を別の話者に付けない）。"""
+    # Arrange: 分離の前に S1 に名前が保存されている（PUT /speakers はどのラベルも受け付ける）
+    await _two_source_meeting(client3, stt_provider)
+    await client3.put("/v1/meetings/m-1/speakers", json={"speakers": [{"label": "S1", "name": "田中"}]})
+    # Act
+    await runner3.run_until_idle()
+    # Assert: 分離のラベル（S1〜S3）は保存済みの S1 を避けて振り直し、田中の名前はどの segments にも付かない
+    with ctx3.db.read() as conn:
+        segs = repo.list_segments(conn, "m-1", merged_version=1)
+    assert {s.speaker_id for s in segs if s.source == "mic"} == {"S2"}
+    assert {s.speaker_id for s in segs if s.source == "system"} == {"S3", "S4"}
 
 
 async def test_diarize_failure_does_not_block_merge(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
@@ -7219,16 +7725,22 @@ async def test_expired_diarize_worker_does_not_write_speakers(client3: httpx.Asy
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 
 import httpx
+import pytest
 
-from minutes_local.db import repo
+from minutes_local.db import repo, repo_phase3
+from minutes_local.db.models import AudioChunk
+from minutes_local.jobs import handlers as handlers_module, pipeline
 from minutes_local.jobs.context import AppContext
+from minutes_local.jobs.retry import InvalidAudioError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.prompts import MIXED_NOTE_JA, SYSTEM_EN, SYSTEM_JA
 from minutes_local.stt.fake_provider import FakeSTTProvider
-from minutes_local.stt.language import LanguageGuess, resolve_chunk_language
+from minutes_local.stt.language import FakeLanguageDetector, LanguageGuess, resolve_chunk_language
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
 
@@ -7275,6 +7787,137 @@ async def test_dominant_language_selects_prompt(client3: httpx.AsyncClient, ctx3
     assert req.system == SYSTEM_EN and MIXED_NOTE_JA not in req.user
     with ctx3.db.read() as conn:
         assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+
+
+async def test_rerun_language_ratio_counts_staged_results(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                          stt_provider: FakeSTTProvider) -> None:
+    """STT の再実行中の言語比率は、やり直しの結果（staged）で数える。公開中の前の行は残したまま、確信度の低い Chunk は
+    やり直しの主言語にフォールバックする（§2.3・repo_phase3.language_ratio）。"""
+    # Arrange: 前の実行は 2 Chunk とも ja と判定して merge まで終える
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    # 再実行では最初の STT を en と確信し、次の STT は確信度が低い（判定は ja）
+    guesses = iter([LanguageGuess("en", 0.95), LanguageGuess("ja", 0.3)])
+    ctx3.language = FakeLanguageDetector(lambda pcm: next(guesses))
+    calls_before = len(stt_provider.calls)
+    # Act: 再実行し、最初の STT が終わるまで 1 件ずつ進める
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    while len(stt_provider.calls) == calls_before:
+        assert await runner3.run_once()
+    with ctx3.db.read() as conn:
+        mid_ratio = json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)
+        published = repo.list_segments(conn, "m-1", merged_version=1)
+    await runner3.run_until_idle()
+    # Assert: 途中の比率はやり直した Chunk の結果だけ（前の行も、やり直しを待つ Chunk の前の行も数えない）。前の行は公開したまま
+    assert mid_ratio == {"en": 1.0}
+    assert published and {s.language for s in published} == {"ja"}
+    # 確信度の低い 2 つ目の STT は、前の実行の ja ではなく、やり直しの主言語 en にフォールバックする
+    assert [c.language for c in stt_provider.calls[calls_before:]] == ["en", "en"]
+    with ctx3.db.read() as conn:
+        assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+
+
+async def test_failed_rerun_chunk_counts_its_previous_rows_in_saved_ratio(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                          stt_provider: FakeSTTProvider) -> None:
+    """再実行で STT に失敗した Chunk は前の行を数え直すので、failed にしたときに比率も保存し直す（§8 on_transcribe_failed）。"""
+    # Arrange: 前の実行は 2 Chunk とも ja。再実行の最初の STT を en と確信し、比率がやり直しの結果（en）だけのところで止める
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("en", 0.95))
+    calls_before = len(stt_provider.calls)
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    while len(stt_provider.calls) == calls_before:
+        assert await runner3.run_once()
+    async with ctx3.db.write() as conn:
+        assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+        waiting = next(c for c in repo.list_chunks(conn, "m-1") if c.stt_status != "completed")
+        # Act: 残りの Chunk の STT が回数切れで failed になる
+        pipeline.on_transcribe_failed(conn, waiting)
+    # Assert: failed の Chunk の前の行（ja）を数え直した比率を保存する（次の完了・merge を待たない）
+    with ctx3.db.read() as conn:
+        ratio = json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)
+    assert set(ratio) == {"en", "ja"}
+
+
+async def test_retried_rerun_chunk_excludes_its_previous_rows_from_saved_ratio(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                               stt_provider: FakeSTTProvider) -> None:
+    """再実行で failed になった Chunk を再試行（POST /jobs/{id}/retry）で queued に戻したら、やり直しを待つその Chunk の前の行を
+    数えない比率を同じトランザクションで保存し直す（§20.5 routes_jobs.retry）。"""
+    # Arrange: 前の実行は 2 Chunk とも ja。再実行では最初の STT が再試行しない失敗で failed になり、もう 1 つは en で完了する
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("en", 0.95))
+    stt_provider.fail_first = InvalidAudioError("corrupt")
+    assert (await client3.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+    await runner3.run_until_idle()
+    with ctx3.db.read() as conn:
+        failed = next(j for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk" and j.status == "failed")
+        assert set(json.loads(repo.get_meeting(conn, "m-1").language_ratio_json)) == {"en", "ja"}
+    # Act
+    assert (await client3.post(f"/v1/jobs/{failed.id}/retry")).status_code == 200
+    # Assert: 再試行を待つ Chunk の前の行（ja）を数えない（再試行の STT が確信度の低いとき、前の実行の ja にフォールバックしない）
+    with ctx3.db.read() as conn:
+        assert json.loads(repo.get_meeting(conn, "m-1").language_ratio_json) == {"en": 1.0}
+
+
+async def test_language_ratio_counts_only_rows_the_merge_publishes(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
+    """merge が除いた行（dup_of・echo_of）は公開されないので数えない。merge の後の比率は公開中の行の比率と同じ（repo_phase3.language_ratio）。"""
+    # Arrange: 2 Chunk とも ja で merge まで終え、公開中の 2 行を en の重複・エコーとして除いた行にする
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.95))
+    await create_meeting(client3)
+    for seq in range(2):
+        await put_chunk(client3, "m-1", seq, sine_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    await runner3.run_until_idle()
+    async with ctx3.db.write() as conn:
+        kept = conn.execute("SELECT id FROM transcript_segments WHERE meeting_id = 'm-1' AND merge_reason = 'kept' ORDER BY start_ms, id").fetchall()
+        assert len(kept) >= 3
+        for row, reason in ((kept[1], f"dup_of:{kept[0]['id']}"), (kept[2], f"echo_of:{kept[0]['id']}")):
+            conn.execute("UPDATE transcript_segments SET language = 'en', merge_reason = ?, merged_version = NULL WHERE id = ?", (reason, row["id"]))
+        # Act
+        ratio = repo_phase3.language_ratio(conn, "m-1")
+    # Assert: 除いた行の en を数えない
+    assert ratio == {"ja": 1.0}
+
+
+async def test_low_confidence_fallback_rereads_ratio_after_audio_read(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                      stt_provider: FakeSTTProvider, monkeypatch: pytest.MonkeyPatch) -> None:
+    """確信度の低い Chunk のフォールバック先は、音声を読んだ後に読み直した比率の主言語（読む前に読んだ会議の行ではない）。"""
+    # Arrange: 判定の確信度は低い。STT が音声を読む間に、別の Chunk の完了が比率（en）を保存する
+    await client3.put("/v1/settings", json={"language": "auto"})
+    ctx3.language = FakeLanguageDetector(lambda pcm: LanguageGuess("ja", 0.3))
+    await create_meeting(client3)
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await finalize(client3, "m-1", mic=1)
+    original = handlers_module.read_chunk_pcm
+
+    def read_then_ratio_saved(ctx: AppContext, chunk: AudioChunk, max_samples: int | None = None) -> bytes:
+        pcm = original(ctx, chunk, max_samples)
+        with closing(sqlite3.connect(ctx.db.path, isolation_level=None, timeout=5.0)) as conn:
+            if conn.execute("SELECT 1 FROM processing_jobs WHERE job_type = 'transcribe_chunk' AND status IN ('leased','processing')").fetchone():
+                conn.execute("UPDATE meetings SET language_ratio_json = ? WHERE id = 'm-1'", (json.dumps({"en": 1.0}),))
+        return pcm
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", read_then_ratio_saved)
+    # Act
+    await runner3.run_until_idle()
+    # Assert: 読んだ後の比率の主言語 en にフォールバックする（読む前の空の比率なら ja）
+    assert [c.language for c in stt_provider.calls] == ["en"]
 ```
 
 ## 23.6 圧縮・バックアップ・復旧
@@ -7290,7 +7933,8 @@ import os
 import shutil
 import sqlite3
 import threading
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -7744,6 +8388,33 @@ async def test_reader_follows_chunk_replaced_between_exists_and_read(client3: ht
     assert len(pcm) == 960000
 
 
+async def test_reader_lookup_off_loop_does_not_use_shared_read_conn(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                                    runner3: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """イベントループの外の読み取り（_read_off_loop）で行を読み直すときは、共有の _read_conn（ctx.db.read()）を使わない。
+    共有の接続の上で止まると、ループ側の読み取り（API・SSE・heartbeat）がその接続を待ってループごと止まり、打ち切りも働かない。"""
+    # Arrange: 圧縮前の行を持ったまま圧縮を終える。ctx.db.read() を呼んだスレッドを記録する
+    from minutes_local.jobs import handlers as handlers_module
+    await _completed_meeting(client3, runner3, ctx3)
+    with ctx3.db.read() as conn:
+        stale = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+    await scheduler.schedule_compression(ctx3)
+    await runner3.run_until_idle()
+    real_read = ctx3.db.read
+    callers: list[str] = []
+
+    @contextmanager
+    def recording_read() -> Iterator[sqlite3.Connection]:
+        callers.append(threading.current_thread().name)
+        with real_read() as conn:
+            yield conn
+    monkeypatch.setattr(ctx3.db, "read", recording_read)
+    # Act: ジョブと同じく、イベントループの外のデーモンのスレッドで読む
+    pcm = await handlers_module._read_off_loop(lambda: read_chunk_pcm(ctx3, stale), stale.id)
+    # Assert: 新しいパスから読めて、読み直しは読み取りのスレッドから共有の接続を使っていない
+    assert len(pcm) == 960000
+    assert "chunk-read" not in callers
+
+
 @pytest.mark.parametrize("readable_on_recheck", [True, False])
 async def test_vad_rechecks_chunk_when_read_raises_os_error(client3: httpx.AsyncClient, ctx3: AppContext,
                                                             monkeypatch: pytest.MonkeyPatch, readable_on_recheck: bool) -> None:
@@ -7780,6 +8451,89 @@ async def test_vad_rechecks_chunk_when_read_raises_os_error(client3: httpx.Async
         assert chunk.save_status == "missing"
 
 
+@pytest.mark.parametrize("readable_on_recheck", [True, False])
+async def test_stt_rechecks_chunk_when_read_raises_os_error(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                            monkeypatch: pytest.MonkeyPatch, readable_on_recheck: bool) -> None:
+    """STT（_run_stt）の読み取りが OSError でも、VAD と同じく修復を確かめ直す。読めれば STT を続け、読めなければ missing にして
+    INVALID_AUDIO で止める（OSError のまま投げると INTERNAL で再試行を回数切れまで繰り返し、Chunk も missing にならない）。"""
+    # Arrange: VAD を済ませて transcribe ジョブを lease し、その Chunk の 1 回目の読み取りを PermissionError にする
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import InvalidAudioError
+    await create_meeting(client3)
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    assert (await finalize(client3, "m-1", mic=1)).status_code == 200
+    async with ctx3.db.write() as conn:
+        vad = repo_phase3.lease_job_fair(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+    await handlers_module.handle_vad(ctx3, vad)
+    async with ctx3.db.write() as conn:
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["transcribe_chunk"], now_ms())
+        assert job is not None
+
+    def unreadable(*_args: object, **_kwargs: object) -> bytes:
+        raise PermissionError("denied")
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", unreadable)
+    if not readable_on_recheck:
+        monkeypatch.setattr(handlers_module, "read_pcm", unreadable)
+    # Act
+    if readable_on_recheck:
+        await handlers_module.handle_transcribe(ctx3, job)
+    else:
+        with pytest.raises(InvalidAudioError):
+            await handlers_module.handle_transcribe(ctx3, job)
+    # Assert
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, job.chunk_id or "")
+    assert chunk is not None
+    if readable_on_recheck:
+        assert chunk.save_status != "missing" and chunk.stt_status == "completed"
+    else:
+        assert chunk.save_status == "missing"
+
+
+async def test_live_stt_read_failure_does_not_mark_chunk_missing(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live STT（_run_stt の with_overlap=False）は読めなくても save_status を変えない。欠損の判定は確定の VAD・STT に任せる。
+    確かめ直しでも読めない状態で missing にすると、後で読めるようになっても確定の処理がその Chunk を欠損として扱う。"""
+    # Arrange: Live を有効にして Chunk を置き、live ジョブを lease する。読み取りと確かめ直しの両方を PermissionError にする
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import InvalidAudioError
+    await create_meeting(client3)
+    assert (await client3.put("/v1/meetings/m-1/live", json={"enabled": True})).json()["allowed"] is True
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    async with ctx3.db.write() as conn:
+        live_job = repo_phase3.lease_job_fair(conn, "w-1", ["live_transcribe_chunk"], now_ms())
+        assert live_job is not None
+    with ctx3.db.read() as conn:
+        before = repo.get_chunk(conn, live_job.chunk_id or "")
+    assert before is not None
+
+    def unreadable(*_args: object, **_kwargs: object) -> bytes:
+        raise PermissionError("denied")
+    original_read_chunk_pcm, original_read_pcm = handlers_module.read_chunk_pcm, handlers_module.read_pcm
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", unreadable)
+    monkeypatch.setattr(handlers_module, "read_pcm", unreadable)
+    # Act: Live は読めずに止まる
+    with pytest.raises(InvalidAudioError):
+        await handlers_module.handle_live_transcribe(ctx3, live_job)
+    # Assert: save_status は変わらない
+    with ctx3.db.read() as conn:
+        after_live = repo.get_chunk(conn, live_job.chunk_id or "")
+    assert after_live is not None and after_live.save_status == before.save_status
+    # Act: 読めるようになった後の確定の VAD
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", original_read_chunk_pcm)
+    monkeypatch.setattr(handlers_module, "read_pcm", original_read_pcm)
+    assert (await finalize(client3, "m-1", mic=1)).status_code == 200
+    async with ctx3.db.write() as conn:
+        vad = repo_phase3.lease_job_fair(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+    await handlers_module.handle_vad(ctx3, vad)
+    # Assert: 確定の VAD はその Chunk を読んで進む
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, vad.chunk_id or "")
+    assert chunk is not None and chunk.save_status != "missing" and chunk.stt_status != "pending"
+
+
 async def test_compress_does_not_switch_after_job_was_withdrawn(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
     """STT の再実行がジョブを消した後は、実行中だった圧縮が Chunk を切り替えない（WAV のまま、圧縮ファイルも残さない）。"""
     # Arrange: 圧縮ジョブを lease した後で、再実行がジョブを行ごと消す
@@ -7796,6 +8550,131 @@ async def test_compress_does_not_switch_after_job_was_withdrawn(client3: httpx.A
         chunk = repo.get_chunk(conn, job.chunk_id)
     path = ctx3.settings.data_dir / chunk.local_path
     assert chunk.codec == "wav" and path.exists() and not path.with_suffix(".fake").exists()
+
+
+async def test_compress_read_runs_off_event_loop_and_times_out(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """圧縮の WAV の読み取りも、VAD・STT と同じくデーモンのスレッドで行い、打ち切って TIMEOUT にする（Chunk は WAV のまま）。"""
+    # Arrange: 圧縮ジョブを lease し、WAV の読み取りが止まる
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import JobTimeoutError
+    await _completed_meeting(client3, runner3, ctx3)
+    await scheduler.schedule_compression(ctx3)
+    async with ctx3.db.write() as conn:
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["compress_chunk"], now_ms())
+        assert job is not None
+    release = threading.Event()
+    readers: list[threading.Thread] = []
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        readers.append(threading.current_thread())
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers_module, "read_pcm", hanging)
+    monkeypatch.setattr(handlers_module, "_compress_read_slots", threading.BoundedSemaphore(4), raising=False)
+    monkeypatch.setattr(handlers_module, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    try:
+        # Act
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handle_compress(ctx3, job), 5)
+    finally:
+        release.set()
+    # Assert
+    assert readers and all(t is not threading.main_thread() and t.daemon for t in readers)
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, job.chunk_id)
+    assert chunk is not None and chunk.codec == "wav" and (ctx3.settings.data_dir / chunk.local_path).exists()
+
+
+async def test_stalled_compress_reads_leave_read_slots_for_final_jobs(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """止まった圧縮の読み取りは圧縮の枠だけを占め、確定のジョブ（VAD・STT）の読み取りの枠（_read_slots）を残す。"""
+    # Arrange: 枠はどちらも 1。圧縮の WAV の読み取りが止まり、打ち切った後もスレッドが枠を持ったまま残る
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import JobTimeoutError
+    await _completed_meeting(client3, runner3, ctx3)
+    await scheduler.schedule_compression(ctx3)
+    async with ctx3.db.write() as conn:
+        job = repo_phase3.lease_job_fair(conn, "w-1", ["compress_chunk"], now_ms())
+        assert job is not None
+    release = threading.Event()
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers_module, "read_pcm", hanging)
+    monkeypatch.setattr(handlers_module, "_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "_compress_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    try:
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handle_compress(ctx3, job), 5)
+        # Act: 止まった圧縮の読み取りが残ったまま、確定のジョブの読み取りをする
+        pcm = await asyncio.wait_for(handlers_module._read_off_loop(lambda: b"final", "vad"), 5)
+    finally:
+        release.set()
+    # Assert: 枠不足の TIMEOUT にならずに読める
+    assert pcm == b"final"
+
+
+async def test_stalled_live_reads_leave_read_slots_for_final_jobs(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """止まった Live STT の読み取りは Live の枠だけを占め、確定のジョブ（VAD・STT）の読み取りの枠（_read_slots）を残す。"""
+    # Arrange: 枠はどちらも 1。Live の Chunk の読み取りが止まり、打ち切った後もスレッドが枠を持ったまま残る
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import JobTimeoutError
+    await create_meeting(client3)
+    assert (await client3.put("/v1/meetings/m-1/live", json={"enabled": True})).json()["allowed"] is True
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    async with ctx3.db.write() as conn:
+        live_job = repo_phase3.lease_job_fair(conn, "w-1", ["live_transcribe_chunk"], now_ms())
+        assert live_job is not None
+    release = threading.Event()
+
+    def hanging(*_args: object, **_kwargs: object) -> bytes:
+        release.wait(2)
+        raise OSError("stalled read")
+    monkeypatch.setattr(handlers_module, "read_chunk_pcm", hanging)
+    monkeypatch.setattr(handlers_module, "_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "_live_read_slots", threading.BoundedSemaphore(1), raising=False)
+    monkeypatch.setattr(handlers_module, "CHUNK_READ_TIMEOUT_S", 0.05, raising=False)
+    try:
+        with pytest.raises(JobTimeoutError):
+            await asyncio.wait_for(handlers_module.handle_live_transcribe(ctx3, live_job), 5)
+        # Act: 止まった Live の読み取りが残ったまま、確定のジョブの読み取りをする
+        pcm = await asyncio.wait_for(handlers_module._read_off_loop(lambda: b"final", "vad"), 5)
+    finally:
+        release.set()
+    # Assert: 枠不足の TIMEOUT にならずに読める
+    assert pcm == b"final"
+
+
+async def test_chunk_read_os_timeout_is_treated_as_unreadable(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """読み取り自体の TimeoutError（OSError の子。ETIMEDOUT など）は、打ち切りではなく読めないファイルとして扱う。
+
+    確かめ直しでも読めなければ missing にして INVALID_AUDIO で止める（打ち切りの JobTimeoutError と型だけでは見分けられない）
+    """
+    # Arrange: vad ジョブを lease し、読み取りも確かめ直しも TimeoutError を投げる
+    from minutes_local.jobs import handlers as handlers_module
+    from minutes_local.jobs.retry import InvalidAudioError
+    await create_meeting(client3)
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    assert (await finalize(client3, "m-1", mic=1)).status_code == 200
+    async with ctx3.db.write() as conn:
+        vad = repo_phase3.lease_job_fair(conn, "w-1", ["vad_chunk"], now_ms())
+        assert vad is not None
+
+    def timed_out(*_args: object, **_kwargs: object) -> bytes:
+        raise TimeoutError("ETIMEDOUT")
+    monkeypatch.setattr(handlers_module, "read_pcm", timed_out)
+    # Act
+    with pytest.raises(InvalidAudioError):
+        await handlers_module.handle_vad(ctx3, vad)
+    # Assert
+    with ctx3.db.read() as conn:
+        chunk = repo.get_chunk(conn, vad.chunk_id or "")
+    assert chunk is not None and chunk.save_status == "missing"
 
 
 async def test_compress_stale_attempt_keeps_committed_file(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
@@ -8019,6 +8898,7 @@ async def test_interrupted_restore_resumes_on_next_start(
         stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider, monkeypatch: pytest.MonkeyPatch) -> None:
     """壊れた DB を退避した後、バックアップのコピー中に止まっても、次の起動は空の DB の初回起動とみなさず復旧をやり直す。"""
     # Arrange: バックアップの後で録音した会議がある状態で DB が壊れ、復元のコピーで落ちる
+    from minutes_local import __main__ as cli
     backed_up = backup.create_backup(ctx3.db, settings.backups_dir)
     await _completed_meeting(client3, runner3, ctx3)
     ctx3.db.close()
@@ -8035,10 +8915,11 @@ async def test_interrupted_restore_resumes_on_next_start(
     assert not settings.db_path.exists() and backup.pending_recovery(settings.db_path) is not None
     # Act: 次の起動
     c = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
-    # Assert: 復元からやり直し、録音ファイルから作り直し、控えを消す
+    # Assert: 復元からやり直し、録音ファイルから作り直し、復旧を知らせてから控えを消す
     try:
         assert c.recovery is not None and c.recovery.restored_from == backed_up
         assert c.recovery.rebuilt.meetings_created == 1
+        cli._warn_recovery(c.recovery, settings.db_path)
         assert backup.pending_recovery(settings.db_path) is None
     finally:
         c.stt.shutdown()
@@ -8050,6 +8931,33 @@ async def test_interrupted_restore_resumes_on_next_start(
     finally:
         again.stt.shutdown()
         again.db.close()
+    ctx3.db = Database(settings.db_path)                                                 # fixture の close 用
+
+
+async def test_recovery_warning_survives_exit_before_it_is_printed(
+        client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner, settings: Settings,
+        stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider, capsys: pytest.CaptureFixture[str]) -> None:
+    """復旧した起動が警告を出す前に止まっても、次の起動はもう一度復旧を知らせる。控えを消すのは警告を出した後（§2.4）。"""
+    # Arrange: DB が壊れ、起動が復旧したが、警告（_warn_recovery）を出す前に止まった
+    from minutes_local import __main__ as cli
+    backed_up = backup.create_backup(ctx3.db, settings.backups_dir)
+    await _completed_meeting(client3, runner3, ctx3)
+    ctx3.db.close()
+    settings.db_path.write_bytes(b"garbage" * 100)
+    first = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
+    first.stt.shutdown()
+    first.db.close()
+    # Act: 次の起動
+    second = await build_context(settings, stt_provider=stt_provider, llm_provider=llm_provider, hardware=GPU_HW, codec=FakeCodec())
+    try:
+        # Assert: 復旧を覚えていて知らせる。知らせた後は控えが無く、その次の起動は通常どおり
+        assert second.recovery is not None and second.recovery.restored_from == backed_up
+        cli._warn_recovery(second.recovery, settings.db_path)
+        assert "database was corrupt" in capsys.readouterr().err
+        assert backup.pending_recovery(settings.db_path) is None
+    finally:
+        second.stt.shutdown()
+        second.db.close()
     ctx3.db = Database(settings.db_path)                                                 # fixture の close 用
 
 
@@ -8450,8 +9358,11 @@ async def test_rebuild_tolerates_snapshot_that_is_not_an_object(client3: httpx.A
 # tests/test_users_lan.py
 from __future__ import annotations
 
+import errno
 import os
+import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -8544,6 +9455,131 @@ def test_generate_self_signed_certificate(tmp_path: Path) -> None:
     assert cert.exists() and key.exists()
     assert (key.stat().st_mode & 0o777) == 0o600
     assert set(certificate_hostnames(cert)) == {"minutes.local", "192.168.1.10"}
+
+
+def test_generate_self_signed_creates_key_owner_only_from_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """鍵を書いた後に締めるだけでは、その間は umask どおりの権限で読める（確認項目書 TL-03・AU-02 の作成時の権限）。"""
+    # Arrange: 既にある鍵の権限は緩い。鍵のディレクトリの中の os.open（鍵を書く一時ファイル）の引数を記録する
+    cert, key = tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem"
+    key.parent.mkdir()
+    key.write_bytes(b"old")
+    key.chmod(0o644)
+    opened: list[tuple[int, int]] = []
+    real_open = os.open
+
+    def recording_open(file: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if Path(file).parent == key.parent:
+            opened.append((flags, mode))
+        return real_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    # Act
+    generate_self_signed(cert, key, ["minutes.local"])
+    # Assert: 新しいファイルを作成の時点から 0600 で作り（既にあるファイルは開かない）、既にあった鍵を置き換える
+    assert opened
+    assert all(flags & os.O_CREAT and flags & os.O_EXCL and mode == 0o600 for flags, mode in opened)
+    if not sys.platform.startswith("win"):   # Windows の st_mode は ACL を表さない（データディレクトリの ACL で守る）
+        assert key.stat().st_mode & 0o777 == 0o600
+    assert key.read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
+
+
+def test_generate_self_signed_keeps_old_key_when_writing_new_key_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """鍵の書き込みが途中で失敗しても（ディスクの空きが無いなど）、前の鍵を消さず、書きかけのファイルも残さない。"""
+    # Arrange: 既にある鍵。鍵の書き込みは ENOSPC で失敗する（開いたファイルは閉じる）
+    cert, key = tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem"
+    key.parent.mkdir()
+    key.write_bytes(b"old key")
+    real_fdopen = os.fdopen
+
+    class FailingWriter:
+        def __init__(self, f: Any) -> None:
+            self._f = f
+
+        def __enter__(self) -> FailingWriter:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._f.close()
+
+        def fileno(self) -> int:
+            return int(self._f.fileno())
+
+        def flush(self) -> None:
+            self._f.flush()
+
+        def write(self, _data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *args, **kwargs: FailingWriter(real_fdopen(fd, *args, **kwargs)))
+    # Act
+    with pytest.raises(OSError):
+        generate_self_signed(cert, key, ["minutes.local"])
+    # Assert: 前の鍵がそのまま残り、一時ファイルも残らない
+    assert key.read_bytes() == b"old key"
+    assert sorted(p.name for p in key.parent.iterdir()) == ["key.pem"]
+
+
+def _record_created_dir_modes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:
+    """実際に作れた os.mkdir の mode だけを記録する（Phase 2 の test_phase1_server_compat.py と同じ。exist_ok の no-op を除く）。"""
+    created: dict[Path, int] = {}
+    real_mkdir = os.mkdir
+
+    def recording_mkdir(path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        created[Path(path)] = mode
+
+    monkeypatch.setattr(os, "mkdir", recording_mkdir)
+    return created
+
+
+@pytest.mark.parametrize("argv", [["doctor", "--init-tls", "--host", "minutes.local"], ["user", "add", "alice"]])
+def test_cli_before_serve_creates_data_dir_owner_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """serve より先に doctor --init-tls・user add を実行しても、データディレクトリは作成の瞬間から 0700（確認項目書 AU-02）。
+
+    Database の path.parent.mkdir と generate_self_signed の cert_path.parent.mkdir は、無いデータディレクトリを umask どおりに作る。
+    """
+    from minutes_local.__main__ import main
+    # Arrange: まだ無いデータディレクトリ
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    created = _record_created_dir_modes(monkeypatch)
+    # Act
+    code = main(argv)
+    # Assert
+    assert code == 0
+    assert created[data_dir] == 0o700
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows の st_mode は ACL を表さない。ACL は Phase 2 の restrict_to_current_user のテストで確かめる")
+@pytest.mark.parametrize("argv", [["doctor", "--init-tls"], ["user", "add", "alice"]])
+def test_cli_before_serve_tightens_existing_data_dir_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """既にあるデータディレクトリの権限が緩くても、鍵を作る・DB を開く前に締める（確認項目書 AU-02・TL-03）。"""
+    from minutes_local.__main__ import main
+    from minutes_local.auth import tls
+    from minutes_local.db import connection
+    # Arrange: 緩い権限のデータディレクトリ。鍵を作る・DB を開く時点のディレクトリの権限を記録する
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    data_dir.chmod(0o755)
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    modes: list[int] = []
+    real_generate, real_init = tls.generate_self_signed, connection.Database.__init__
+
+    def recording_generate(cert_path: Path, key_path: Path, hostnames: list[str]) -> None:
+        modes.append(data_dir.stat().st_mode & 0o777)
+        real_generate(cert_path, key_path, hostnames)
+
+    def recording_init(self: connection.Database, path: Path) -> None:
+        modes.append(data_dir.stat().st_mode & 0o777)
+        real_init(self, path)
+
+    monkeypatch.setattr(tls, "generate_self_signed", recording_generate)
+    monkeypatch.setattr(connection.Database, "__init__", recording_init)
+    # Act
+    code = main(argv)
+    # Assert
+    assert code == 0
+    assert modes and all(m == 0o700 for m in modes)
 
 
 @pytest.mark.parametrize("bind", ["0.0.0.0", "localhost", "::1"])
@@ -8640,11 +9676,15 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | §2 の判断 | テスト |
 | --- | --- |
 | Live：PUT 直後に生成、VAD なし、確定パイプラインに触れない、finalize 後に再利用 | `test_live_job_created_on_put_and_reused_after_finalize` |
+| STT の再実行が残した前の行（merge 済み）は Live の結果として再利用せず、STT をやり直す（§21 `handle_transcribe`）。merge 前の再実行は merge を通っていない Live の行を捨て、選んだモデルで撮り直す（§8 `request_rerun_stt`） | `test_rerun_after_live_reuse_transcribes_again`、`test_rerun_before_merge_does_not_reuse_live_rows` |
+| merge を通っていない Live の行（`merge_reason` が無い）は、STT に失敗した Chunk の gap を隠さない。前の版から残した行（`merge_reason` が付く）は版を問わず行として数える（§18 `render_lines`） | `test_failed_chunk_with_only_unmerged_live_rows_is_a_gap` |
 | Live State（RUNNING / DEGRADED / STOPPED） | `test_live_state_degrades_with_lag` |
 | Live の小区分既定オフと警告 | `test_live_disabled_on_small_tier_by_default` |
 | 話者ラベル割当・名前は利用者・LLM 入力の `[S1:名前]` | `test_diarize_assigns_labels_and_names_are_user_assigned` |
 | 話者分離の後に transcribe の再試行で segments を置き換えても話者を引き継ぐ（分離は再実行しない） | `test_transcribe_retry_after_diarize_keeps_speakers` |
+| STT の再実行は話者の名前（`meeting_speakers`）を消さず、新しい segments は前の話者を引き継ぐ（§8 `request_rerun_stt`） | `test_rerun_keeps_speaker_names_and_carries_speakers` |
 | 無音と判定した Chunk の手動 STT は分離を作り直し、拾い直した segments だけに話者を付ける（前の話者・名前付きのラベルは変えない） | `test_manual_transcribe_of_skipped_chunk_gets_speakers_without_relabeling` |
+| 話者の付いた segments が無くても、`meeting_speakers` にあるラベル（保存済みの名前）は分離の新しい話者に使わず、避けて振り直す（§21 `handle_diarize`・`_align_labels`） | `test_diarize_without_labelled_segments_does_not_reuse_saved_labels` |
 | 作り直した分離のラベルは、重なりの合計が最大になる 1 対 1 の対応で前のラベルを継ぐ（貪欲法ではない）。分かれた話者は重なりの大きい方だけが継ぎ、まとまった話者は 1 つだけ継ぎ、相手の無いラベルは新しいラベルになる（`_align_labels`） | `test_align_labels_maximizes_total_overlap_instead_of_taking_the_largest_pair_first`・`test_align_labels_handles_split_merged_and_unmatched_speakers` |
 | 手動 STT の Chunk が分離の実行中に完了したら、実行中の分離を pending に戻して結果を捨てさせ、その Chunk を含めて分離し直してから merge する（§8 `on_transcribe_completed`・`repo_phase3.requeue_running_job`） | `test_manual_stt_finishing_during_diarize_reruns_the_diarize` |
 | 分離が手動 STT の Chunk より先に終わっても merge を作らず（`on_diarize_finished` は全 Chunk の終端を待つ）、Chunk の完了で分離を作り直す | `test_diarize_finishing_before_manual_stt_does_not_merge_early` |
@@ -8662,6 +9702,11 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 実 Provider：無音 Chunk を挟んでも話者区間の時刻がずれない、上限は `max_speakers`、一時ファイルはデータディレクトリの中 | `test_assemble_timeline_pads_gaps_with_silence`、`test_pyannote_provider_keeps_absolute_time_across_skipped_chunk`、`test_speaker_after_silent_chunk_is_not_shifted` |
 | エコー除去 | `test_echo_from_system_is_dropped_on_mic` |
 | Chunk 単位言語判定・比率・混在時の要約言語 | `test_auto_detects_per_chunk_and_mixed_summary_language`、`test_dominant_language_selects_prompt`、`test_resolve_chunk_language_rules` |
+| STT の再実行中の言語比率はやり直しの結果（staged）で数え、公開中の前の行は残す。確信度の低い Chunk はやり直しの主言語にフォールバックする（§2.3・`repo_phase3.language_ratio`） | `test_rerun_language_ratio_counts_staged_results` |
+| やり直しの STT に失敗して failed にした Chunk は前の行を数え直し、その比率を保存する（§8 `on_transcribe_failed`） | `test_failed_rerun_chunk_counts_its_previous_rows_in_saved_ratio` |
+| その Chunk を再試行（`POST /jobs/{id}/retry`）で queued に戻したら、前の行を数えない比率を同じトランザクションで保存し直す（§20.5 `routes_jobs.retry`） | `test_retried_rerun_chunk_excludes_its_previous_rows_from_saved_ratio` |
+| 比率は merge が除いた行（`dup_of`・`echo_of`）を数えない。merge の後は公開中の行の比率と同じ（§6 `repo_phase3.language_ratio`） | `test_language_ratio_counts_only_rows_the_merge_publishes` |
+| 確信度の低い Chunk のフォールバック先の主言語は、音声の読み取り・判定を待った後に読み直した比率で決める（空なら ja。§21 `_run_stt`） | `test_low_confidence_fallback_rereads_ratio_after_audio_read` |
 | 圧縮の往復検証・不一致時の保持 | `test_compress_replaces_wav_after_roundtrip`、`test_compress_keeps_wav_when_roundtrip_mismatches`、`test_flac_codec_roundtrip_is_bit_exact`（実コーデック。`soundfile` がなければ skip） |
 | 圧縮と他の処理の競合（読み取りの読み直し・再実行後は切り替えない・残った WAV の掃除） | `test_reader_follows_chunk_replaced_by_compression`、`test_compress_does_not_switch_after_job_was_withdrawn`、`test_compress_retry_removes_wav_left_by_crash` |
 | バックアップ・整合性・再構築・逆同期 | `test_backup_prune_and_restore`、`test_rebuild_from_recordings`、`test_rebuild_keeps_end_time_from_phase2_snapshot`、`test_missing_chunk_is_reported_for_resync` |
@@ -8670,13 +9715,19 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 圧縮後の古い行を検証した圧縮ファイルへ向け直す。行が指すファイルが壊れていれば向け直し、健全なら向け直さない。代わりがなければ `missing` | `test_rebuild_relinks_chunk_compressed_after_backup`、`test_rebuild_relinks_only_when_existing_recording_is_corrupt`、`test_rebuild_relink_records_the_bytes_it_validated` |
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
-| VAD の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `handle_vad`） | `test_vad_rechecks_chunk_when_read_raises_os_error` |
+| VAD・STT（`_run_stt`）の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `_recover_unreadable_chunk`）。Live STT（`with_overlap=False`）は確かめ直さず、save_status を変えずに INVALID_AUDIO で止める（欠損の判定は確定の VAD・STT に任せ、後で読めれば確定の処理は進む） | `test_vad_rechecks_chunk_when_read_raises_os_error`、`test_stt_rechecks_chunk_when_read_raises_os_error`、`test_live_stt_read_failure_does_not_mark_chunk_missing` |
+| VAD・STT（Live STT を含む）・圧縮の音声の読み取りは、イベントループではなくデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切って TIMEOUT にする（missing にしない。圧縮は WAV のまま）。枠（`CHUNK_READ_MAX_WORKERS`）は確かめ直しとは別で、スレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT にする（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。どの枠でも同じ。STT が Overlap に使う前の Chunk の読み取りだけは、再試行にせず Overlap なしで続ける。§21 `_read_off_loop`）。圧縮の読み取りは確定のジョブ（VAD・STT）とも別の枠（`COMPRESS_READ_MAX_WORKERS`）で行い、止まった圧縮の読み取りが確定のジョブの枠を埋めない。Live STT の読み取りも別の枠（`LIVE_READ_MAX_WORKERS`。Runner の上限 `MAX_CONCURRENT_STT_LIMIT` と同じ数）で行い、止まった Live の読み取りが確定のジョブの枠を埋めない。圧縮の置き換えを追う行の読み直しは、共有の `_read_conn` ではなく読み取りのスレッドで開く専用の接続で行う（§21 `_lookup_chunk_isolated`） | Phase 2 `test_jobs.py` の `test_chunk_read_runs_off_event_loop_and_times_out`・`test_chunk_read_fails_fast_when_read_workers_are_busy`・`test_busy_read_slots_retry_without_using_attempts`・`test_transcribe_runs_without_overlap_when_no_read_slot_for_previous_chunk`（Phase 3 の handlers でも通る）、`test_compress_read_runs_off_event_loop_and_times_out`、`test_stalled_compress_reads_leave_read_slots_for_final_jobs`、`test_stalled_live_reads_leave_read_slots_for_final_jobs`、`test_reader_lookup_off_loop_does_not_use_shared_read_conn` |
+| 読み取り自体の `TimeoutError`（OSError の子。ETIMEDOUT など）は打ち切りと分け、読めないファイルとして確かめ直しを経て missing・INVALID_AUDIO にする。投げ直すのは上限の前に失敗で終わったときだけで、上限の時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT にする（§21 `_read_off_loop`） | `test_chunk_read_os_timeout_is_treated_as_unreadable`、Phase 2 `test_jobs.py` の `test_chunk_read_unfinished_at_deadline_is_job_timeout`・`test_chunk_read_failing_before_deadline_raises_read_error` |
+| STT が読めなかった Chunk も、lease が失効していれば missing にせず、修復済みなら missing にせず続ける。Overlap に使う前の Chunk が読めなければ Overlap なしで続け、どちらの Chunk も missing にしない（§21 `_run_stt`） | Phase 2 `test_jobs.py` の `test_transcribe_from_expired_lease_does_not_mark_chunk_missing`・`test_transcribe_does_not_mark_chunk_missing_after_repair`・`test_transcribe_with_unreadable_previous_chunk_runs_without_overlap`（Phase 3 の handlers でも通る） |
+| 修復の確かめ直しは書き込みロックの下で行い（修復と割り込まない）、`VAD_RECHECK_TIMEOUT_S` で打ち切る。打ち切ったら missing にせず、ロックを手放して TIMEOUT で再試行に回す。読み取りは共有の executor ではなく専用の上限付きのスレッド（`VAD_RECHECK_MAX_WORKERS`）で行い、打ち切った読み取りもスレッドが終わるまで枠を占め、枠が無ければ読み取りを始めずに TIMEOUT にする（枠は待たず、打ち切りと同じく回数 `max_attempts` を 1 回使う。VAD と STT で共有する。§21 `_recover_unreadable_chunk`） | Phase 2 `test_jobs.py` の `test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout`・`test_vad_repair_recheck_keeps_capacity_while_timed_out_reads_run`（Phase 3 の handlers でも通る） |
 | 起動時の復旧（バックアップあり / なし）で録音ファイルから作り直す。復元の途中で止まっても次の起動がやり直す | `test_startup_recovery_rebuilds_meetings_missing_from_database`、`test_interrupted_restore_resumes_on_next_start` |
+| 復旧の控えは警告を出してから消す。警告の前に止まっても次の起動がもう一度知らせる（§2.4・§22 `_warn_recovery`） | `test_recovery_warning_survives_exit_before_it_is_printed` |
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | CLI：同名の利用者の拒否と削除、serve の動作中は `doctor --rebuild` を断る | `test_user_cli_rejects_duplicate_name_and_removes_user`、`test_doctor_rebuild_refuses_while_server_is_running` |
+| CLI：serve より先の `doctor --init-tls`・`user add` も、データディレクトリを作成の瞬間から 0700 にし、既にあれば鍵を作る・DB を開く前に締める。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換える（その場で書き直すと、書き込みの失敗で前の鍵を失い、緩かった間に開かれた記述子から新しい鍵が読める。§19 `generate_self_signed`・§22 `_cmd_doctor`・`_cmd_user`） | `test_generate_self_signed_creates_key_owner_only_from_creation`、`test_generate_self_signed_keeps_old_key_when_writing_new_key_fails`、`test_cli_before_serve_creates_data_dir_owner_only`、`test_cli_before_serve_tightens_existing_data_dir_first` |
 | マイグレーション 009〜012 | `test_apply_phase3_moves_files_and_extends_job_types`、`test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id` |
-| Phase 2 の回帰 | Phase 2 §23 の 131 件（`test_phase1_contract.py` は物理パスのみ更新。`test_phase1_server_compat.py` は `recording_dir()` 経由なので無変更） |
+| Phase 2 の回帰 | Phase 2 §23 のテストの全件（`test_phase1_contract.py` は物理パスのみ更新。`test_phase1_server_compat.py` は `recording_dir()` 経由なので無変更） |
 
 ---
 
