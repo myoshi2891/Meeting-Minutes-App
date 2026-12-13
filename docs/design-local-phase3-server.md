@@ -3393,7 +3393,9 @@ def generate_self_signed(cert_path: Path, key_path: Path, hostnames: list[str], 
     # 鍵のパスへ置き換える（os.replace。同じディレクトリなので原子的）。作成の時点から 0600 にするのは確認項目書 TL-03（書いた後で chmod すると、
     # その間だけ umask どおりの権限で他者が読める）。既にある鍵をその場で切り詰めて書き直すと、書き込みの途中で失敗した・落ちたときに
     # 前の鍵も失い、権限が緩かった間に開かれたファイル記述子や別のハードリンクからは新しい鍵が読める（後から締めても、開いた記述子は読める）。
-    # 置き換えれば前の鍵の権限は引き継がない。失敗したら一時ファイルを消して投げ直す（前の鍵は残る）
+    # 置き換えれば前の鍵の権限は引き継がない。失敗したら一時ファイルを消して投げ直す（前の鍵は残る）。
+    # 前の鍵が残るのは置き換えより前の失敗だけ。置き換えた後に下の証明書の書き込みが失敗すると、新しい鍵と前の（または書きかけの）
+    # 証明書が組にならずに残り、serve --tls は読み込めない。doctor --init-tls をやり直せば両方を作り直す
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     fd, part_name = tempfile.mkstemp(prefix=f".{key_path.name}.", suffix=".part", dir=key_path.parent)
     part = Path(part_name)
@@ -5351,7 +5353,7 @@ Phase 2 §22 からの変更点。
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
-| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。失敗しても前の鍵が残る）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
+| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。前の鍵が残るのは鍵を置き換えるより前の失敗だけで、置き換えた後に証明書の書き込みが失敗すると、新しい鍵と前の・書きかけの証明書が組にならずに残り、`serve --tls` は読み込めない。`doctor --init-tls` をやり直せば両方を作り直す）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
 | `user add <name>` | DB を開く前に、データディレクトリを作成の瞬間から 0700 にし、既にあれば締める（serve より先に実行しても。確認項目書 AU-02。`user remove`・`user list` も同じ経路）。同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
 | `user remove <id>` | 利用者を削除する。トークンは次の要求から通らない。会議と録音は消さない。最後の 1 人のときは、再起動で単一利用者に戻ることを表示する。該当なしは終了コード 1 |
 
@@ -5458,6 +5460,31 @@ def _default_codec() -> AudioCodec | None:
     return FlacCodec()
 
 
+class UnsafeWindowsPythonError(RuntimeError):
+    """Windows で mkdir(mode=0o700) が新しいディレクトリの ACL を締めない Python の版で起動しようとした（require_windows_mkdir_acl）。"""
+
+
+def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, ...] | None = None) -> None:
+    """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
+    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 以降。CVE-2024-4030）でなければ UnsafeWindowsPythonError を投げる。
+
+    それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
+    他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
+    Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
+    取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
+    引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
+    """
+    platform = sys.platform if platform is None else platform
+    version = tuple(sys.version_info[:3]) if version is None else version
+    if not platform.startswith("win"):
+        return
+    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4):
+        found = ".".join(str(v) for v in version)
+        raise UnsafeWindowsPythonError(
+            f"Python {found} on Windows does not restrict new directories created with mode 0o700 (CVE-2024-4030). "
+            "Use Python 3.11.10 or later, 3.12.4 or later, or 3.13+.")
+
+
 def restrict_to_current_user(path: Path) -> None:
     """ディレクトリを現在の OS ユーザーだけが使えるようにする（録音・トークン・DB を置く）。
 
@@ -5502,7 +5529,10 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
     # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
-    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    # 確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
+    # だけに開く ACL にする（Python 3.11.10・3.12.4 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
+    # __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
+    # restrict_to_current_user
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -5601,7 +5631,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, restrict_to_current_user, rotate_token
+from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
+                        require_windows_mkdir_acl, restrict_to_current_user, rotate_token)
 from .config import NetworkDataDirError, Settings, settings_from_env
 from .storage.backup import Recovery, finish_recovery
 
@@ -5673,7 +5704,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         from .auth.tls import generate_self_signed
         hosts = args.host or ["127.0.0.1"]
         # serve より先に実行しても、鍵を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも締めてから作る（確認項目書 AU-02・TL-03。
-        # generate_self_signed の mkdir は無いデータディレクトリを umask どおりに作る。Windows の鍵は締めたディレクトリの ACL を継承する）
+        # generate_self_signed の mkdir は無いデータディレクトリを umask どおりに作る。Windows の鍵は締めたディレクトリの ACL を継承する。
+        # Windows で mode が効かない Python は main が先に断る（require_windows_mkdir_acl））
         s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         restrict_to_current_user(s.data_dir)
         generate_self_signed(s.tls_cert_path, s.tls_key_path, hosts)
@@ -5730,7 +5762,8 @@ def _cmd_user(args: argparse.Namespace) -> int:
     from .db.migrations_phase3 import apply_phase3
     s = settings_from_env()
     # serve より先に user add を実行しても、DB を置くデータディレクトリを作成の瞬間から 0700 にし、既にあるものも DB を開く前に締める
-    # （確認項目書 AU-02。Database の path.parent.mkdir は無いデータディレクトリを umask どおりに作る）。list・remove も同じ経路
+    # （確認項目書 AU-02。Database の path.parent.mkdir は無いデータディレクトリを umask どおりに作る。Windows で mode が効かない Python は
+    # main が先に断る（require_windows_mkdir_acl））。list・remove も同じ経路
     s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     restrict_to_current_user(s.data_dir)
     db = Database(s.db_path)
@@ -5864,8 +5897,10 @@ def main(argv: list[str] | None = None) -> int:
     p_user.set_defaults(fn=_cmd_user)
     args = parser.parse_args(argv)
     try:
+        # データディレクトリに触れる前に、Windows で mkdir(mode=0o700) が ACL を締めない Python を断る（bootstrap.require_windows_mkdir_acl）
+        require_windows_mkdir_acl()
         return int(args.fn(args))
-    except NetworkDataDirError as e:
+    except (NetworkDataDirError, UnsafeWindowsPythonError) as e:
         # データディレクトリに何もしないまま終わる（ロック・ACL・トークン・DB に触れない）
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -9580,6 +9615,25 @@ def test_cli_before_serve_tightens_existing_data_dir_first(tmp_path: Path, monke
     # Assert
     assert code == 0
     assert modes and all(m == 0o700 for m in modes)
+
+
+@pytest.mark.parametrize("argv", [["doctor", "--init-tls", "--host", "minutes.local"], ["user", "add", "alice"], ["user", "list"]])
+def test_cli_before_serve_refuses_windows_python_without_mkdir_acl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                   capsys: pytest.CaptureFixture[str], argv: list[str]) -> None:
+    """Windows の古い Python（mkdir(mode=0o700) が ACL を締めない。CVE-2024-4030）では、serve より先のコマンドもデータディレクトリを作らない（AU-02）。"""
+    # Arrange: Windows の 3.11.9 として確かめさせる。まだ無いデータディレクトリ
+    from minutes_local import __main__ as cli
+    from minutes_local import bootstrap
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    real_check = bootstrap.require_windows_mkdir_acl
+    monkeypatch.setattr(cli, "require_windows_mkdir_acl", lambda: real_check("win32", (3, 11, 9)))
+    # Act
+    code = cli.main(argv)
+    # Assert: 鍵も DB も作らずに 2 で終わる
+    assert code == 2
+    assert not data_dir.exists()
+    assert "CVE-2024-4030" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("bind", ["0.0.0.0", "localhost", "::1"])

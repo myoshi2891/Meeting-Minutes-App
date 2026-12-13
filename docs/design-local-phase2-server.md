@@ -2911,7 +2911,7 @@ stateDiagram-v2
 | 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。確かめ直しの枠が無いときは回数を使う）。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す（投げ直すのは上限の前に失敗で終わったときだけ。終わったかどうかは上限の時点で決め、その時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT）。STT の前の Chunk の打ち切り・枠が無いとき（`ReadSlotBusyError`）は Overlap なしで続ける（待たない） | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
-| lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
+| lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。STT の再実行が `pending` に戻して残した前の結果）があるか、会議に実行中（`leased` / `processing`）の merge があれば、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。どれでもなければ同じトランザクションで消してから入れる（merge を通っていない行はどの版にも載っていない）。どちらでも完了済みの merge ジョブを消し（初めての完了でも）、`on_transcribe_completed` → `ensure_merge_job` が作り直す | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。merge を通った行をその場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける。実行中の merge の書き込みの後にコミットした結果は版に入らず、一意制約で merge も作れない（staged なら、Runner が merge の完了を記録するときに入れ替え待ちを見て作り直す） |
 | 旧ワーカーの merge 書き込み | `handlers.handle_merge` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば transcript・会議の `transcribed`・要約ジョブのどれも書かない | 回数切れで `failed` になった merge ジョブを残したまま transcript の版が進み、要約ジョブが作られて会議が `completed` まで進む。lease を取り直した新しいワーカーと二重に merge すると版が 2 回進む |
 | 旧ワーカーの要約書き込み | `handlers.handle_summary` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば要約も会議の `completed` も書かない | Sweeper が回数切れで `failed`（会議も `failed`）にした後に書くと、要約の結果を誰も確かめないまま会議が `completed` に戻る。`finish_job` の条件はジョブ行しか守らない |
 | 合成の間に transcript の版が進んだ要約 | `handlers.handle_summary` が書き込みトランザクションで会議の `transcript_version` を読み直し、合成に使った版と違えば要約を保存せず、会議も `completed` にしない。`repo.requeue_job` で同じ行を `pending` に戻す（試行回数は戻す。lease を外すので Runner の `finish_job` は 0 行）。合成・検証が失敗したときは、`handle_summary` が合成に使った版を `JobError.input_transcript_version` に付けて投げ、Runner の `_on_failure` が失敗を記録する書き込みトランザクションの中で今の版と比べる。進んでいれば失敗として記録せずに同じく戻す（古い版に対する失敗。版が同じなら従来どおり失敗として記録する）。比較と記録を別のトランザクションにすると、その間に merge が版を進めたとき `failed` になる。合成の途中でワーカーが落ちたとき（失敗の報告が無い）は、`handle_summary` が合成の前にジョブの行へ控えた版（`repo.record_input_transcript_version`。`lease_job` が消す）を Sweeper が回収のトランザクションで今の版と比べ、進んでいれば回数切れでも同じく戻す（§14） | 撮り直しの入れ替え・手動 STT の後の merge が合成中に版を進めると、merge の `on_merge_completed` は要約ジョブを一意制約で作れない。そのまま保存すると、新しい版の transcript に古い版の要約が組になり、会議は `completed` になる |
@@ -4098,9 +4098,12 @@ _REL_DAY_JA = r"(?:明後日|明日)"
 # 来年度末に提出」の別の年の時刻と「来年度末」を寄せ集めて deadline の「来年度末午後5時」を裏付けてしまう
 # 月の後ろの番号の付いた週（「来年11月第2週」「来年11月の第2週金曜」）も 1 つの表現にする（相対の月の時期と同じ）。外すと「来年11月」に縮み、
 # quote の「来年11月第3週」が裏付けてしまう。月の無い週（「来年第2週金曜」）も同じ（外すと「来年」と「金曜」に分かれ、quote の「来年」と別の句の「金曜」で通る）
+# 時期の後ろの曜日（「来年11月末金曜」「来年度末の金曜日」）も 1 つの表現にする（_MONTH_PERIOD_JA の「11月末金曜」と同じ）。外すと「来年11月末」と
+# 「金曜」に分かれ、quote の「来年11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。
+# 時期の無い「来年11月金曜」には付けない（_MONTH_PERIOD_JA も時期の無い「11月金曜」には付けない）
 _REL_YEAR_JA = (
     rf"(?:再来年|来年|今年|去年)(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
-    r"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?)"
+    rf"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け){_DATE_WEEKDAY_JA})?)"
 )
 # 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
 # 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
@@ -4249,7 +4252,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
-    月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」では通らない。
+    月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
     日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
@@ -6014,6 +6017,31 @@ def read_token(path: Path) -> str | None:
     return path.read_text(encoding="ascii").strip() or None
 
 
+class UnsafeWindowsPythonError(RuntimeError):
+    """Windows で mkdir(mode=0o700) が新しいディレクトリの ACL を締めない Python の版で起動しようとした（require_windows_mkdir_acl）。"""
+
+
+def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, ...] | None = None) -> None:
+    """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
+    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 以降。CVE-2024-4030）でなければ UnsafeWindowsPythonError を投げる。
+
+    それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
+    他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
+    Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
+    取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
+    引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
+    """
+    platform = sys.platform if platform is None else platform
+    version = tuple(sys.version_info[:3]) if version is None else version
+    if not platform.startswith("win"):
+        return
+    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4):
+        found = ".".join(str(v) for v in version)
+        raise UnsafeWindowsPythonError(
+            f"Python {found} on Windows does not restrict new directories created with mode 0o700 (CVE-2024-4030). "
+            "Use Python 3.11.10 or later, 3.12.4 or later, or 3.13+.")
+
+
 def restrict_to_current_user(path: Path) -> None:
     """ディレクトリを現在の OS ユーザーだけが使えるようにする（録音・トークン・DB を置く）。
 
@@ -6058,7 +6086,10 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
     # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
-    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    # 確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
+    # だけに開く ACL にする（Python 3.11.10・3.12.4 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
+    # __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
+    # restrict_to_current_user
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -6122,7 +6153,8 @@ import asyncio
 import os
 import sys
 
-from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
+from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
+                        require_windows_mkdir_acl, rotate_token)
 from .config import NetworkDataDirError, settings_from_env
 
 
@@ -6225,8 +6257,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor").set_defaults(fn=_cmd_doctor)
     args = parser.parse_args(argv)
     try:
+        # データディレクトリに触れる前に、Windows で mkdir(mode=0o700) が ACL を締めない Python を断る（bootstrap.require_windows_mkdir_acl）
+        require_windows_mkdir_acl()
         return int(args.fn(args))
-    except NetworkDataDirError as e:
+    except (NetworkDataDirError, UnsafeWindowsPythonError) as e:
         # データディレクトリに何もしないまま終わる（ロック・ACL・トークン・DB に触れない）
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -6236,7 +6270,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7657,6 +7691,47 @@ def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: py
     # Assert: どのコマンドもデータディレクトリに触れずに 2 で終わる
     assert codes == [2, 2, 2] and touched == []
     assert "network location" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("version", [(3, 11, 9), (3, 12, 0), (3, 12, 3)])
+def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(version: tuple[int, ...]) -> None:
+    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 より前・3.12.0〜3.12.3。CVE-2024-4030）は断る（確認項目書 AU-02）。"""
+    # Arrange
+    from minutes_local.bootstrap import UnsafeWindowsPythonError, require_windows_mkdir_acl
+    # Act / Assert
+    with pytest.raises(UnsafeWindowsPythonError, match="CVE-2024-4030"):
+        require_windows_mkdir_acl("win32", version)
+
+
+@pytest.mark.parametrize(("platform", "version"), [("win32", (3, 11, 10)), ("win32", (3, 12, 4)), ("win32", (3, 13, 0)),
+                                                   ("linux", (3, 11, 2)), ("linux", (3, 12, 3)), ("darwin", (3, 11, 0))])
+def test_require_windows_mkdir_acl_accepts_fixed_windows_python_and_other_os(platform: str, version: tuple[int, ...]) -> None:
+    """断るのは Windows の古い版だけ。Windows 以外は mode が効くので、修正を版を変えずに取り込むディストリビューションの Python（3.11.2・3.12.3 など）も通す。"""
+    # Arrange
+    from minutes_local.bootstrap import require_windows_mkdir_acl
+    # Act / Assert: 例外にならない
+    require_windows_mkdir_acl(platform, version)
+
+
+def test_cli_refuses_windows_python_without_mkdir_acl_before_touching_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """Windows の古い Python では、どのコマンドもデータディレクトリを作らずに 2 で終わる（mode が効かず、締めるまで親の ACL のまま）。"""
+    # Arrange: Windows の 3.12.3 として確かめさせ、ロックと build_context で止める（断られずに進んでも、実際には作らない）
+    from minutes_local import __main__ as cli
+    from minutes_local import bootstrap
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    real_check = bootstrap.require_windows_mkdir_acl
+    monkeypatch.setattr(cli, "require_windows_mkdir_acl", lambda: real_check("win32", (3, 12, 3)))
+    touched: list[object] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda d: touched.append(d))
+    monkeypatch.setattr(cli, "build_context", lambda *a, **k: touched.append(a))
+    # Act
+    codes = [cli.main(["serve"]), cli.main(["doctor"]), cli.main(["token"])]
+    # Assert: データディレクトリを作らず、ロックも build_context も呼ばない
+    assert codes == [2, 2, 2] and touched == []
+    assert not data_dir.exists()
+    assert "CVE-2024-4030" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("data_dir", [r"\\?\C:\minutes", r"C:\minutes", "C://minutes", "/srv/minutes", "private/phase1-data"])
@@ -9865,6 +9940,11 @@ def test_numbered_month_period_is_one_expression() -> None:
     assert reasons_for("11月末金曜", "鈴木さんが11月末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("11月末金曜", "鈴木さんが11月末木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来月上旬金曜", "鈴木さんが来月上旬に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 相対の年の月・年度の時期の後ろの曜日（「来年11月末金曜」「来年度末の金曜日」）も 1 つの表現。別の句の曜日を寄せ集めて裏付けない
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末の金曜日に見積もりを出します") == []
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年度末金曜", "鈴木さんが来年度末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
 def test_month_period_shojun_is_one_expression() -> None:
