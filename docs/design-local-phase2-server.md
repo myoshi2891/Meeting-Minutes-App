@@ -6021,25 +6021,31 @@ class UnsafeWindowsPythonError(RuntimeError):
     """Windows で mkdir(mode=0o700) が新しいディレクトリの ACL を締めない Python の版で起動しようとした（require_windows_mkdir_acl）。"""
 
 
-def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, ...] | None = None) -> None:
+def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, int, int, str, int] | None = None) -> None:
     """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
-    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 以降。CVE-2024-4030）でなければ UnsafeWindowsPythonError を投げる。
+    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
+    UnsafeWindowsPythonError を投げる。
 
     それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
     他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
     Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
     取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
-    引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
+    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。3.13.0a1〜a6 は版の番号が正式版と同じ
+    (3, 13, 0) なので、リリースレベルまで比べないと通してしまう。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
+    < "final"）がそのまま版の順になる。引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
     """
     platform = sys.platform if platform is None else platform
-    version = tuple(sys.version_info[:3]) if version is None else version
+    if version is None:
+        info = sys.version_info
+        version = (info.major, info.minor, info.micro, info.releaselevel, info.serial)
     if not platform.startswith("win"):
         return
-    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4):
-        found = ".".join(str(v) for v in version)
+    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4) or (3, 13, 0) <= version < (3, 13, 0, "beta", 1):
+        major, minor, micro, level, serial = version
+        found = f"{major}.{minor}.{micro}" + ("" if level == "final" else f" ({level} {serial})")
         raise UnsafeWindowsPythonError(
             f"Python {found} on Windows does not restrict new directories created with mode 0o700 (CVE-2024-4030). "
-            "Use Python 3.11.10 or later, 3.12.4 or later, or 3.13+.")
+            "Use Python 3.11.10 or later, 3.12.4 or later, or 3.13.0b1 or later.")
 
 
 def restrict_to_current_user(path: Path) -> None:
@@ -6087,7 +6093,7 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     """
     # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
     # 確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
-    # だけに開く ACL にする（Python 3.11.10・3.12.4 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
+    # だけに開く ACL にする（Python 3.11.10・3.12.4・3.13.0b1 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
     # __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
     # restrict_to_current_user
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -7693,9 +7699,11 @@ def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: py
     assert "network location" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("version", [(3, 11, 9), (3, 12, 0), (3, 12, 3)])
-def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(version: tuple[int, ...]) -> None:
-    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 より前・3.12.0〜3.12.3。CVE-2024-4030）は断る（確認項目書 AU-02）。"""
+@pytest.mark.parametrize("version", [(3, 11, 9, "final", 0), (3, 12, 0, "final", 0), (3, 12, 3, "final", 0),
+                                     (3, 13, 0, "alpha", 1), (3, 13, 0, "alpha", 6)])
+def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(version: tuple[int, int, int, str, int]) -> None:
+    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。CVE-2024-4030）は
+    断る（確認項目書 AU-02）。3.13.0 の先行版は版の番号が正式版と同じなので、リリースレベルで見分ける。"""
     # Arrange
     from minutes_local.bootstrap import UnsafeWindowsPythonError, require_windows_mkdir_acl
     # Act / Assert
@@ -7703,9 +7711,12 @@ def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(vers
         require_windows_mkdir_acl("win32", version)
 
 
-@pytest.mark.parametrize(("platform", "version"), [("win32", (3, 11, 10)), ("win32", (3, 12, 4)), ("win32", (3, 13, 0)),
-                                                   ("linux", (3, 11, 2)), ("linux", (3, 12, 3)), ("darwin", (3, 11, 0))])
-def test_require_windows_mkdir_acl_accepts_fixed_windows_python_and_other_os(platform: str, version: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(("platform", "version"), [("win32", (3, 11, 10, "final", 0)), ("win32", (3, 12, 4, "final", 0)),
+                                                   ("win32", (3, 13, 0, "beta", 1)), ("win32", (3, 13, 0, "final", 0)),
+                                                   ("win32", (3, 14, 0, "alpha", 1)), ("linux", (3, 11, 2, "final", 0)),
+                                                   ("linux", (3, 12, 3, "final", 0)), ("darwin", (3, 11, 0, "final", 0))])
+def test_require_windows_mkdir_acl_accepts_fixed_windows_python_and_other_os(platform: str,
+                                                                             version: tuple[int, int, int, str, int]) -> None:
     """断るのは Windows の古い版だけ。Windows 以外は mode が効くので、修正を版を変えずに取り込むディストリビューションの Python（3.11.2・3.12.3 など）も通す。"""
     # Arrange
     from minutes_local.bootstrap import require_windows_mkdir_acl
@@ -7722,7 +7733,7 @@ def test_cli_refuses_windows_python_without_mkdir_acl_before_touching_data_dir(t
     data_dir = tmp_path / "data"
     monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
     real_check = bootstrap.require_windows_mkdir_acl
-    monkeypatch.setattr(cli, "require_windows_mkdir_acl", lambda: real_check("win32", (3, 12, 3)))
+    monkeypatch.setattr(cli, "require_windows_mkdir_acl", lambda: real_check("win32", (3, 12, 3, "final", 0)))
     touched: list[object] = []
     monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda d: touched.append(d))
     monkeypatch.setattr(cli, "build_context", lambda *a, **k: touched.append(a))
