@@ -1255,7 +1255,7 @@ minutes_local/
 | パッケージング | 内容 |
 | --- | --- |
 | 配布 | `pipx install minutes-local`（PyPI または wheel ファイル）。GPU 向けは `minutes-local[cuda]` extra で CTranslate2 の CUDA ビルドを引く |
-| Python | 3.11 以上。Windows では 3.11.10 以上（3.12 系は 3.12.4 以上、3.13 系は先行版の 3.13.0b1 以上）が要り、それより前の版（先行版の 3.11.10rc1・3.12.4rc1・3.13.0a1〜a6 を含む。版の番号は正式版と同じなので、リリースレベルで見分ける）ではどのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（`require_windows_mkdir_acl`）。Windows の `mkdir(mode=0o700)` が新しいデータディレクトリを作成の瞬間から現在のユーザーと管理者だけに開く ACL にするのがこの版からで（CVE-2024-4030）、それより前は mode を無視して親の ACL を継承し、`restrict_to_current_user` で締めるまでの間、他の利用者から開ける。Windows 以外は mode が効くので版を問わない（`requires-python` で上げると、修正を版を変えずに取り込むディストリビューションの Python まで締め出す。詳細設計 server §22） |
+| Python | 3.11 以上。Windows では 3.11.10 以上（3.12 系は 3.12.4 以上、3.13 系は先行版の 3.13.0b1 以上）が要り、それより前の版（先行版の 3.11.10rc1・3.12.4rc1・3.13.0a1〜a6 を含む。版の番号は正式版と同じなので、リリースレベルで見分ける）ではどのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（`require_windows_mkdir_acl`）。Windows の `mkdir(mode=0o700)` が新しいデータディレクトリを作成の瞬間から現在のユーザーと管理者だけに開く ACL にするのがこの版からで（CVE-2024-4030）、それより前は mode を無視して親の ACL を継承し、`restrict_to_current_user` で締めるまでの間、他の利用者から開ける。ただし英語以外の Windows では、3.13.0b1 の `mkdir(mode=0o700)` が ACL の作成に失敗して `OSError`（WinError 1332）を投げ、新しいデータディレクトリを確実には作れないので、3.13.0b2 以上を勧める（gh-118773。3.13.0b2 で修正された。ACL を締めないまま作るのではなく作成が失敗するので、`require_windows_mkdir_acl` は 3.13.0b1 を断らない。3.11・3.12 の境目と英語の Windows はこのまま）。Windows 以外は mode が効くので版を問わない（`requires-python` で上げると、修正を版を変えずに取り込むディストリビューションの Python まで締め出す。詳細設計 server §22） |
 | 主要依存 | fastapi, uvicorn, faster-whisper, onnxruntime（Silero）, httpx（Ollama）, psutil |
 | 起動 | `minutes-local serve`。初回は `minutes-local doctor` でハードウェア・モデル配置・Ollama 到達性を診断 |
 | 静的ファイル | ブラウザアプリのビルド成果物を同梱し `GET /` で配信する（Phase 1 §4.3 の Cookie 方式が使える） |
