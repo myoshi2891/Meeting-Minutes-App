@@ -4036,7 +4036,8 @@ _TIME_EN = r"\d{1,2}(?::\d{2})? ?(?:am|pm)"
 _TIME_OF_DAY_JA = r"(?:午前|午後)"
 # 日付・曜日の後ろに付く時刻と時間帯（「の」は挟んでよい）。日付（「11月20日」「来月20日」）と曜日（「来週金曜」「月曜日」）で共有する。
 # 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
-# 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）
+# 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）。
+# 文の終わり（「。」「！」「？」）は改行で残るので挟めない（「明日？午後5時」「11/20。17:00」は別々の表現になる）
 # 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
 _TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
@@ -4254,6 +4255,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
     月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
     日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
+    日本語・数字の表現は文の終わり（「。」「！」「？」）をまたがない（_hint_text）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
+    別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
@@ -4291,11 +4294,14 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
 def _quote_hints(quote: str) -> set[str]:
     """quote の期限の表現（_hint_key でそろえた形）。
 
-    日本語・数字の表現は正規化した文字列（_hint_text。数字と数字の間の区切りだけは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わない）。英語の表現（英字を含むもの）は
+    日本語・数字の表現は正規化した文字列（_hint_text。文の終わりは改行で、数字と数字の間の区切りは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わず、文の終わりはまたがない）。英語の表現（英字を含むもの）は
     そこから捨て、正規化前の quote（_spaced。区切りを空白に置き換える）から語の境目つきで切り出す（_EN_DEADLINE_HINTS）。
     正規化した文字列では語の境目が分からず、「Simon day」が「monday」に、「meow」が「eow」に当たる。
     日付・日本語の曜日に付いた英語の時刻（「11/20 5pm」の「5pm」）は日本語の表現（「11/20 5pm」）が使ったので、英語の表現からは除く
-    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す
+    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す。
+    _spaced は文の終わりも空白にするので、文の終わりの直後の英語の時刻（「11/20。5pm」の「5pm」）も日付に付いたものとして除く。日本語の表現は
+    文をまたがず「11/20」だけになるので、この時刻はどちらにも数えない（時刻だけの deadline「5pm」は通らない。通さない側に倒す既知の制限で、
+    文の終わりを区切る前から同じ）
     """
     japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
     english = {_hint_key(m) for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(quote)))}
@@ -4317,15 +4323,24 @@ _SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・
 _DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
 
 
+# 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。_hint_text が改行 1 つで残す。
+# 「.」（「．」も NFKC で「.」になる）は含めない。「5 p.m.」「Fri.」の略記や数字の間（「2026.12.1」）にも現れ、文の終わりと見分けられない
+_SENTENCE_END = re.compile(r"[。!?]+")
+
+
 def _hint_text(text: str) -> str:
-    """期限の表現を切り出す文字列。normalize と同じ形にし、数字と数字の間の区切りだけを空白 1 つで残す。
+    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間の区切りを空白 1 つで残す。
 
     normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
     （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。
-    deadline と quote の両方をこれで切り出し、_hint_key が区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
+    文の終わり（「。」「！」「？」）も落とすと、quote の「来年11月末。金曜に提出」が「来年11月末金曜」になり、別の文の時期と曜日を
+    寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。空白で残すと、時刻の前の空白を許す表現（_TIME_SUFFIX の「明日 午後5時」、
+    数字の間の「11/20 17:00」）が文をまたいでつながるので、どの表現も当てない改行で残す。読点・「の」は従来どおり落とす（「来週、金曜」を問わない）。
+    deadline と quote の両方をこれで切り出し、_hint_key が数字の間の区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
     """
     s = unicodedata.normalize("NFKC", text).lower()
-    return " ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(s))
+    return "\n".join(" ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(sentence))
+                     for sentence in _SENTENCE_END.split(s))
 
 
 def _spaced(quote: str) -> str:
@@ -6023,15 +6038,17 @@ class UnsafeWindowsPythonError(RuntimeError):
 
 def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, int, int, str, int] | None = None) -> None:
     """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
-    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
+    ACL にする Python（3.11 は 3.11.10 の正式版から、3.12 は 3.12.4 の正式版から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
     UnsafeWindowsPythonError を投げる。
 
     それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
     他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
     Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
     取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
-    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。3.13.0a1〜a6 は版の番号が正式版と同じ
-    (3, 13, 0) なので、リリースレベルまで比べないと通してしまう。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
+    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。先行版は版の番号が正式版と同じ（3.11.10rc1 は
+    (3, 11, 10, "candidate", 1)、3.13.0a1〜a6 は (3, 13, 0, "alpha", …)）なので、リリースレベルまで比べないと通してしまう。境目も
+    (3, 11, 10, "final", 0) のように 5 つ組で書く。3 つ組の (3, 11, 10) と比べると、前が同じで短いタプルが小さいとみなされ、
+    3.11.10rc1・3.12.4rc1 が境目以上になって通る。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
     < "final"）がそのまま版の順になる。引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
     """
     platform = sys.platform if platform is None else platform
@@ -6040,7 +6057,8 @@ def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, i
         version = (info.major, info.minor, info.micro, info.releaselevel, info.serial)
     if not platform.startswith("win"):
         return
-    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4) or (3, 13, 0) <= version < (3, 13, 0, "beta", 1):
+    if (version < (3, 11, 10, "final", 0) or (3, 12, 0, "alpha", 0) <= version < (3, 12, 4, "final", 0)
+            or (3, 13, 0, "alpha", 0) <= version < (3, 13, 0, "beta", 1)):
         major, minor, micro, level, serial = version
         found = f"{major}.{minor}.{micro}" + ("" if level == "final" else f" ({level} {serial})")
         raise UnsafeWindowsPythonError(
@@ -6276,7 +6294,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。版の番号が境目と同じ先行版の 3.11.10rc1・3.12.4rc1 も含む。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7699,11 +7717,13 @@ def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: py
     assert "network location" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("version", [(3, 11, 9, "final", 0), (3, 12, 0, "final", 0), (3, 12, 3, "final", 0),
-                                     (3, 13, 0, "alpha", 1), (3, 13, 0, "alpha", 6)])
+@pytest.mark.parametrize("version", [(3, 11, 9, "final", 0), (3, 11, 10, "candidate", 1), (3, 12, 0, "final", 0),
+                                     (3, 12, 3, "final", 0), (3, 12, 4, "candidate", 1), (3, 13, 0, "alpha", 1),
+                                     (3, 13, 0, "alpha", 6)])
 def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(version: tuple[int, int, int, str, int]) -> None:
-    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。CVE-2024-4030）は
-    断る（確認項目書 AU-02）。3.13.0 の先行版は版の番号が正式版と同じなので、リリースレベルで見分ける。"""
+    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 の正式版より前・3.12.0〜3.12.3・3.13.0a1〜a6。
+    CVE-2024-4030）は断る（確認項目書 AU-02）。先行版は版の番号が正式版と同じなので、リリースレベルで見分ける。3.11.10rc1・3.12.4rc1 は
+    境目の正式版より前なので断る（3 つ組の (3, 11, 10) と比べると境目以上とみなされて通る）。"""
     # Arrange
     from minutes_local.bootstrap import UnsafeWindowsPythonError, require_windows_mkdir_acl
     # Act / Assert
@@ -9958,6 +9978,41 @@ def test_numbered_month_period_is_one_expression() -> None:
     assert reasons_for("来年度末金曜", "鈴木さんが来年度末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
+@pytest.mark.parametrize(("deadline", "quote"), [("来年11月末金曜", "鈴木さんが来年11月末。金曜に提出します"),
+                                                 ("11月末金曜", "鈴木さんが11月末！金曜に提出します"),
+                                                 ("明日午後5時", "鈴木さんが明日？午後5時に提出します"),
+                                                 ("11/20 17:00", "鈴木さんが11/20。17:00に提出します")])
+def test_deadline_expression_does_not_cross_sentence_end(deadline: str, quote: str) -> None:
+    """期限の表現は文の終わり（「。」「！」「？」）をまたがない。別の文の時期と曜日・日と時刻・日付と時刻を寄せ集めて
+    1 つの表現にし、deadline を裏付けない（段 5。数字と数字の間の「。」も同じ）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000053"
+    index = SegmentIndex({sid: quote})
+    item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+            "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), index)
+    # Assert
+    assert [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"] == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
+    """同じ文の中なら、読点・「の」を挟んでも 1 つの表現のまま通る（区切りの違いを問わない。文の終わりだけを境目にする）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000054"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末の金曜日に見積もりを出します") == []
+    assert reasons_for("来週金曜", "鈴木さんが来週、金曜に見積もりを出します") == []
+    assert reasons_for("11/20 17:00", "鈴木さんが11/20、17:00に提出します") == []
+
+
 def test_month_period_shojun_is_one_expression() -> None:
     """「初旬」も月の時期。「来月初旬」は 1 つの表現で、quote の「来月中に」「来月上旬」「今月初旬」は裏付けない（段 5）。"""
     # Arrange
@@ -11495,7 +11550,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | duplicate job / duplicate segment | `test_lease_is_exclusive`、`test_list_and_finalize`（finalize 冪等） |
 | DLQ = failed + 再試行 | `test_retry_failed_job_via_api`、`test_failed_chunk_blocks_until_excluded` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | AI 再生成 / Manual Notes 保護 | `test_regenerate_creates_new_version_and_keeps_notes` |
 | Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing` |

@@ -3395,7 +3395,8 @@ def generate_self_signed(cert_path: Path, key_path: Path, hostnames: list[str], 
     # 前の鍵も失い、権限が緩かった間に開かれたファイル記述子や別のハードリンクからは新しい鍵が読める（後から締めても、開いた記述子は読める）。
     # 置き換えれば前の鍵の権限は引き継がない。失敗したら一時ファイルを消して投げ直す（前の鍵は残る）。
     # 前の鍵が残るのは置き換えより前の失敗だけ。置き換えた後に下の証明書の書き込みが失敗すると、新しい鍵と前の（または書きかけの）
-    # 証明書が組にならずに残り、serve --tls は読み込めない。doctor --init-tls をやり直せば両方を作り直す
+    # 証明書が組にならずに残り、serve --tls は読み込めない。前と同じ --host を付けて doctor --init-tls をやり直せば両方を作り直す
+    # （--host を省くと 127.0.0.1 だけの証明書になり、LAN の端末からは名前の不一致で検証に通らない）。作り直した証明書は各端末で受け入れ直す
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     fd, part_name = tempfile.mkstemp(prefix=f".{key_path.name}.", suffix=".part", dir=key_path.parent)
     part = Path(part_name)
@@ -5353,7 +5354,7 @@ Phase 2 §22 からの変更点。
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
-| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。前の鍵が残るのは鍵を置き換えるより前の失敗だけで、置き換えた後に証明書の書き込みが失敗すると、新しい鍵と前の・書きかけの証明書が組にならずに残り、`serve --tls` は読み込めない。`doctor --init-tls` をやり直せば両方を作り直す）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
+| `doctor --init-tls [--host …]` | 証明書を作って終了する（DB もロックも触らない）。serve より先に実行しても、データディレクトリを作成の瞬間から 0700 にし、既にあれば締めてから作る（確認項目書 AU-02。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換え（既にある鍵をその場で書き直さない。前の鍵が残るのは鍵を置き換えるより前の失敗だけで、置き換えた後に証明書の書き込みが失敗すると、新しい鍵と前の・書きかけの証明書が組にならずに残り、`serve --tls` は読み込めない。前と同じ `--host` を付けて `doctor --init-tls` をやり直せば両方を作り直す。`--host` を省くと `127.0.0.1` だけの証明書になり、LAN の端末からは名前の不一致で検証に通らない。作り直した証明書は各端末で受け入れ直す）、Windows では締めたディレクトリの ACL を継承する。TL-03）。既存の証明書は上書きする（端末側の受け入れはやり直しになる） |
 | `user add <name>` | DB を開く前に、データディレクトリを作成の瞬間から 0700 にし、既にあれば締める（serve より先に実行しても。確認項目書 AU-02。`user remove`・`user list` も同じ経路）。同名は終了コード 1（トレースバックにしない）。最初の 1 人のときは、再起動で複数利用者に切り替わること・`token` ファイルが使えなくなること・既存の会議が見えなくなることを表示する（§2.5） |
 | `user remove <id>` | 利用者を削除する。トークンは次の要求から通らない。会議と録音は消さない。最後の 1 人のときは、再起動で単一利用者に戻ることを表示する。該当なしは終了コード 1 |
 
@@ -5466,15 +5467,17 @@ class UnsafeWindowsPythonError(RuntimeError):
 
 def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, int, int, str, int] | None = None) -> None:
     """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
-    ACL にする Python（3.11 は 3.11.10 から、3.12 は 3.12.4 から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
+    ACL にする Python（3.11 は 3.11.10 の正式版から、3.12 は 3.12.4 の正式版から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
     UnsafeWindowsPythonError を投げる。
 
     それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
     他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
     Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
     取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
-    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。3.13.0a1〜a6 は版の番号が正式版と同じ
-    (3, 13, 0) なので、リリースレベルまで比べないと通してしまう。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
+    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。先行版は版の番号が正式版と同じ（3.11.10rc1 は
+    (3, 11, 10, "candidate", 1)、3.13.0a1〜a6 は (3, 13, 0, "alpha", …)）なので、リリースレベルまで比べないと通してしまう。境目も
+    (3, 11, 10, "final", 0) のように 5 つ組で書く。3 つ組の (3, 11, 10) と比べると、前が同じで短いタプルが小さいとみなされ、
+    3.11.10rc1・3.12.4rc1 が境目以上になって通る。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
     < "final"）がそのまま版の順になる。引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
     """
     platform = sys.platform if platform is None else platform
@@ -5483,7 +5486,8 @@ def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, i
         version = (info.major, info.minor, info.micro, info.releaselevel, info.serial)
     if not platform.startswith("win"):
         return
-    if version < (3, 11, 10) or (3, 12, 0) <= version < (3, 12, 4) or (3, 13, 0) <= version < (3, 13, 0, "beta", 1):
+    if (version < (3, 11, 10, "final", 0) or (3, 12, 0, "alpha", 0) <= version < (3, 12, 4, "final", 0)
+            or (3, 13, 0, "alpha", 0) <= version < (3, 13, 0, "beta", 1)):
         major, minor, micro, level, serial = version
         found = f"{major}.{minor}.{micro}" + ("" if level == "final" else f" ({level} {serial})")
         raise UnsafeWindowsPythonError(
@@ -5819,7 +5823,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     s = settings_from_env()
     lan = args.bind not in LOOPBACK
     if lan and not args.tls:
-        print("ERROR: binding to anything other than 127.0.0.1 requires --tls (token would be sent in clear text). Run `doctor --init-tls` first.", file=sys.stderr)
+        print("ERROR: binding to anything other than 127.0.0.1 requires --tls (token would be sent in clear text). Run `doctor --init-tls --host <hostname>` first.", file=sys.stderr)
         return 2
     if args.tls and not (s.tls_cert_path.exists() and s.tls_key_path.exists()):
         print(f"ERROR: TLS files not found under {s.tls_cert_path.parent}. Run `doctor --init-tls --host <hostname>`.", file=sys.stderr)
