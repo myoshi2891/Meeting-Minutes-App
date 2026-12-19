@@ -2741,7 +2741,7 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | `merge_transcript` | 変えない | 変えない（`transcribing`。ただし書き込みをコミット済みなら進んだまま。下記） | 要約ジョブを作らない。この merge が終わる前に置いた入れ替え待ちの撮り直し（控えた merge の id で判定）があれば、merge を作り直す（`rerun_merge_for_staged`。下記） | 失敗したジョブの再試行。除外の対象ではない |
 | `synthesize_minutes` | 変えない | `failed`（transcript は閲覧できる。Invariant 2）。ただし既に `completed` なら変えない（下記） | なし | 再試行、または要約の再生成 |
 
-transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk がまだ `completed` でなければ、同じ書き込みトランザクションで segments を消してから入れる。`completed` なら前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。置き換えた Chunk が既に `completed` だった場合は、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。手動 STT は公開中の segments を消さずに Chunk を `pending` に戻すので、merge を通った行（`repo.has_merged_segments`）がある Chunk は、`completed` でなくても同じく `staged_segments` に置き、次の merge で入れ替える。やり直しの VAD が無音にした Chunk は空の入れ替えを置き（`on_vad_completed`。`ensure_merge_job` より先に置く）、merge で前の行を消す。やり直しの STT に失敗した Chunk は入れ替えを置かないので、除外（`exclude-failed`）すると前の行のまま merge し、行があるので gap にしない（§18 `render_lines`）。merge を通っていない行（merge 前の再実行・merge 待ちの手動 STT の結果）は、再実行を受け付けた時点で捨てる（`request_rerun_stt`）。どの版にも載っていないので公開中の transcript は変わらない。残すと、やり直しの VAD が無音にした Chunk は `has_merged_segments` が偽で入れ替えを置かず、その行を後の merge が公開する。
+transcribe のハンドラが結果（segments と Chunk の `completed`）をコミットした後、Runner の `finish_job` より先に lease が切れて回数切れで回収されると、ジョブは `failed` になるが Chunk は `completed` のまま残す（`on_transcribe_failed`）。この場合も既存の復旧で収束する。再試行（または回数が残っていて `pending` に戻った再実行）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。下記の手動 STT が `pending` に戻して残した前の結果）がある、または会議に実行中の merge がある（下記。その merge の書き込みの後にコミットした結果は版に入らない）なら、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。前の 2 つは、前の結果が公開中の版に載っていることがあるので消さない。どれにも当たらないときだけ、同じ書き込みトランザクションで segments を消してから入れる（merge を通っていない行はどの版にも載っていない）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。staged に置いたか、その場で入れ替えたかを問わず、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す（初めての完了でも消す。下記）。ジョブの行を消すだけで、公開中の segments には触らない。前の結果のコミット時に `on_transcribe_completed` が merge を作り、回収までに merge が終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。手動 STT は公開中の segments を消さずに Chunk を `pending` に戻すので、merge を通った行（`repo.has_merged_segments`）がある Chunk は、`completed` でなくても同じく `staged_segments` に置き、次の merge で入れ替える。やり直しの VAD が無音にした Chunk は空の入れ替えを置き（`on_vad_completed`。`ensure_merge_job` より先に置く）、merge で前の行を消す。やり直しの STT に失敗した Chunk は入れ替えを置かないので、除外（`exclude-failed`）すると前の行のまま merge し、行があるので gap にしない（§18 `render_lines`）。merge を通っていない行（merge 前の再実行・merge 待ちの手動 STT の結果）は、再実行を受け付けた時点で捨てる（`request_rerun_stt`）。どの版にも載っていないので公開中の transcript は変わらない。残すと、やり直しの VAD が無音にした Chunk は `has_merged_segments` が偽で入れ替えを置かず、その行を後の merge が公開する。
 
 VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で回収されうる。ハンドラの結果とジョブの完了を 1 トランザクションにはせず（Runner とハンドラの契約が変わる）、後続処理の側で書き込み済みの結果を認める。要約だけは結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。その後の `finish_job` が失敗しても、Runner は読み直した行の `job` と `meeting_status` を流してから失敗を送出する（Sweeper が拾わない行なので、流さないと完了が届かない。§13 `_execute`）。回収して戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
 
@@ -2911,7 +2911,7 @@ stateDiagram-v2
 | 止まった音声の読み取り | `handlers._read_off_loop` が VAD・STT の読み取り（sha256 の照合を含む）をデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S`（30 秒）で打ち切って `JobTimeoutError`（TIMEOUT）にする。missing にはしない。枠（`CHUNK_READ_MAX_WORKERS`）はスレッドが終わるまで返さず、枠が無ければ読み取りを始めずに TIMEOUT（`ReadSlotBusyError`。回数を使わずに 5 分ごとに再試行する。確かめ直しの枠が無いときは回数を使う）。読み取り自体の `TimeoutError`（OSError）は打ち切りと分けて投げ直す（投げ直すのは上限の前に失敗で終わったときだけ。終わったかどうかは上限の時点で決め、その時点で終わっていなければ、直後に成功・失敗のどちらで終わっても打ち切りの TIMEOUT）。STT の前の Chunk の打ち切り・枠が無いとき（`ReadSlotBusyError`）は Overlap なしで続ける（待たない） | イベントループで読むと、止まった記憶装置の読み取りが API・SSE・heartbeat まで止める。`asyncio.to_thread` だけでは heartbeat が lease を延ばし続けて終わらず、止まったスレッドが既定の executor を埋め、終了時の join でサーバーの停止も止める |
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `pipeline.on_transcribe_failed` は `completed` の Chunk を変えない。`POST /jobs/{id}/retry` も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、書き込み済みの segments を持つ Chunk が `failed`（gap）になる |
-| lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed` なら、新しい結果を `staged_segments` に置いて完了済みの merge ジョブを消し、作り直す merge が版を上げるのと同じトランザクションで入れ替える。`completed` でなければ同じトランザクションで消してから入れる | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。その場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける |
+| lease 切れ後の transcribe の再実行 | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。STT の再実行が `pending` に戻して残した前の結果）があるか、会議に実行中（`leased` / `processing`）の merge があれば、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。どれでもなければ同じトランザクションで消してから入れる（merge を通っていない行はどの版にも載っていない）。どちらでも完了済みの merge ジョブを消し（初めての完了でも）、`on_transcribe_completed` → `ensure_merge_job` が作り直す | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。merge を通った行をその場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける。実行中の merge の書き込みの後にコミットした結果は版に入らず、一意制約で merge も作れない（staged なら、Runner が merge の完了を記録するときに入れ替え待ちを見て作り直す） |
 | 旧ワーカーの merge 書き込み | `handlers.handle_merge` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば transcript・会議の `transcribed`・要約ジョブのどれも書かない | 回数切れで `failed` になった merge ジョブを残したまま transcript の版が進み、要約ジョブが作られて会議が `completed` まで進む。lease を取り直した新しいワーカーと二重に merge すると版が 2 回進む |
 | 旧ワーカーの要約書き込み | `handlers.handle_summary` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば要約も会議の `completed` も書かない | Sweeper が回数切れで `failed`（会議も `failed`）にした後に書くと、要約の結果を誰も確かめないまま会議が `completed` に戻る。`finish_job` の条件はジョブ行しか守らない |
 | 合成の間に transcript の版が進んだ要約 | `handlers.handle_summary` が書き込みトランザクションで会議の `transcript_version` を読み直し、合成に使った版と違えば要約を保存せず、会議も `completed` にしない。`repo.requeue_job` で同じ行を `pending` に戻す（試行回数は戻す。lease を外すので Runner の `finish_job` は 0 行）。合成・検証が失敗したときは、`handle_summary` が合成に使った版を `JobError.input_transcript_version` に付けて投げ、Runner の `_on_failure` が失敗を記録する書き込みトランザクションの中で今の版と比べる。進んでいれば失敗として記録せずに同じく戻す（古い版に対する失敗。版が同じなら従来どおり失敗として記録する）。比較と記録を別のトランザクションにすると、その間に merge が版を進めたとき `failed` になる。合成の途中でワーカーが落ちたとき（失敗の報告が無い）は、`handle_summary` が合成の前にジョブの行へ控えた版（`repo.record_input_transcript_version`。`lease_job` が消す）を Sweeper が回収のトランザクションで今の版と比べ、進んでいれば回数切れでも同じく戻す（§14） | 撮り直しの入れ替え・手動 STT の後の merge が合成中に版を進めると、merge の `on_merge_completed` は要約ジョブを一意制約で作れない。そのまま保存すると、新しい版の transcript に古い版の要約が組になり、会議は `completed` になる |
@@ -4036,7 +4036,8 @@ _TIME_EN = r"\d{1,2}(?::\d{2})? ?(?:am|pm)"
 _TIME_OF_DAY_JA = r"(?:午前|午後)"
 # 日付・曜日の後ろに付く時刻と時間帯（「の」は挟んでよい）。日付（「11月20日」「来月20日」）と曜日（「来週金曜」「月曜日」）で共有する。
 # 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
-# 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）
+# 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）。
+# 文の終わり（「。」「！」「？」）は改行で残るので挟めない（「明日？午後5時」「11/20。17:00」は別々の表現になる）
 # 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
 _TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
@@ -4098,9 +4099,12 @@ _REL_DAY_JA = r"(?:明後日|明日)"
 # 来年度末に提出」の別の年の時刻と「来年度末」を寄せ集めて deadline の「来年度末午後5時」を裏付けてしまう
 # 月の後ろの番号の付いた週（「来年11月第2週」「来年11月の第2週金曜」）も 1 つの表現にする（相対の月の時期と同じ）。外すと「来年11月」に縮み、
 # quote の「来年11月第3週」が裏付けてしまう。月の無い週（「来年第2週金曜」）も同じ（外すと「来年」と「金曜」に分かれ、quote の「来年」と別の句の「金曜」で通る）
+# 時期の後ろの曜日（「来年11月末金曜」「来年度末の金曜日」）も 1 つの表現にする（_MONTH_PERIOD_JA の「11月末金曜」と同じ）。外すと「来年11月末」と
+# 「金曜」に分かれ、quote の「来年11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。
+# 時期の無い「来年11月金曜」には付けない（_MONTH_PERIOD_JA も時期の無い「11月金曜」には付けない）
 _REL_YEAR_JA = (
     rf"(?:再来年|来年|今年|去年)(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
-    r"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け))?)"
+    rf"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け){_DATE_WEEKDAY_JA})?)"
 )
 # 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
 # 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
@@ -4249,8 +4253,10 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「friday 9:00 … monday 17:00」の寄せ集めは通らない。
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
-    月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」では通らない。
+    月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
     日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
+    日本語・数字の表現は文の終わり（「。」「！」「？」）をまたがない（_hint_text）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
+    別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
@@ -4288,11 +4294,14 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
 def _quote_hints(quote: str) -> set[str]:
     """quote の期限の表現（_hint_key でそろえた形）。
 
-    日本語・数字の表現は正規化した文字列（_hint_text。数字と数字の間の区切りだけは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わない）。英語の表現（英字を含むもの）は
+    日本語・数字の表現は正規化した文字列（_hint_text。文の終わりは改行で、数字と数字の間の区切りは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わず、文の終わりはまたがない）。英語の表現（英字を含むもの）は
     そこから捨て、正規化前の quote（_spaced。区切りを空白に置き換える）から語の境目つきで切り出す（_EN_DEADLINE_HINTS）。
     正規化した文字列では語の境目が分からず、「Simon day」が「monday」に、「meow」が「eow」に当たる。
     日付・日本語の曜日に付いた英語の時刻（「11/20 5pm」の「5pm」）は日本語の表現（「11/20 5pm」）が使ったので、英語の表現からは除く
-    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す
+    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す。
+    _spaced は文の終わりも空白にするので、文の終わりの直後の英語の時刻（「11/20。5pm」の「5pm」）も日付に付いたものとして除く。日本語の表現は
+    文をまたがず「11/20」だけになるので、この時刻はどちらにも数えない（時刻だけの deadline「5pm」は通らない。通さない側に倒す既知の制限で、
+    文の終わりを区切る前から同じ）
     """
     japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
     english = {_hint_key(m) for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(quote)))}
@@ -4314,15 +4323,24 @@ _SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・
 _DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
 
 
+# 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。_hint_text が改行 1 つで残す。
+# 「.」（「．」も NFKC で「.」になる）は含めない。「5 p.m.」「Fri.」の略記や数字の間（「2026.12.1」）にも現れ、文の終わりと見分けられない
+_SENTENCE_END = re.compile(r"[。!?]+")
+
+
 def _hint_text(text: str) -> str:
-    """期限の表現を切り出す文字列。normalize と同じ形にし、数字と数字の間の区切りだけを空白 1 つで残す。
+    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間の区切りを空白 1 つで残す。
 
     normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
     （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。
-    deadline と quote の両方をこれで切り出し、_hint_key が区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
+    文の終わり（「。」「！」「？」）も落とすと、quote の「来年11月末。金曜に提出」が「来年11月末金曜」になり、別の文の時期と曜日を
+    寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。空白で残すと、時刻の前の空白を許す表現（_TIME_SUFFIX の「明日 午後5時」、
+    数字の間の「11/20 17:00」）が文をまたいでつながるので、どの表現も当てない改行で残す。読点・「の」は従来どおり落とす（「来週、金曜」を問わない）。
+    deadline と quote の両方をこれで切り出し、_hint_key が数字の間の区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
     """
     s = unicodedata.normalize("NFKC", text).lower()
-    return " ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(s))
+    return "\n".join(" ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(sentence))
+                     for sentence in _SENTENCE_END.split(s))
 
 
 def _spaced(quote: str) -> str:
@@ -6014,6 +6032,40 @@ def read_token(path: Path) -> str | None:
     return path.read_text(encoding="ascii").strip() or None
 
 
+class UnsafeWindowsPythonError(RuntimeError):
+    """Windows で mkdir(mode=0o700) が新しいディレクトリの ACL を締めない Python の版で起動しようとした（require_windows_mkdir_acl）。"""
+
+
+def require_windows_mkdir_acl(platform: str | None = None, version: tuple[int, int, int, str, int] | None = None) -> None:
+    """Windows では、mkdir(mode=0o700) が新しいディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）だけに開く
+    ACL にする Python（3.11 は 3.11.10 の正式版から、3.12 は 3.12.4 の正式版から、3.13 は先行版の 3.13.0b1 から。CVE-2024-4030）でなければ
+    UnsafeWindowsPythonError を投げる。
+
+    それより前の版は Windows で mode を無視し、データディレクトリは restrict_to_current_user で締めるまで親の ACL を継承して、
+    他の利用者から開ける（確認項目書 AU-02）。CLI（__main__.main）がデータディレクトリに触れる前に呼ぶ。
+    Windows 以外は mode が効くので確かめない。pyproject.toml の requires-python で版を上げないのは、修正を版を変えずに
+    取り込むディストリビューションの Python（Debian 12 の 3.11.2・Ubuntu 24.04 の 3.12.3 など）まで締め出すため。
+    version は sys.version_info と同じ (major, minor, micro, releaselevel, serial)。先行版は版の番号が正式版と同じ（3.11.10rc1 は
+    (3, 11, 10, "candidate", 1)、3.13.0a1〜a6 は (3, 13, 0, "alpha", …)）なので、リリースレベルまで比べないと通してしまう。境目も
+    (3, 11, 10, "final", 0) のように 5 つ組で書く。3 つ組の (3, 11, 10) と比べると、前が同じで短いタプルが小さいとみなされ、
+    3.11.10rc1・3.12.4rc1 が境目以上になって通る。releaselevel は文字列の順（"alpha" < "beta" < "candidate"
+    < "final"）がそのまま版の順になる。引数を省くと実行中の sys.platform・sys.version_info を使う（テストは明示して渡す）
+    """
+    platform = sys.platform if platform is None else platform
+    if version is None:
+        info = sys.version_info
+        version = (info.major, info.minor, info.micro, info.releaselevel, info.serial)
+    if not platform.startswith("win"):
+        return
+    if (version < (3, 11, 10, "final", 0) or (3, 12, 0, "alpha", 0) <= version < (3, 12, 4, "final", 0)
+            or (3, 13, 0, "alpha", 0) <= version < (3, 13, 0, "beta", 1)):
+        major, minor, micro, level, serial = version
+        found = f"{major}.{minor}.{micro}" + ("" if level == "final" else f" ({level} {serial})")
+        raise UnsafeWindowsPythonError(
+            f"Python {found} on Windows does not restrict new directories created with mode 0o700 (CVE-2024-4030). "
+            "Use Python 3.11.10 or later, 3.12.4 or later, or 3.13.0b1 or later.")
+
+
 def restrict_to_current_user(path: Path) -> None:
     """ディレクトリを現在の OS ユーザーだけが使えるようにする（録音・トークン・DB を置く）。
 
@@ -6058,7 +6110,10 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
     # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
-    # 確認項目書 AU-02）。既存のディレクトリと Windows の ACL は restrict_to_current_user が締める
+    # 確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
+    # だけに開く ACL にする（Python 3.11.10・3.12.4・3.13.0b1 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
+    # __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
+    # restrict_to_current_user
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -6122,7 +6177,8 @@ import asyncio
 import os
 import sys
 
-from .bootstrap import acquire_data_dir_lock, bind_listen_socket, build_context, read_token, rotate_token
+from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
+                        require_windows_mkdir_acl, rotate_token)
 from .config import NetworkDataDirError, settings_from_env
 
 
@@ -6225,8 +6281,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor").set_defaults(fn=_cmd_doctor)
     args = parser.parse_args(argv)
     try:
+        # データディレクトリに触れる前に、Windows で mkdir(mode=0o700) が ACL を締めない Python を断る（bootstrap.require_windows_mkdir_acl）
+        require_windows_mkdir_acl()
         return int(args.fn(args))
-    except NetworkDataDirError as e:
+    except (NetworkDataDirError, UnsafeWindowsPythonError) as e:
         # データディレクトリに何もしないまま終わる（ロック・ACL・トークン・DB に触れない）
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -6236,7 +6294,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。版の番号が境目と同じ先行版の 3.11.10rc1・3.12.4rc1 も含む。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -7657,6 +7715,54 @@ def test_serve_refuses_network_data_dir_before_touching_anything(monkeypatch: py
     # Assert: どのコマンドもデータディレクトリに触れずに 2 で終わる
     assert codes == [2, 2, 2] and touched == []
     assert "network location" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("version", [(3, 11, 9, "final", 0), (3, 11, 10, "candidate", 1), (3, 12, 0, "final", 0),
+                                     (3, 12, 3, "final", 0), (3, 12, 4, "candidate", 1), (3, 13, 0, "alpha", 1),
+                                     (3, 13, 0, "alpha", 6)])
+def test_require_windows_mkdir_acl_refuses_windows_python_without_mkdir_acl(version: tuple[int, int, int, str, int]) -> None:
+    """Windows の mkdir(mode=0o700) が新しいディレクトリの ACL を締めない版（3.11.10 の正式版より前・3.12.0〜3.12.3・3.13.0a1〜a6。
+    CVE-2024-4030）は断る（確認項目書 AU-02）。先行版は版の番号が正式版と同じなので、リリースレベルで見分ける。3.11.10rc1・3.12.4rc1 は
+    境目の正式版より前なので断る（3 つ組の (3, 11, 10) と比べると境目以上とみなされて通る）。"""
+    # Arrange
+    from minutes_local.bootstrap import UnsafeWindowsPythonError, require_windows_mkdir_acl
+    # Act / Assert
+    with pytest.raises(UnsafeWindowsPythonError, match="CVE-2024-4030"):
+        require_windows_mkdir_acl("win32", version)
+
+
+@pytest.mark.parametrize(("platform", "version"), [("win32", (3, 11, 10, "final", 0)), ("win32", (3, 12, 4, "final", 0)),
+                                                   ("win32", (3, 13, 0, "beta", 1)), ("win32", (3, 13, 0, "final", 0)),
+                                                   ("win32", (3, 14, 0, "alpha", 1)), ("linux", (3, 11, 2, "final", 0)),
+                                                   ("linux", (3, 12, 3, "final", 0)), ("darwin", (3, 11, 0, "final", 0))])
+def test_require_windows_mkdir_acl_accepts_fixed_windows_python_and_other_os(platform: str,
+                                                                             version: tuple[int, int, int, str, int]) -> None:
+    """断るのは Windows の古い版だけ。Windows 以外は mode が効くので、修正を版を変えずに取り込むディストリビューションの Python（3.11.2・3.12.3 など）も通す。"""
+    # Arrange
+    from minutes_local.bootstrap import require_windows_mkdir_acl
+    # Act / Assert: 例外にならない
+    require_windows_mkdir_acl(platform, version)
+
+
+def test_cli_refuses_windows_python_without_mkdir_acl_before_touching_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """Windows の古い Python では、どのコマンドもデータディレクトリを作らずに 2 で終わる（mode が効かず、締めるまで親の ACL のまま）。"""
+    # Arrange: Windows の 3.12.3 として確かめさせ、ロックと build_context で止める（断られずに進んでも、実際には作らない）
+    from minutes_local import __main__ as cli
+    from minutes_local import bootstrap
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MINUTES_DATA_DIR", str(data_dir))
+    real_check = bootstrap.require_windows_mkdir_acl
+    monkeypatch.setattr(cli, "require_windows_mkdir_acl", lambda: real_check("win32", (3, 12, 3, "final", 0)))
+    touched: list[object] = []
+    monkeypatch.setattr(cli, "acquire_data_dir_lock", lambda d: touched.append(d))
+    monkeypatch.setattr(cli, "build_context", lambda *a, **k: touched.append(a))
+    # Act
+    codes = [cli.main(["serve"]), cli.main(["doctor"]), cli.main(["token"])]
+    # Assert: データディレクトリを作らず、ロックも build_context も呼ばない
+    assert codes == [2, 2, 2] and touched == []
+    assert not data_dir.exists()
+    assert "CVE-2024-4030" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("data_dir", [r"\\?\C:\minutes", r"C:\minutes", "C://minutes", "/srv/minutes", "private/phase1-data"])
@@ -9865,6 +9971,46 @@ def test_numbered_month_period_is_one_expression() -> None:
     assert reasons_for("11月末金曜", "鈴木さんが11月末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("11月末金曜", "鈴木さんが11月末木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
     assert reasons_for("来月上旬金曜", "鈴木さんが来月上旬に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    # 相対の年の月・年度の時期の後ろの曜日（「来年11月末金曜」「来年度末の金曜日」）も 1 つの表現。別の句の曜日を寄せ集めて裏付けない
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末の金曜日に見積もりを出します") == []
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末木曜に見積もりを出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+    assert reasons_for("来年度末金曜", "鈴木さんが来年度末に確認し、金曜に提出します") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+@pytest.mark.parametrize(("deadline", "quote"), [("来年11月末金曜", "鈴木さんが来年11月末。金曜に提出します"),
+                                                 ("11月末金曜", "鈴木さんが11月末！金曜に提出します"),
+                                                 ("明日午後5時", "鈴木さんが明日？午後5時に提出します"),
+                                                 ("11/20 17:00", "鈴木さんが11/20。17:00に提出します")])
+def test_deadline_expression_does_not_cross_sentence_end(deadline: str, quote: str) -> None:
+    """期限の表現は文の終わり（「。」「！」「？」）をまたがない。別の文の時期と曜日・日と時刻・日付と時刻を寄せ集めて
+    1 つの表現にし、deadline を裏付けない（段 5。数字と数字の間の「。」も同じ）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000053"
+    index = SegmentIndex({sid: quote})
+    item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+            "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), index)
+    # Assert
+    assert [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"] == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
+    """同じ文の中なら、読点・「の」を挟んでも 1 つの表現のまま通る（区切りの違いを問わない。文の終わりだけを境目にする）。"""
+    # Arrange
+    sid = "dddddddd-4444-4000-8000-000000000054"
+
+    def reasons_for(deadline: str, quote: str) -> list[str]:
+        index = SegmentIndex({sid: quote})
+        item = {"task": "見積もりを出す", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]],
+                "quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+        _, rejected, _ = validate(_draft(actionItems=[item]), index)
+        return [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"]
+    # Act / Assert
+    assert reasons_for("来年11月末金曜", "鈴木さんが来年11月末の金曜日に見積もりを出します") == []
+    assert reasons_for("来週金曜", "鈴木さんが来週、金曜に見積もりを出します") == []
+    assert reasons_for("11/20 17:00", "鈴木さんが11/20、17:00に提出します") == []
 
 
 def test_month_period_shojun_is_one_expression() -> None:
@@ -11404,7 +11550,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | duplicate job / duplicate segment | `test_lease_is_exclusive`、`test_list_and_finalize`（finalize 冪等） |
 | DLQ = failed + 再試行 | `test_retry_failed_job_via_api`、`test_failed_chunk_blocks_until_excluded` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | AI 再生成 / Manual Notes 保護 | `test_regenerate_creates_new_version_and_keeps_notes` |
 | Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing` |
