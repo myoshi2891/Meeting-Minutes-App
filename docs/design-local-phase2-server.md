@@ -6,7 +6,7 @@
 **配置:** `docs/design-local-phase2-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。
 **実装状態:** 2026-12-23 に `__main__.py` 以外を `minutes_local/`・`tests/` へ並置した（§1.2 の 1・2）。動いているサーバーは今も Phase 1 の `phase1.py`。本書のコードブロックを変えたらリポジトリのファイルにも同じ変更を当てる（照合は `design-doc-sync` スキルのスクリプトに本書を渡す）。
-**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 320 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-23、§23）。再現は `scripts/verify-design-docs.sh server`。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
+**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 383 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-23、§23）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
 
 ---
 
@@ -125,7 +125,7 @@ testpaths = ["tests"]
 | SQLite 書き込みは 1 接続 | `Database.write()` のみが `BEGIN IMMEDIATE` を発行。`asyncio.Lock` で直列化 | `grep -r "BEGIN" minutes_local/` が `db/connection.py` のみ |
 | ワーカーは DB を触らない | `stt/worker.py` は `minutes_local.db` を import しない。結果は dataclass で返す | import 検査テスト（§23.1） |
 | Provider 抽象 + Fake | STT / VAD / LLM は `Protocol` で定義し、実 Provider と Fake Provider を差し替え可能にする | テストは Fake のみ使う |
-| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py` で、起動するコマンドも `whoami.exe`・`icacls.exe`・`nvidia-smi` に限り、引数の文字列にネットワーク上の場所（UNC パス・URL）を書かない。どちらも外へ接続しない） | import 検査テスト（§23.2） |
+| 外部通信は 2 モジュールのみ | `httpx` の import は `llm/ollama_provider.py` と `storage/models_dir.py` に限定。ほかの通信手段（`urllib.request`・`http.client`・`socket`・`subprocess`・asyncio の接続と子プロセス・`os.system` など）も許可したモジュールだけ（`socket` は待ち受けの `bootstrap.py`、`subprocess` は `bootstrap.py`・`hw/detect.py` で、起動するコマンドも `whoami.exe`・`icacls.exe`・`nvidia-smi` に限り、引数の文字列にネットワーク上の場所（UNC パス・URL）を書かない。どちらも外へ接続しない）。Ollama への要求は transcript を載せるので、環境変数・OS のプロキシも通さない（§19.1） | import 検査テスト（§23.2）。プロキシは §23.8.2 の実サーバーのテスト |
 | 例外を握りつぶさない | ジョブハンドラの例外は `JobError` 階層に正規化して `processing_jobs.error_class` に記録。`except Exception: pass` を書かない | コードレビュー |
 | 早期リターン | 判定の入れ子を避ける | — |
 
@@ -1371,20 +1371,20 @@ def get_notes(conn: sqlite3.Connection, meeting_id: str) -> Notes | None:
     return _row(Notes, conn.execute("SELECT * FROM meeting_notes WHERE meeting_id = ?", (meeting_id,)).fetchone())
 
 
-def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int | None,
+def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int,
               last_applied_summary_version: int | None) -> Notes | None:
-    """楽観ロック。expected_revision が現在値と一致しなければ None（呼び出し側が 409）。"""
+    """楽観ロック。expected_revision が現在値（まだ無ければ 0）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。"""
     current = get_notes(conn, meeting_id)
     t = now_ms()
     if current is None:
-        if expected_revision not in (None, 0):
+        if expected_revision != 0:
             return None
         conn.execute(
             "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,1,?,?)",
             (meeting_id, blocknote_json, last_applied_summary_version, t),
         )
         return get_notes(conn, meeting_id)
-    if expected_revision is not None and expected_revision != current.revision:
+    if expected_revision != current.revision:
         return None
     conn.execute(
         "UPDATE meeting_notes SET blocknote_json = ?, revision = revision + 1, last_applied_summary_version = COALESCE(?, last_applied_summary_version), updated_at = ? WHERE meeting_id = ?",
@@ -1422,6 +1422,8 @@ def record_metric(conn: sqlite3.Connection, metric: str, amount: float, *, model
 基本設計 §7.1〜§7.2 の実装。検出は失敗しても例外を上げず、保守的な区分（`cpu_only`）に落ちる。
 
 **区分（`tier`）と実行デバイス（`device`）は別のもの**として扱う。区分は「どの大きさのモデルを候補にするか」で、Apple Silicon は物理メモリから `gpu_*` になる。実行デバイスは「faster-whisper をどこで動かすか」で、CUDA があるときだけ `cuda`、それ以外（Apple Silicon・GPU なし）は `cpu` の `int8` になる（基本設計 §7.2。faster-whisper は Metal を使わない）。`SttCandidate.device` が `STTRequest.device` を経て `WhisperModel(device=...)` まで届く。`compute_type` から `device` を推測する箇所を作らない（`int8` は CUDA でも CPU でも動くので推測できない）。
+
+**LLM の大きさはモデル名の表記の全体で読む**（`llm_size_b`。「7b」「1.5b」）。部分文字列で比べると、「13b」が「3b」に、「3.8b」が「8b」に当たり、小さい区分で大きいモデルを選ぶ。MoE の「8x7b」「30b-a3b」の後ろ半分にも当てない。STT と LLM を重ねてよいかの判定（`allow_concurrent_stt_and_llm`、基本設計 §5.2）には、選んだ LLM の目安（`estimate_llm_bytes`）を使う。§7.2 の表に無い大きさは、それ以上で最小の表の値で見積もる（9B は 13B 級の 8 GiB）。表の最大を超えるモデル・名前から大きさを読めないモデル（「mistral:latest」）は見積もれないので重ねず、STT が終わってから要約する。目安は候補を絞るための値で、重ねても OOM しない保証ではない（OOM は従来どおり retryable）。
 
 ```python
 # minutes_local/hw/detect.py
@@ -1513,6 +1515,7 @@ def detect(data_dir: Path) -> Hardware:
 """基本設計 §7.2 の区分表とモデル選定規則。数値は候補を絞る閾値であり精度の保証ではない。"""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -1533,7 +1536,7 @@ class SttCandidate:
 
 @dataclass(frozen=True)
 class LlmCandidate:
-    pattern: str            # Ollama モデル名に含まれる文字列（"13b" / "8b" / "7b" / "3b"）
+    size_b: float           # パラメータ数（10 億）。Ollama のモデル名の大きさの表記と比べる（llm_size_b）
     estimated_memory_bytes: int
 
 
@@ -1561,11 +1564,14 @@ STT_CANDIDATES: dict[Tier, tuple[SttCandidate, ...]] = {
 }
 
 LLM_CANDIDATES: dict[Tier, tuple[LlmCandidate, ...]] = {
-    "gpu_large": (LlmCandidate("13b", 8 * GIB), LlmCandidate("8b", 5 * GIB)),
-    "gpu_medium": (LlmCandidate("8b", 5 * GIB), LlmCandidate("7b", int(4.5 * GIB))),
-    "gpu_small": (LlmCandidate("7b", int(4.5 * GIB)), LlmCandidate("3b", 2 * GIB)),
-    "cpu_only": (LlmCandidate("3b", 2 * GIB), LlmCandidate("1.5b", int(1.2 * GIB))),
+    "gpu_large": (LlmCandidate(13, 8 * GIB), LlmCandidate(8, 5 * GIB)),
+    "gpu_medium": (LlmCandidate(8, 5 * GIB), LlmCandidate(7, int(4.5 * GIB))),
+    "gpu_small": (LlmCandidate(7, int(4.5 * GIB)), LlmCandidate(3, 2 * GIB)),
+    "cpu_only": (LlmCandidate(3, 2 * GIB), LlmCandidate(1.5, int(1.2 * GIB))),
 }
+# モデル名の大きさの表記（「7b」「1.5b」）。前後に英数字や「.」が続けば別の表記の一部なので当てない
+# （「13b」の「3b」、「3.8b」の「8b」、MoE の「8x7b」の「7b」・「30b-a3b」の「3b」）
+_LLM_SIZE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)b(?![a-z0-9])")
 
 # 同一区分内でのダウングレード順（§13）。
 STT_DOWNGRADE_ORDER: tuple[str, ...] = ("large-v3", "medium", "small", "base", "tiny")
@@ -1629,14 +1635,31 @@ def select_stt(tier: Tier, installed: set[str], budget_bytes: int | None, forced
     return None
 
 
+def llm_size_b(name: str) -> float | None:
+    """Ollama のモデル名から読んだ大きさ（10 億パラメータ）。表記が無ければ（「mistral:latest」）None。"""
+    m = _LLM_SIZE.search(name.lower())
+    return float(m.group(1)) if m is not None else None
+
+
 def select_llm(tier: Tier, available: list[str], forced: str | None) -> str | None:
     if forced is not None:
         return forced if forced in available else None
     for cand in LLM_CANDIDATES[tier]:
         for name in available:
-            if cand.pattern in name.lower():
+            if llm_size_b(name) == cand.size_b:
                 return name
     return available[0] if available else None
+
+
+def estimate_llm_bytes(name: str | None) -> int | None:
+    """選んだ LLM の目安メモリ（基本設計 §7.2 の表。q4 の値）。見積もれなければ None。
+
+    表に無い大きさは、それ以上で最小の表の値にする（9B は 13B 級の値）。表の最大を超えるもの・名前から大きさを読めないものは見積もらない。
+    """
+    size = llm_size_b(name) if name is not None else None
+    if size is None:
+        return None
+    return min((c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands if c.size_b >= size), default=None)
 
 
 def downgrade_stt(current: str) -> str | None:
@@ -1648,15 +1671,16 @@ def downgrade_stt(current: str) -> str | None:
 
 
 def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None) -> bool:
-    """基本設計 §5.2 の VRAM 予算判定。"""
+    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。"""
     if tier == "cpu_only":
         return True
     if tier == "gpu_small":
         return False
+    if llm_bytes is None:
+        return False            # 見積もれない（未選定・大きさ不明・表の最大超え）。小さいとみなさず、STT が終わってから要約する
     vram = hw.gpu.vram_bytes or 0
     used = stt.estimated_memory_bytes if stt is not None else 0
-    need = llm_bytes if llm_bytes is not None else 5 * GIB
-    return vram - used >= need
+    return vram - used >= llm_bytes
 ```
 
 ---
@@ -2411,7 +2435,7 @@ class EventBroker:
 | `refresh_stt` | `handle_transcribe`（`models.stt` が `None` のとき）、モデル取得の完了時、`PUT /v1/settings`（`sttModel` を変えたとき）、`GET /v1/models` | モデル未配置で `MODEL_MISSING` の待機に入ったジョブが、配置後の再試行で進む |
 | `refresh_llm` | `handle_summary`（毎回）、`PUT /v1/settings`（`llmModel` を変えたとき）、`GET /v1/models` | Ollama をサーバーより後に起動しても、`PROVIDER_UNREACHABLE` の待機から再起動なしで進む |
 
-`max_concurrent_stt` と `tier` は選び直さない（Runner とプロセスプールの本数は起動時に決まる。ハードウェアは変わらない）。
+STT・LLM のどちらを選び直しても、STT と LLM を重ねてよいか（`allow_concurrent_stt_and_llm`）を計算し直す（`_allow_concurrent`）。起動時の値のままだと、後から選んだ LLM の大きさを見ずに重ねる。`max_concurrent_stt` と `tier` は選び直さない（Runner とプロセスプールの本数は起動時に決まる。ハードウェアは変わらない）。
 
 ```python
 # minutes_local/jobs/selection.py
@@ -2430,6 +2454,11 @@ def _select_stt(settings: Settings, hw: Hardware, tier: tiers.Tier, installed: s
     return tiers.select_stt(tier, installed, budget, settings.stt_model, hw.gpu.backend)
 
 
+def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None) -> bool:
+    """STT と LLM を重ねてよいか。どちらかを選び直したら計算し直す（起動時のままだと、後から選んだ LLM の大きさを見ない）。"""
+    return tiers.allow_concurrent_stt_and_llm(tier, hw, stt, tiers.estimate_llm_bytes(llm))
+
+
 def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:
     tier = tiers.classify(hw)
     installed = installed_whisper_models(settings.models_dir)
@@ -2439,7 +2468,7 @@ def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ol
         tier=tier, stt=stt, llm=llm, installed_stt=installed, available_llm=available_llm,
         ollama_reachable=ollama_reachable,
         max_concurrent_stt=settings.max_concurrent_stt or tiers.max_concurrent_stt(tier, hw.cpu_cores),
-        allow_concurrent_stt_and_llm=tiers.allow_concurrent_stt_and_llm(tier, hw, stt, None),
+        allow_concurrent_stt_and_llm=_allow_concurrent(hw, tier, stt, llm),
     )
 
 
@@ -2448,7 +2477,7 @@ def refresh_stt(ctx: AppContext) -> None:
     m = ctx.models
     m.installed_stt = installed_whisper_models(ctx.settings.models_dir)
     m.stt = _select_stt(ctx.settings, ctx.hardware, m.tier, m.installed_stt)
-    m.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(m.tier, ctx.hardware, m.stt, None)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)
 
 
 async def refresh_llm(ctx: AppContext) -> None:
@@ -2458,6 +2487,7 @@ async def refresh_llm(ctx: AppContext) -> None:
     m.ollama_reachable = listed is not None
     m.available_llm = listed or []
     m.llm = tiers.select_llm(m.tier, m.available_llm, ctx.settings.llm_model)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)
 ```
 
 ## 13.2 Runner
@@ -2470,6 +2500,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -2692,8 +2723,13 @@ class JobRunner:
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-                async with self.ctx.db.write() as conn:
-                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                try:
+                    async with self.ctx.db.write() as conn:
+                        repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                except sqlite3.Error:
+                    # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
+                    # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
+                    log.exception("lease renewal for job %s failed; retrying", job_id)
         except asyncio.CancelledError:
             return
 
@@ -2728,6 +2764,8 @@ class JobRunner:
 ```
 
 `_execute` の `except BaseException` は `CancelledError` を再送出し、それ以外を `JobError` に正規化して記録するためのもので、握りつぶしではない。
+
+`_heartbeat` は、延長の書き込みが失敗しても（DB のロック・ディスク満杯。`sqlite3.Error`）記録して次の周で続ける。1 回の失敗で終わると、走っているジョブの lease が切れ、Sweeper が戻して二重に実行する。lease（5 分）は延長の間隔（60 秒）より長いので、続けて失敗しなければ間に合う。
 
 Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は要約のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
 
@@ -2911,7 +2949,7 @@ stateDiagram-v2
 | 遷移 | 実装 | 補足 |
 | --- | --- | --- |
 | `retrying → pending` | 明示的な UPDATE はない。`lease_job` が `status IN ('pending','retrying') AND next_run_at <= now` で直接 `leased` にする | 基本設計 §9.1 の `retrying → pending` は論理遷移。DB 上は `retrying → leased` |
-| `OOM` 時のダウングレード | `JobRunner._downgrade_stt` | `meetings.stt_model_used` と、未実行 `transcribe_chunk` の `model_name` を一括更新 |
+| `OOM` 時のダウングレード | `JobRunner._downgrade_stt` | `meetings.stt_model_used` と、未実行 `transcribe_chunk` の `model_name` を一括更新。落とす前から走っていたジョブの完了（`handle_transcribe`）は、会議のモデルを書き込みトランザクションの中で読み直し、未記録のときだけ記録する（STT の前に読んだ値で決めると、落としたモデルを元に戻す） |
 | `MODEL_MISSING` / `PROVIDER_UNREACHABLE` | `retry.decide` が `consume_attempt=False`。Runner が `attempts` を戻す | 無期限 retry。5 分間隔 |
 | 音声の読み取りの枠が無い（`ReadSlotBusyError`。`TIMEOUT` として記録） | 同上（`JobTimeoutError` の子で `counts_attempt = False`） | 無期限 retry。5 分間隔。読み取りを始めていないので、ファイルが無事かは分からない。回数を使うと、止まった読み取りが枠を占める間に無事なファイルのジョブまで回数切れの `failed` になる。STT が Overlap に使う前の Chunk の読み取りは例外で、再試行にせず Overlap なしで続ける（`handle_transcribe` が `JobTimeoutError` として捕まえる） |
 | 旧ワーカーの完了報告 | `repo.finish_job` の `lease_owner` + `attempts` 条件が 0 行 | Sweeper で回収後の二重完了を防ぐ |
@@ -3384,6 +3422,7 @@ class FakeVADProvider(VADProvider):
 """Silero VAD（ONNX）。基本設計 §13.1。CPU で実行し、モデル未配置なら呼び出し側が skipped 扱いにする。"""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -3391,6 +3430,24 @@ from .provider import VADProvider, VADResult
 
 WINDOW = 512          # Silero v5 の 16kHz 窓
 CONTEXT = 64
+WINDOW_MS = WINDOW * 1000 / 16000
+
+
+def voiced_windows(probs: list[float], threshold: float, min_speech_ms: int) -> int:
+    """threshold 以上が min_speech_ms 以上続いた区間の、窓の数の合計（基本設計 §13.1）。
+
+    区間が min_speech_ms に届いたら、届くまでの窓も含めて全部数える。届いた後の窓だけを数えると、512ms の発話が 320ms になり、
+    min_voiced_ms（500ms）に届かず無音と判定される。要る窓の数は切り上げる（切り捨てると、224ms の区間が 250ms 以上とみなされる）
+    """
+    min_run = max(1, math.ceil(min_speech_ms / WINDOW_MS))
+    total = run = 0
+    for p in probs:
+        run = run + 1 if p >= threshold else 0
+        if run == min_run:
+            total += min_run
+        elif run > min_run:
+            total += 1
+    return total
 
 
 class SileroVADProvider(VADProvider):
@@ -3416,20 +3473,12 @@ class SileroVADProvider(VADProvider):
             out, state = self._sess.run(None, {"input": x, "state": state, "sr": sr})
             context = frame[:, -CONTEXT:]
             probs.append(float(out[0][0]))
-        window_ms = WINDOW * 1000 / 16000
-        min_run = max(1, int(self.min_speech_ms / window_ms))
-        voiced_windows = 0
-        run = 0
-        for p in probs:
-            if p >= self.threshold:
-                run += 1
-                if run >= min_run:
-                    voiced_windows += 1
-            else:
-                run = 0
-        ratio = voiced_windows / len(probs) if probs else 0.0
-        return VADResult(voiced_windows * window_ms >= self.min_voiced_ms, round(ratio, 4))
+        voiced = voiced_windows(probs, self.threshold, self.min_speech_ms)
+        ratio = voiced / len(probs) if probs else 0.0
+        return VADResult(voiced * WINDOW_MS >= self.min_voiced_ms, round(ratio, 4))
 ```
+
+音声区間の集計（`voiced_windows`）は基本設計 §13.1 のとおり、`min_speech_ms` 以上続いた区間の窓を先頭から全部数え、要る窓の数は切り上げる。区間が届いた後の窓だけを数えると、512ms の発話が 320ms になり、`min_voiced_ms`（500ms）に届かず無音と判定されて文字起こしから落ちる。切り捨てると、224ms の区間が 250ms 以上とみなされる。集計は numpy・onnxruntime に依らない関数に分け、§23.8.2 で確かめる。
 
 Silero の ONNX 入出力名（`input` / `state` / `sr`）と窓長はモデルのバージョンに依存する。上記は v5 系を前提としており、配置したモデルのバージョンを `doctor` で確認する（§3 の「断定しない」事項に追加）。
 
@@ -3439,13 +3488,17 @@ Silero の ONNX 入出力名（`input` / `state` / `sr`）と窓長はモデル�
 
 ## 18.1 正規化 `merge/normalize.py`
 
+`normalize` は空白も落とす（`normalized_text` 列・包含の判定・期限の照合がこの形を前提にする）。語の境目が要る英語の類似度には、同じ変換で区切りの位置を残した `normalize_words` を使う。`segment_refs` は LLM に見せる短縮 ID（基本設計 §11.5）の対応で、transcript の行を書く側（§18.3 `format_for_llm`）と、LLM が返した ID を解決する側（§19.4 `SegmentIndex`）が共有する。
+
 ```python
 # minutes_local/merge/normalize.py
-"""基本設計 §11.2 の正規化。比較にのみ使い、表示は text を使う。"""
+"""基本設計 §11.2 の正規化（比較にのみ使い、表示は text を使う）と、§11.5 の短縮 ID。"""
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
+from collections.abc import Iterable
 
 _PUNCT = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・\s　]+")
 
@@ -3461,6 +3514,25 @@ def normalize(text: str) -> str:
     return s
 
 
+def normalize_words(text: str) -> tuple[str, ...]:
+    """normalize と同じ変換で、落とす記号・空白の位置で区切った語の列（つなげると normalize(text) になる）。英語の類似度を単語単位で取るのに使う。"""
+    return tuple(_PUNCT.sub(" ", unicodedata.normalize("NFKC", text)).lower().split())
+
+
+SEGMENT_REF_LENGTHS = (8, 12)
+
+
+def segment_refs(ids: Iterable[str]) -> dict[str, str]:
+    """セグメントの完全 ID → LLM に見せる短縮 ID（基本設計 §11.5）。先頭 8 桁、他と衝突すれば 12 桁、それでも衝突すれば完全 ID のまま。
+
+    transcript の行（merger.format_for_llm）と、LLM が返した ID の解決（llm/validate.py の SegmentIndex）の両方がこの対応を使う。
+    別々に作ると、行に出した ID が解決できない・別の行に解決する。
+    """
+    unique = tuple(dict.fromkeys(ids))
+    counts = {n: Counter(i[:n] for i in unique) for n in SEGMENT_REF_LENGTHS}
+    return {i: next((i[:n] for n in SEGMENT_REF_LENGTHS if counts[n][i[:n]] == 1), i) for i in unique}
+
+
 def is_mostly_latin(s: str) -> bool:
     """英語判定（Levenshtein を単語単位で取るかの切り替え）。"""
     if not s:
@@ -3470,6 +3542,8 @@ def is_mostly_latin(s: str) -> bool:
 ```
 
 ## 18.2 重複判定 `merge/dedupe.py`
+
+`similarity` は `Candidate` を受け取り、日本語は `norm`（空白なし）の文字単位、英語は `words` の単語単位で比べる。`norm` を空白で分けると英語の全文が 1 語になり、1 語違うだけの重複も類似度 0 で両方残る。`words` に既定値は付けない（渡し忘れを 1 語扱いで通さない）。
 
 ```python
 # minutes_local/merge/dedupe.py
@@ -3490,7 +3564,8 @@ class Candidate:
     chunk_id: str
     start_ms: int
     end_ms: int
-    norm: str
+    norm: str                   # normalize の結果（空白なし）。包含の判定と日本語の類似度に使う
+    words: tuple[str, ...]      # normalize_words の結果。英語の類似度に使う（norm には語の境目が残っていない）
     confidence: float
 
 
@@ -3506,19 +3581,19 @@ def levenshtein(a: list[str] | str, b: list[str] | str) -> int:
     return prev[-1]
 
 
-def similarity(norm_a: str, norm_b: str) -> float:
-    """基本設計 §11.3。正規化後が空なら 0.0（＝別発話扱い）を返す。
+def similarity(a: Candidate, b: Candidate) -> float:
+    """基本設計 §11.3。日本語は文字単位、英語は単語単位。正規化後が空なら 0.0（＝別発話扱い）を返す。
 
     空同士を 1.0（完全一致）にすると、記号やフィラーだけの発話が必ず重複判定され、
     片方が削除される。取りこぼしより二重残しを選ぶ方針（§11.3）にも反する。
     ここで 0.0 を返すことで max(len_a, len_b) == 0 での除算も起きない。
     """
-    if not norm_a or not norm_b:
+    if not a.norm or not b.norm:
         return 0.0
-    if is_mostly_latin(norm_a) and is_mostly_latin(norm_b):
-        ua, ub = norm_a.split(), norm_b.split()
+    if is_mostly_latin(a.norm) and is_mostly_latin(b.norm):
+        ua, ub = list(a.words), list(b.words)
     else:
-        ua, ub = list(norm_a), list(norm_b)
+        ua, ub = list(a.norm), list(b.norm)
     denom = max(len(ua), len(ub))
     if denom == 0:
         return 0.0
@@ -3555,7 +3630,7 @@ def decide_pair(a: Candidate, b: Candidate, *, overlap_ratio: float, text_simila
         return "keep_b"   # 部分重複：長い方を残す
     if c == "b_in_a":
         return "keep_a"
-    if similarity(a.norm, b.norm) < text_similarity:
+    if similarity(a, b) < text_similarity:
         return "keep_both"  # 別発話とみなす（取りこぼしより二重残しを選ぶ）
     if b.confidence > a.confidence:
         return "keep_b"
@@ -3576,7 +3651,7 @@ from ..config import Thresholds
 from ..db import repo
 from ..db.models import Segment
 from .dedupe import Candidate, decide_pair
-from .normalize import normalize
+from .normalize import normalize, normalize_words, segment_refs
 
 
 @dataclass(frozen=True)
@@ -3588,7 +3663,7 @@ class MergeReport:
 
 def _candidates(segments: list[Segment]) -> list[Candidate]:
     return [
-        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), s.confidence or 0.0)
+        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0)
         for s in segments
     ]
 
@@ -3672,11 +3747,12 @@ def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tup
     return lines, gaps
 
 
-def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap], id_len: int = 8) -> str:
+def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap]) -> str:
     """基本設計 §11.5 の行形式。gap は失敗区間として明示する（v4.0 §98）。"""
+    refs = segment_refs(ln.segment_id for ln in lines)
     rows: list[tuple[int, str]] = []
     for ln in lines:
-        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}] [seg:{ln.segment_id[:id_len]}] {ln.text}"))
+        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}] [seg:{refs[ln.segment_id]}] {ln.text}"))
     for g in gaps:
         rows.append((g.start_ms, f"[{_mmss(g.start_ms)}] [{g.source}] [seg:—] （この区間は文字起こしに失敗しました）"))
     rows.sort(key=lambda r: r[0])
@@ -3783,6 +3859,9 @@ def assert_local(url: str) -> None:
 
 
 class OllamaProvider(SummaryProvider):
+    """接続先は 127.0.0.1 だけ（assert_local）。要求には transcript が載るので、環境変数・OS のプロキシも使わない（trust_env=False）。
+    httpx の既定（trust_env=True）では、ループバックを除外していないプロキシの設定があると、URL が 127.0.0.1 でもプロキシへ送る。"""
+
     def __init__(self, base_url: str, connect_timeout_s: float, read_timeout_s: float,
                  keep_alive: str = "5m", supports_schema_format: bool = True) -> None:
         assert_local(base_url)
@@ -3794,7 +3873,7 @@ class OllamaProvider(SummaryProvider):
     async def list_models(self) -> list[str] | None:
         """/api/tags のモデル名。届かない・応答が壊れていれば None（[] は「届くがモデルがない」）。"""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as c:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0), trust_env=False) as c:
                 r = await c.get(f"{self.base_url}/api/tags")
                 r.raise_for_status()
                 models = r.json().get("models", [])
@@ -3813,7 +3892,7 @@ class OllamaProvider(SummaryProvider):
         }
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as c:
+            async with httpx.AsyncClient(timeout=self._timeout, trust_env=False) as c:
                 r = await c.post(f"{self.base_url}/api/chat", json=body)
         except httpx.TimeoutException as e:
             raise JobTimeoutError(f"ollama timeout: {e}") from e
@@ -3831,11 +3910,13 @@ class OllamaProvider(SummaryProvider):
             raise ProviderUnreachableError(f"ollama {r.status_code}: {r.text[:200]}")
         try:
             content = r.json()["message"]["content"]
-        except (ValueError, KeyError) as e:
+        except (ValueError, KeyError, TypeError) as e:      # TypeError は形の違う JSON（"message" が null・本文が配列など）
             raise ProviderUnreachableError(f"ollama malformed response: {e}") from e
         return LLMResponse(content=content if isinstance(content, str) else json.dumps(content),
                            model=req.model, duration_ms=int((time.monotonic() - started) * 1000))
 ```
+
+`OllamaProvider` は `httpx` の `trust_env` を切る。既定では環境変数と OS（macOS のネットワーク設定・Windows のレジストリ）のプロキシを使うので、ループバックを除外していないプロキシの設定があると、URL が `127.0.0.1` でも transcript を載せた要求がプロキシへ届く（Ollama に届かず再試行になっても、送信は済んでいる）。`assert_local` は URL のホスト名しか見ない。モデルの取得（§10.2）は会議データを載せないので、プロキシの設定に従う。形の違う応答（`message` が `null`・本文が配列など）は、項目の欠けた応答と同じく `ProviderUnreachableError` にして待つ。`TypeError` のまま上げると `INTERNAL` になり、回数切れで要約が `failed` になる。
 
 ## 19.2 出力スキーマ `llm/schema.py`
 
@@ -3977,7 +4058,7 @@ def reduce_prompt(partials_json: list[str]) -> str:
 
 ## 19.4 検証 `llm/validate.py`
 
-基本設計 §12.5 の 7 段。段 1〜2 は `SchemaValidationError`（1 回だけ再生成）、段 3〜6 は該当項目を `rejected` へ、段 7 は `BusinessValidationError`。
+基本設計 §12.5 の 7 段。段 1〜2 は `SchemaValidationError`（1 回だけ再生成）、段 3〜6 は該当項目を `rejected` へ、段 7 は `BusinessValidationError`。段 3 の ID は、完全 ID か、transcript の行に出した短縮 ID（§18.1 `segment_refs`）とちょうど一致するものだけを解決する（切り詰めて合わせると、実在しない ID が別の行の引用になる）。段 6 の重複は、採用した項目とだけ比べる（落ちた項目を基準にすると、同じ内容の後の正しい項目まで落ちる）。
 
 ```python
 # minutes_local/llm/validate.py
@@ -3991,7 +4072,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..jobs.retry import BusinessValidationError, SchemaValidationError
-from ..merge.normalize import normalize
+from ..merge.normalize import normalize, segment_refs
 from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionReason, SummaryActionItem, SummaryDecision, SummaryTopic
 
 # 期限らしい表現（日本語・英語）。網羅性は基本設計 §28 の持ち越し事項。
@@ -4009,6 +4090,7 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 年まで切り出さないと「26/11」に縮み、「26/11/21」と同じ表現になる）。年が後ろの「11/20/2026」も年まで切り出す。スラッシュの日付は
 # 後ろに数字が続く位置で止めない（止めると「11/20/2026」が「11/20/20」に縮み、「11/20/2027」と同じ表現になる）。元号の付いた年（「令和8年」「令和元年」）は
 # 元号まで含める。数字の年だけを切り出すと、令和 8 年と平成 8 年の同じ月日が同じ表現になる（「元年」は数字でないので、月日だけになる）。
+# 年と月日の間には「の」を挟んでよい（「2026年の11月20日」「令和8年の11月20日」）。挟めないと月日だけに縮み、年の違う同じ月日を裏付けてしまう。
 # 相対の年（「再来年」「来年」「今年」「去年」。「の」は挟んでよい）も月日と 1 つの表現にする。月日だけを切り出すと、quote の
 # 「再来年11月20日」が deadline の「来年11月20日」を裏付けてしまう。「再来年」は「来年」より前に置く（「再来月」と同じ理由）。
 # 年の無い月日の deadline は、年の付いた quote では裏付けない（どの年かを deadline から言えない。組にした表現と同じ扱い）。
@@ -4071,7 +4153,7 @@ _SLASH_DATE_END = r"(?:(?!\d)|(?=" + _TIME_EN + "|" + _TIME + "))"
 # 週末、相対の日、月日の付かない相対の年。
 # _DEADLINE_HINTS と _ATTACHED_TIME_EN で共有する
 _DATE = (
-    r"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|(?:再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
+    r"(?:(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
     r"(?:\d{4}|\d{2})/\d{1,2}/\d{1,2}" + _SLASH_DATE_END + r"|\d{1,2}/\d{1,2}/\d{4}" + _SLASH_DATE_END +
     r"|\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})"
 )
@@ -4192,11 +4274,10 @@ def parse_draft(content: str) -> MeetingSummaryDraft:
 
 
 class SegmentIndex:
-    """短縮 ID（先頭 8 桁）→ 完全 ID と正規化テキスト。衝突時は 12 桁に伸ばす（基本設計 §11.5）。"""
+    """transcript の行に出した短縮 ID（segment_refs。衝突時は長くする。基本設計 §11.5）→ 完全 ID と正規化テキスト。"""
 
-    def __init__(self, segments: dict[str, str], id_len: int = 8) -> None:
-        self.id_len = id_len
-        self.full_by_short: dict[str, str] = {}
+    def __init__(self, segments: dict[str, str]) -> None:
+        self.full_by_short = {short: full for full, short in segment_refs(segments).items()}
         self.norm_by_full: dict[str, str] = {}
         # evidenceSpan は「セグメント本文の文字位置」なので、正規化後ではなく
         # 生テキストに対して照合する必要がある（normalize は句読点を落とし長さを変える）
@@ -4204,18 +4285,15 @@ class SegmentIndex:
         for full, text in segments.items():
             self.raw_by_full[full] = text
             self.norm_by_full[full] = normalize(text)
-            short = full[:id_len]
-            if short in self.full_by_short and self.full_by_short[short] != full:
-                self.full_by_short[full[:12]] = full
-                other = self.full_by_short.pop(short)
-                self.full_by_short[other[:12]] = other
-            else:
-                self.full_by_short[short] = full
 
     def resolve(self, ref: str) -> str | None:
+        """完全 ID か、行に出した短縮 ID とちょうど一致するときだけ解決する。
+
+        長い ID を切り詰めて短縮 ID と比べない。LLM が作った実在しない ID が、先頭の同じ別の行の引用になる。
+        """
         if ref in self.norm_by_full:
             return ref
-        return self.full_by_short.get(ref) or self.full_by_short.get(ref[:12]) or self.full_by_short.get(ref[:self.id_len])
+        return self.full_by_short.get(ref)
 
     def text_of(self, ids: list[str]) -> str:
         return " ".join(self.norm_by_full.get(i, "") for i in ids)
@@ -4434,7 +4512,7 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
     """
     unresolved: list[str] = []
     rejected: list[RejectedItem] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()      # 採用した項目だけを入れる。落ちた項目を入れると、同じ内容の後の正しい項目まで重複として落ちる
 
     topics: list[SummaryTopic] = []
     for t in draft.topics:
@@ -4442,10 +4520,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("topic", normalize(t.title))
         if key in seen:
             reasons.append("DUPLICATE")
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="topic", item=t.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             topics.append(SummaryTopic(title=t.title, description=t.description, sourceSegmentIds=ids))
 
     decisions: list[SummaryDecision] = []
@@ -4458,10 +4536,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("decision", normalize(d.text))
         if key in seen:
             reasons.append("DUPLICATE")
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="decision", item=d.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             decisions.append(SummaryDecision(text=d.text, sourceSegmentIds=ids, quote=d.quote,
                                              evidenceSpan=_resolved_span(d.evidenceSpan, index)))
 
@@ -4484,10 +4562,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("action", normalize(a.task))
         if key in seen:
             reasons.append("DUPLICATE")                             # 段 6
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="actionItem", item=a.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             actions.append(SummaryActionItem(task=a.task, assignee=a.assignee, deadline=a.deadline, sourceSegmentIds=ids,
                                              quote=a.quote, evidenceSpan=_resolved_span(a.evidenceSpan, index)))
 
@@ -4939,7 +5017,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 初めての完了でも消す：手動 STT を受け付けた時点で実行中だった merge（transcribe_silent_chunk は消せない）が先に終わっていると、
         # 残した完了済みの行が一意制約で作り直しを止め、この Chunk は transcript に入らない
         repo.delete_finished_job(conn, chunk.meeting_id, "merge_transcript")
-        if meeting.stt_model_used is None:
+        # 会議のモデルが未記録のときだけ記録する。STT の前に読んだ meeting では決めない（その間に別のジョブの OOM で落としたモデルを
+        # 元に戻し、残りの Chunk がまた OOM になる。Runner の _downgrade_stt）
+        latest = repo.get_meeting(conn, chunk.meeting_id)
+        if latest is not None and latest.stt_model_used is None:
             repo.update_meeting(conn, chunk.meeting_id, stt_model_used=model_name)
         repo.record_metric(conn, "stt_seconds", chunk.duration_ms / 1000, model_name=model_name, meeting_id=chunk.meeting_id)
         if result.model_load_ms:
@@ -5116,6 +5197,7 @@ def clean_settings(values: dict[str, Any]) -> str | None:
 from __future__ import annotations
 
 import hmac
+import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
@@ -5126,6 +5208,8 @@ from fastapi.staticfiles import StaticFiles
 
 from ..jobs.context import AppContext
 from .common import error_body
+
+log = logging.getLogger(__name__)
 
 CSP = (
     "default-src 'self'; connect-src 'self' http://127.0.0.1:43117 http://localhost:43117; "
@@ -5159,7 +5243,9 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
         try:
             response = await call_next(request)
         except Exception:
-            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない
+            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない。
+            # 原因はサーバーのログにだけ残す。書くのはメソッドとパスまで（クエリ・ヘッダは書かない。パスは %r で改行を無害にする）
+            log.exception("unhandled error: %s %r", request.method, path)
             return JSONResponse(error_body("INTERNAL", "internal server error"), status_code=500)
         response.headers["Content-Security-Policy"] = CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -5205,7 +5291,7 @@ def _check_token(request: Request, token: str) -> bool:
 | 許可ヘッダ | `Authorization` / `Content-Type` / `X-Chunk-SHA256` / `X-Chunk-Meta` / `If-Match` | `If-Match` はノートの楽観ロック（§21.3）。足し忘れるとノート保存だけが preflight で落ちる |
 | 認証の判定に使うパス | `request.scope["path"]`（ルータと同じ値）。`request.url` は使わない | `request.url` は Host ヘッダから組み立てる。Host を検証しない版の Starlette では、細工した Host で `/v1/` の外に見せられる |
 | 検証エラー | `RequestValidationError` は `422 {"error": "invalid request", "code": "VALIDATION"}` | FastAPI 既定の `{"detail": [...]}` はブラウザ側の `isApiErrorBody` を通らない |
-| 想定外の例外 | `500 {"error": "internal server error", "code": "INTERNAL"}`。詳細は本文に載せない | スタックトレースにパスや SQL が出る |
+| 想定外の例外 | `500 {"error": "internal server error", "code": "INTERNAL"}`。詳細は本文に載せず、サーバーのログ（`minutes_local.api.app`、`ERROR`）にスタックトレースごと残す。ログに書く要求の情報はメソッドとパスだけ（クエリ・ヘッダは書かない。確認項目書 LG-04） | 本文に載せるとスタックトレースのパスや SQL が出る。どこにも残さないと、500 の原因を調べられない |
 | API の仕様書 | `/openapi.json`・`/docs`・`/redoc` は配らない（404）。Phase 1 の実装と同じ | 認証は `/v1/` だけに掛かるので、配ると未認証で読める（確認項目書 LG-09） |
 | アプリの配信 | `Settings.web_dir`（環境変数 `MINUTES_WEB_DIR`）に `index.html` があれば `/` で配信する。認証は `/v1/` だけ | 基本設計 §15。Phase 3 の LAN モードは同一オリジン配信を前提にする |
 
@@ -5228,8 +5314,10 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | WAV 本体 | PCM16 / mono / 16 kHz、データ長が 0 でなく偶数 | `422 VALIDATION` |
 | `X-Chunk-Meta` | `meetingId` / `source` / `sequenceNo` が URL と、`sampleCount` が WAV と一致。`startOffsetMs` / `endOffsetMs` は整数で 0 ≤ start ≤ end。`vadScore` は有限の数、`hasVoice` は真偽値（どちらも必須。欠落を既定値で補うと、無音の Chunk まで文字起こしに回る）。`sha256` / `sizeBytes` / `sampleRate` / `channels` は載っていれば実体と一致 | `422 VALIDATION`。既定値で補わない（時刻がずれた transcript になる） |
 | 登録済み Chunk の再送 | sha256 が同じでファイルも無事なら `200`。**ファイルが失われた・壊れていれば書き戻して `200`**（確定後の会議でも受け付ける） | sha256 が違えば `409 CONFLICT_HASH_MISMATCH` |
+| 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ） | 内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
 | 確定の本文 | `expectedChunkCounts` のキーはちょうど `mic` と `system`、値は 0 以上 | `422 VALIDATION` |
 | 確定の照合 | 件数一致に加え、source ごとの連番が `0..n-1` で連続し、登録済み Chunk に欠損・破損（ファイルなし・sha256 不一致）が 1 件もない | `409 CONFLICT_CHUNKS_MISSING` |
+| 確定の対象 | 照合した会議の行（`created_at`）と Chunk の行（`id` と `sha256` の集合）のまま。照合は書き込みロックの外で行うので、確定のトランザクションの中で確かめ直す | 会議が削除された・同じ ID で作り直されたなら `404 NOT_FOUND`、Chunk の行が増えた・入れ替わったなら `409 CONFLICT_CHUNKS_MISSING` |
 | `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直す。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く | ディスク不足は `507 INSUFFICIENT_STORAGE` |
 
 Phase 2 で加えた挙動：`frameClockDriftMs` の保存（基本設計 §16.3.1。欠落・非数値は無視）、確定時のジョブ生成（§12）、`meeting_status` の通知。通知は**この要求が状態を進めたときだけ**流す（確定済み会議への再送で `transcribing` を流すと、`completed` の会議の画面が処理中へ戻る）。通知は `meeting.json` の書き出しより先に行う（書き出しが `507` で終わっても遷移はコミット済みで、再送では状態を進めないため通知の機会がなくなる）。Chunk が 0 件の会議も確定でき、vad ジョブがないので `on_finalized` がその場で merge を判定する（§12）。
@@ -5425,8 +5513,8 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             return JSONResponse(_chunk_response(existing), status_code=200)   # 冪等再送（基本設計 §11）
         # 修復：登録済みだがファイルが失われた・壊れた。内容は同じ（sha256 一致）なので書き戻す。
         # 確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING からブラウザが再送して回復する経路）。
-        # 照合（スレッド）の間に会議・Chunk が削除されていれば書き戻さない。削除は DB のコミット後に rmtree するので、
-        # 書き込みロック下で確かめ直し、書き戻しもロックの中で行う（消えた録音を作り直さない）
+        # 照合（スレッド）の間に会議・Chunk が削除されていれば書き戻さない。削除は録音も行も書き込みロックの中で消すので、
+        # 同じロックの下で確かめ直し、書き戻しもロックの中で行う（消えた録音を作り直さない）
         async with ctx.db.write() as conn:
             current = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
             if repo.get_meeting(conn, meeting_id) is None or current is None or current.id != existing.id:
@@ -5444,12 +5532,6 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
 
     rel = chunk_relative_path(meeting_id, source, sequence_no)
-    try:
-        write_atomic(ctx.settings.data_dir, rel, data)
-    except OSError as e:
-        if e.errno == errno.ENOSPC:
-            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-        raise
     duration_ms = round(header.sample_count / 16)
     chunk = AudioChunk(
         id=repo.new_id(), meeting_id=meeting_id, source=source, sequence_no=sequence_no,  # type: ignore[arg-type]
@@ -5465,10 +5547,23 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
     sampled_at = (wall_start if _is_int(wall_start) else now_ms()) + duration_ms
 
     async with ctx.db.write() as conn:
-        # 読み取り後に finalize が確定させた場合に備え、書き込みロック下で状態を確かめ直す
-        current = repo.get_meeting(conn, meeting_id)
-        if current is None or current.status not in OPEN_STATUSES:
-            return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
+        # 読み取った後に会議が削除・確定された場合と、同じ番号の PUT が先に登録した場合に備え、書き込みロック下で確かめ直す
+        latest = repo.get_meeting(conn, meeting_id)
+        if latest is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        registered = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
+        if registered is not None and registered.sha256 != sha:
+            return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "chunk exists with different content"), status_code=409)
+        if registered is None:
+            if latest.status not in OPEN_STATUSES:
+                return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
+            # ファイルも同じロックの中で書く。外で書くと、内容の違う PUT が重なったとき、先に登録した行のファイルを後の PUT が上書きする
+            try:
+                write_atomic(ctx.settings.data_dir, rel, data)
+            except OSError as e:
+                if e.errno == errno.ENOSPC:
+                    return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+                raise
         stored = repo.upsert_chunk(conn, chunk)
         if isinstance(drift, (int, float)) and not isinstance(drift, bool) and math.isfinite(drift):
             # 冪等再送で重複しないよう INSERT OR IGNORE（UNIQUE (meeting_id, source, sequence_no)）
@@ -5528,16 +5623,19 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "missing or corrupted chunks", ", ".join(missing)), status_code=409)
     transitioned = False
     async with ctx.db.write() as conn:
-        for c in chunks:
-            repo.update_chunk(conn, c.id, save_status="missing" if f"{c.source}/{c.sequence_no}" in missing else "verified")
-        # 先に確定した値を正とする。書き込みロック下で状態と件数を確かめ直し、2 回目以降は更新しない
+        # 先に確定した値を正とする。書き込みロック下で確かめ直し、2 回目以降は更新しない
         current = repo.get_meeting(conn, meeting_id)
-        # 照合の間に削除された会議を「確定した」と返さない
-        if current is None:
+        # 照合の間に削除された会議を「確定した」と返さない。同じ ID で作り直された会議（作成時刻が違う）も、照合した会議ではない。
+        # Chunk 0 件の会議は下の Chunk の比較では見分けられないので、会議の行でも確かめる
+        if current is None or current.created_at != meeting.created_at:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        # 確定するのは照合した Chunk の行だけ。件数で比べると、入れ替わった行を照合せずに確定する
+        if (current.status in OPEN_STATUSES
+                and {(c.id, c.sha256) for c in repo.list_chunks(conn, meeting_id)} != {(c.id, c.sha256) for c in chunks}):
+            return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
+        for c in chunks:
+            repo.update_chunk(conn, c.id, save_status="verified")
         if current.status in OPEN_STATUSES:
-            if len(repo.list_chunks(conn, meeting_id)) != len(chunks):
-                return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
             repo.update_meeting(conn, meeting_id, status="finalized", ended_at=req.endedAtEpochMs, total_audio_frames=req.totalAudioFrames,
                                 stop_reason=req.stopReason, stop_detected_at=req.stopDetectedAtEpochMs)
             pipeline.on_finalized(conn, meeting_id)
@@ -5560,7 +5658,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     return {"meetingId": meeting_id, "status": "finalized", "registeredChunkCounts": counts}
 ```
 
-`finalize` は冪等である。2 回目の呼び出しはジョブを生成せず、最初に確定した `ended_at` / `total_audio_frames` も書き換えない（書き込みロック下で `created` / `recording` / `finalizing` の会議だけを更新する。`transcribing` 以降の会議を `finalized` に戻さない）。読み取りと書き込みの間に Chunk が増えていれば 409 を、会議が削除されていれば 404 を返す（確定したとは返さない）。`meeting.json` は書き込みトランザクションのコミット後に、DB に残った確定値（停止理由・検出時刻を含む）から書き出す。再送を含む成功した finalize のたびに書き直すので、書き出しに失敗しても再送で回復する（Phase 1 §12。Phase 3 §20.2 は Chunk 一覧も加えて同じ位置で書く）。確定後の会議への新しい Chunk の PUT は `409 CONFLICT_MEETING_FINALIZED` で拒否し、登録済み Chunk の冪等再送は受け付ける。再送でのファイルの照合も finalize と同じ `pipeline.chunk_file_intact()` で行い、読めないファイル（権限など）は 500 にせず欠損として書き戻す。照合は書き込みロックの外（スレッド）で行うので、書き戻しは書き込みロック下で会議と Chunk の存在を確かめ直してからロックの中で行い、照合中に削除されていれば `404` を返す（削除は DB のコミット後に録音ディレクトリを消すので、ロックの外で書くと消えた録音を作り直す）。再送はジョブを作らないので、Phase 1 のサーバーで確定した会議（移行した DB に `finalized` のまま残る）は、`serve` の起動時に `sweeper.resume_finalized()` が `on_finalized` を呼んで回収する（§14・§22。`transcribing` に進めるので 2 回目の起動では拾わない）。回収の前に finalize と同じ規則（連番の連続と `pipeline.chunk_file_intact()`）でファイルを照合し、欠損・破損があれば `finalized` のまま残す（直せば次の起動で拾う）。
+`finalize` は冪等である。2 回目の呼び出しはジョブを生成せず、最初に確定した `ended_at` / `total_audio_frames` も書き換えない（書き込みロック下で `created` / `recording` / `finalizing` の会議だけを更新する。`transcribing` 以降の会議を `finalized` に戻さない）。Phase 1 はファイルの照合と確定を 1 つのトランザクションで行っていた。本実装は照合（sha256 の計算）を書き込みロックの外で行うので、確定のトランザクションの中で「照合した実体のままか」を確かめ直す：Chunk の行が増えた・入れ替わったなら 409、会議が削除された・同じ ID で作り直された（`created_at` が違う）なら 404 を返す（確定したとは返さない）。ID・状態・件数だけを比べると、照合の間に作り直された別の録音を、照合しないまま元の要求の終了時刻で確定し、以後の Chunk の PUT を断ってしまう。Chunk 0 件の会議どうしは Chunk の比較では見分けられないので、会議の行でも比べる。`meeting.json` は書き込みトランザクションのコミット後に、DB に残った確定値（停止理由・検出時刻を含む）から書き出す。再送を含む成功した finalize のたびに書き直すので、書き出しに失敗しても再送で回復する（Phase 1 §12。Phase 3 §20.2 は Chunk 一覧も加えて同じ位置で書く）。確定後の会議への新しい Chunk の PUT は `409 CONFLICT_MEETING_FINALIZED` で拒否し、登録済み Chunk の冪等再送は受け付ける。再送でのファイルの照合も finalize と同じ `pipeline.chunk_file_intact()` で行い、読めないファイル（権限など）は 500 にせず欠損として書き戻す。照合は書き込みロックの外（スレッド）で行うので、書き戻しは書き込みロック下で会議と Chunk の存在を確かめ直してからロックの中で行い、照合中に削除されていれば `404` を返す（削除は録音と会議の行を同じロックの中で消す。§21.3。ロックの外で書くと、消えた録音を作り直す）。新しい Chunk の PUT も同じで、ロックを待つ間に会議が消えていれば、ファイルを書かずに `404` を返す。再送はジョブを作らないので、Phase 1 のサーバーで確定した会議（移行した DB に `finalized` のまま残る）は、`serve` の起動時に `sweeper.resume_finalized()` が `on_finalized` を呼んで回収する（§14・§22。`transcribing` に進めるので 2 回目の起動では拾わない）。回収の前に finalize と同じ規則（連番の連続と `pipeline.chunk_file_intact()`）でファイルを照合し、欠損・破損があれば `finalized` のまま残す（直せば次の起動で拾う）。
 
 ## 21.3 Phase 2 ルート `api/routes_meetings.py`
 
@@ -5571,7 +5669,9 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 | `POST …/transcript/rerun` | 会議が確定後（`transcribing`〜`failed`）。`sttModel` は `null` か配置済みのモデル | 422 `VALIDATION` | 確定前に通すと会議が `transcribing` に進み、以後の Chunk の PUT が 409 になる（録音の保存が止まる）。未配置のモデルは、全 Chunk が `MODEL_MISSING` の待機に入り、前の版のまま transcript が進まない |
 | `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る |
 | `PUT /v1/settings` | `language` は `ja` / `en` / `auto`、`sttModel` は Whisper のモデル名、`vadSamplingRatio` は 0〜1（`common.clean_settings`） | 422 `VALIDATION`。1 つも保存しない | `sttModel` / `llmModel` の空文字は「指定を外して自動選定に戻す」。変更したら `refresh_stt` / `refresh_llm` で選定をやり直す（§13.1） |
-| `POST …/jobs/exclude-failed`（§21.4） | 会議が存在する | 404 `NOT_FOUND` | 確かめないと外部キー違反で 500 になる |
+| `POST …/jobs/exclude-failed`（§21.4） | 会議が存在し、確定後（`transcribing`〜`failed`） | 404 `NOT_FOUND`。確定前は 422 `VALIDATION` | 会議を確かめないと外部キー違反で 500 になる。確定前に通すと、Chunk がまだ 1 件も無い録音中の会議に merge が作られて `transcribed` に進み、以後の Chunk の PUT が 409 になる。0 件で確定した会議の merge は `on_finalized` が作る（§12） |
+| `DELETE /v1/meetings/{id}` | 会議が存在する。録音（`recordings/{id}/`）を消せる | 404 `NOT_FOUND`。録音を消せなければ 500 `INTERNAL` で、会議は残る | 録音を消してから会議の行を消し、どちらも同じ書き込みロックの中で行う。行を先に消すと、録音の削除に失敗した・途中で落ちたときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。行が残っていれば、もう一度の削除でやり直せる。録音が既に無いときは消せたものとして扱う（前の削除が録音を消した後に落ちた）。消せなかった理由はサーバーのログに残る（§21.1） |
+| `PUT …/notes` | `If-Match` に今の revision（まだ無ければ `0`） | 無ければ 428、0 以上の 10 進数でなければ 422（どちらも `VALIDATION`）。今の revision と違えば 409 `CONFLICT_HASH_MISMATCH` | 基本設計 §14 で必須。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消し、競合の画面も出ない。`repo.put_notes` も revision を必須にし、無条件の上書きの経路を残さない |
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -5579,7 +5679,10 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
@@ -5592,6 +5695,9 @@ from ..jobs.selection import refresh_llm, refresh_stt
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
+
+# If-Match に載せるノートの revision（0 以上の 10 進数）。str.isdigit() は「²」も通し、int() は 4300 桁を超えると例外になる
+REVISION = re.compile(r"[0-9]{1,18}")
 
 
 class RerunRequest(BaseModel):
@@ -5639,14 +5745,26 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
+def _remove_recordings(path: Path) -> None:
+    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(path)
+
+
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request) -> Response:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
+        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
+        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
+        _remove_recordings(ctx.settings.recordings_dir / meeting_id)
         repo.delete_meeting(conn, meeting_id)
-    shutil.rmtree(ctx.settings.recordings_dir / meeting_id, ignore_errors=True)
     return Response(status_code=204)
 
 
@@ -5737,11 +5855,15 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
 async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
                     if_match: str | None = Header(default=None)) -> Any:
     ctx = get_ctx(request)
-    expected = int(if_match) if if_match and if_match.isdigit() else None
+    # If-Match は必須（基本設計 §14）。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消す
+    if if_match is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
+    if REVISION.fullmatch(if_match) is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match must be a revision number"), status_code=422)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), expected, req.lastAppliedSummaryVersion)
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion)
     if n is None:
         return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
@@ -5808,7 +5930,7 @@ from fastapi.responses import JSONResponse
 
 from ..db import repo
 from ..jobs import pipeline
-from .common import error_body, get_ctx
+from .common import POST_FINALIZE_STATUSES, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
 
@@ -5856,9 +5978,14 @@ async def retry(job_id: str, request: Request) -> Any:
 async def exclude_failed(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
-        if repo.get_meeting(conn, meeting_id) is None:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
             # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        if m.status not in POST_FINALIZE_STATUSES:
+            # 確定前（録音中）に通すと、Chunk がまだ 1 件も無い会議に merge が作られて transcribed に進み、以後の Chunk の PUT が
+            # 「確定済み」の 409 になる。0 件で確定した会議の merge は on_finalized が作る
+            return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         n = pipeline.exclude_failed(conn, meeting_id)
     return {"meetingId": meeting_id, "excluded": n}
 ```
@@ -6024,7 +6151,9 @@ def rotate_token(path: Path) -> str:
             os.fchmod(fd, 0o600)
         else:
             os.chmod(path, 0o600)
-        os.write(fd, token.encode("ascii"))
+        rest = token.encode("ascii")
+        while rest:      # os.write は途中までしか書かないことがある。全部書けるまで続け、失敗（ディスク満杯など）は送出する
+            rest = rest[os.write(fd, rest):]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -6327,6 +6456,18 @@ if __name__ == "__main__":
 | 合成音声 | 440Hz 正弦波（音声あり）と無音の PCM16 を `build_wav` で WAV 化 |
 | パッケージ構成 | `minutes_local/` と各サブディレクトリ（`api`, `db`, `hw`, `jobs`, `llm`, `merge`, `storage`, `stt`, `vad`）に空の `__init__.py` を置く |
 
+**ほかの Python の版で確かめる。** `scripts/verify-design-docs.sh` は、作業ディレクトリに仮想環境（`venv`）が無ければ Python 3.12 で作り、あればそれを使う。別の版では、その版の仮想環境を先に置いた作業ディレクトリを `VERIFY_DIR` で渡す。依存の導入・コードブロックの展開・pyflakes・pytest はスクリプトが同じように行い、Phase 2 に続けて Phase 3 の設計書も検証する。確かめる版は、`requires-python` の下限の系列（3.11.17）とリポジトリの `.venv` の版（3.14.7）。
+
+```bash
+for v in 3.11.17 3.14.7; do
+  d=$(mktemp -d)
+  uv venv --python "$v" "$d/venv"          # 入っていない版は uv が取得する
+  "$d/venv/bin/python" --version           # Python 3.11.17 / Python 3.14.7
+  VERIFY_DIR="$d" scripts/verify-design-docs.sh server || break   # 失敗したら $d を調べる（VERIFY_DIR は消されない）
+  rm -rf "$d"
+done
+```
+
 ```python
 # tests/conftest.py
 from __future__ import annotations
@@ -6483,14 +6624,23 @@ NO_DB = {"stt/worker.py", "stt/faster_whisper_provider.py", "stt/provider.py", "
 
 
 def _imports(path: Path) -> set[str]:
+    """import した名前。「from X import Y」は X と X.Y の両方を数える。X だけを見ると、モジュールをメンバーとして import した
+    「from .. import db」が「..」、「from minutes_local import db」が「minutes_local」になり、db の import を見逃す。"""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            names.add(("." * node.level) + (node.module or ""))
+            module = "." * node.level + (node.module or "")
+            names.add(module)
+            names.update(module + ("" if module.endswith(".") else ".") + a.name for a in node.names)
     return names
+
+
+def _imports_db(path: Path) -> bool:
+    """minutes_local.db（相対の「..db」も）か、その下のモジュールを import しているか。"""
+    return any("db" in name.lstrip(".").split(".") for name in _imports(path))
 
 
 def test_httpx_only_in_allowed_modules() -> None:
@@ -6968,8 +7118,24 @@ def test_subprocess_accepts_unrelated_environment_constant(tmp_path: Path) -> No
 
 def test_stt_worker_does_not_import_db() -> None:
     for rel in NO_DB:
-        names = _imports(ROOT / rel)
-        assert not any(n.endswith("db") or ".db." in n or n.startswith("..db") for n in names), rel
+        assert not _imports_db(ROOT / rel), rel
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("from ..db import repo\n", True),
+    ("from ..db.repo import get_meeting\n", True),
+    ("from .. import db\n", True),                       # モジュールをメンバーとして import する形
+    ("from minutes_local import db\n", True),
+    ("import minutes_local.db.repo\n", True),
+    ("import sqlite3\nfrom .provider import STTRequest\nfrom . import provider\n", False),
+])
+def test_db_import_is_detected_in_every_form(tmp_path: Path, body: str, expected: bool) -> None:
+    """相対・絶対のどちらの形でも、db パッケージそのものの import と、その中の import を拾う。"""
+    # Arrange
+    src = tmp_path / "m.py"
+    src.write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _imports_db(src) is expected
 
 
 def test_begin_only_in_connection() -> None:
@@ -6984,10 +7150,14 @@ def test_begin_only_in_connection() -> None:
 # tests/test_phase1_contract.py
 from __future__ import annotations
 
+import base64
+import json
+
 import httpx
 
 from minutes_local.db import repo
 from minutes_local.jobs.context import AppContext
+from minutes_local.storage.files import build_wav, sha256_hex
 from tests.conftest import BASE, TOKEN, create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
@@ -7028,13 +7198,26 @@ async def test_put_chunk_idempotent_and_conflict(client: httpx.AsyncClient, ctx:
 
 
 async def test_put_chunk_rejects_invalid_wav_and_bad_hash(client: httpx.AsyncClient) -> None:
+    """壊れた WAV と、本文と違う sha256 をそれぞれ断る。ほかのヘッダは正しくし、理由も見る（ヘッダの欠落でも 422 になるので、それでは通さない）。"""
+    # Arrange: 1 秒の正しい Chunk のメタデータ
     await create_meeting(client)
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=b"RIFFxxxx", headers={"Content-Type": "audio/wav"})
-    assert r.status_code == 422
-    from minutes_local.storage.files import build_wav
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=build_wav(sine_pcm(1)),
-                         headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": "0" * 64})
-    assert r.status_code == 422
+    meta = base64.urlsafe_b64encode(json.dumps({
+        "meetingId": "m-1", "source": "mic", "sequenceNo": 0, "sampleCount": 16000,
+        "startOffsetMs": 0, "endOffsetMs": 1000, "vadScore": 0.5, "hasVoice": True}).encode()).decode().rstrip("=")
+
+    async def put(content: bytes, sha256: str) -> httpx.Response:
+        return await client.put("/v1/meetings/m-1/chunks/mic/0", content=content,
+                                headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": sha256, "X-Chunk-Meta": meta})
+    wav = build_wav(sine_pcm(1))
+    # Act
+    broken = await put(b"RIFFxxxx", sha256_hex(b"RIFFxxxx"))
+    mismatched = await put(wav, "0" * 64)
+    # Assert
+    assert broken.status_code == 422
+    assert (broken.json()["code"], broken.json()["error"]) == ("VALIDATION", "invalid wav")
+    assert mismatched.status_code == 422
+    assert (mismatched.json()["code"], mismatched.json()["error"]) == ("VALIDATION", "sha256 header mismatch")
+    assert (await put(wav, sha256_hex(wav))).status_code == 201          # 同じメタデータで、正しい本文と sha256 なら通る
 
 
 async def test_list_and_finalize(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -7073,13 +7256,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import itertools
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -7094,13 +7280,15 @@ from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, 
                                      restrict_to_current_user, rotate_token)
 from minutes_local.config import Settings
 from minutes_local.db import repo
+from minutes_local.db.models import AudioChunk
+from minutes_local.jobs import pipeline
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.storage.files import build_wav, sha256_hex, write_atomic
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import BASE, CPU_HW, TOKEN, finalize, recording_dir, sine_pcm
+from tests.conftest import BASE, CPU_HW, TOKEN, finalize, put_chunk, recording_dir, sine_pcm
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MEETING = {"meetingId": "m-1", "title": "定例", "sessionStartEpochMs": 1000, "nativeSampleRate": 48000, "consentConfirmedAt": 900}
@@ -7183,6 +7371,25 @@ async def test_unhandled_exception_becomes_internal_error_body(client: httpx.Asy
     monkeypatch.setattr(repo, "list_chunks", boom)
     r = await client.get("/v1/meetings/m-1/chunks")
     assert r.status_code == 500 and r.json() == {"error": "internal server error", "code": "INTERNAL"}
+
+
+async def test_unhandled_exception_is_logged_with_its_traceback(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    """500 の本文に出さない原因はサーバーのログに残す（どこにも無いと調べられない）。トークン・クエリは書かない（確認項目書 LG-04）。"""
+    # Arrange
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("secret detail")
+    await client.post("/v1/meetings", json=MEETING)
+    monkeypatch.setattr(repo, "list_chunks", boom)
+    # Act
+    with caplog.at_level(logging.ERROR, logger="minutes_local.api.app"):
+        r = await client.get("/v1/meetings/m-1/chunks?q=query-value")
+    # Assert
+    assert r.status_code == 500
+    [record] = [x for x in caplog.records if x.name == "minutes_local.api.app"]
+    assert record.exc_info is not None and "secret detail" in str(record.exc_info[1])
+    assert "GET" in record.getMessage() and "/v1/meetings/m-1/chunks" in record.getMessage()
+    assert TOKEN not in caplog.text and "query-value" not in caplog.text
 
 
 # ---- 会議 ID と Chunk ヘッダの検証 ----
@@ -7396,6 +7603,73 @@ async def test_finalize_returns_404_when_meeting_is_deleted_during_file_check(cl
     # Assert: 削除された会議を「確定した」と返さない
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
 
+
+async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の間に削除され、同じ ID・同じ件数で作り直された会議は、照合した会議ではない。確定せず、作り直した会議は録音を続けられる。"""
+    # Arrange: 照合を終えたところで止める。会議の作成時刻は必ず進める（同じミリ秒に作り直した形にしない）
+    from minutes_local.api import routes_phase1
+    ticks = itertools.count(1_000)
+    monkeypatch.setattr(routes_phase1, "now_ms", lambda: next(ticks))
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    loop, checked, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    real_check = pipeline.chunk_file_intact
+
+    def paused_check(data_dir: Path, chunk: AudioChunk) -> bool:
+        intact = real_check(data_dir, chunk)
+        loop.call_soon_threadsafe(checked.set)
+        resume.wait(timeout=5)
+        return intact
+    monkeypatch.setattr(pipeline, "chunk_file_intact", paused_check)
+    finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
+    await asyncio.wait_for(checked.wait(), timeout=5)
+    # Act: 照合の後・確定の前に、削除して同じ ID で録音をやり直す
+    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
+    assert (await _raw_put(client)).status_code == 201
+    resume.set()
+    r = await finalizing
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    with ctx.db.read() as conn:
+        recreated = repo.get_meeting(conn, "m-1")
+        assert recreated.status == "recording" and recreated.ended_at is None and repo.list_jobs(conn, "m-1") == []
+    assert (await _raw_put(client, seq=1)).status_code == 201
+
+
+@pytest.mark.parametrize(("replaced", "status", "code"), [
+    ("meeting", 404, "NOT_FOUND"),                       # Chunk 0 件どうしは件数でも Chunk の集合でも見分けられない
+    ("chunk", 409, "CONFLICT_CHUNKS_MISSING"),           # 件数は同じで、照合した行と違う
+])
+async def test_finalize_binds_to_the_verified_rows(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                   replaced: str, status: int, code: str) -> None:
+    """確定するのは、照合した会議の行と Chunk の行だけ。ID・状態・件数が同じでも、行が入れ替わっていれば確定しない。"""
+    # Arrange: 確定の要求が会議と Chunk を読んだ後、書き込みロックを待つ間に行が入れ替わる
+    await client.post("/v1/meetings", json=MEETING)
+    count = 1 if replaced == "chunk" else 0
+    if count:
+        assert (await _raw_put(client)).status_code == 201
+    reads = _count_calls(monkeypatch, repo, "list_chunks")
+    async with ctx.db.write() as conn:
+        finalizing = asyncio.create_task(finalize(client, "m-1", mic=count))
+        await _wait_until(lambda: reads[0] >= 1)
+        meeting = repo.get_meeting(conn, "m-1")
+        if replaced == "meeting":
+            repo.delete_meeting(conn, "m-1")
+            assert repo.insert_meeting(conn, meeting.model_copy(update={"created_at": meeting.created_at + 1}))
+        else:
+            chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+            conn.execute("DELETE FROM audio_chunks WHERE id = ?", (chunk.id,))
+            repo.upsert_chunk(conn, chunk.model_copy(update={"id": repo.new_id()}))
+    # Act
+    r = await finalizing
+    # Assert
+    assert r.status_code == status and r.json()["code"] == code
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == "recording" and repo.list_jobs(conn, "m-1") == []
+
+
 async def test_finalize_requires_both_sources_and_non_negative_counts(client: httpx.AsyncClient) -> None:
     await client.post("/v1/meetings", json=MEETING)
     base = {"endedAtEpochMs": 2000, "totalAudioFrames": 0}
@@ -7464,6 +7738,87 @@ async def test_parallel_put_of_same_key_registers_once(client: httpx.AsyncClient
     assert not list(recording_dir(ctx, "m-1").rglob("*.part"))
     with ctx.db.read() as conn:
         assert len(repo.list_chunks(conn, "m-1")) == 1
+
+
+def _count_calls(monkeypatch: pytest.MonkeyPatch, owner: object, name: str) -> list[int]:
+    """owner.name の呼び出しを数える（戻り値の [0]）。並行する要求が、書き込みロックの手前まで来たことを確かめるのに使う。"""
+    calls, real = [0], getattr(owner, name)
+
+    def counted(*args: object, **kwargs: object) -> object:
+        calls[0] += 1
+        return real(*args, **kwargs)
+    monkeypatch.setattr(owner, name, counted)
+    return calls
+
+
+async def _wait_until(ready: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not ready():
+            await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(("second_freq", "statuses"), [(440.0, [200, 201]), (880.0, [201, 409])])
+async def test_competing_puts_of_same_key_keep_file_and_row_consistent(client: httpx.AsyncClient, ctx: AppContext,
+                                                                       monkeypatch: pytest.MonkeyPatch,
+                                                                       second_freq: float, statuses: list[int]) -> None:
+    """同じ番号の PUT が重なっても、登録された行とファイルは同じ内容になる。内容が同じなら冪等、違えば後の方が 409。
+
+    書き込みロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる。
+    """
+    # Arrange: 他のジョブが書き込みロックを持つ間に 2 つの PUT が来る（空いていれば 1 つずつ最後まで進み、重ならない）
+    await client.post("/v1/meetings", json=MEETING)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write():
+        puts = [asyncio.create_task(put_chunk(client, "m-1", 0, sine_pcm(1, freq=f))) for f in (440.0, second_freq)]
+        await _wait_until(lambda: reads[0] >= 2)
+    # Act
+    results = await asyncio.gather(*puts)
+    # Assert
+    assert sorted(r.status_code for r in results) == statuses
+    assert [r.json()["code"] for r in results if r.status_code == 409] == ["CONFLICT_HASH_MISMATCH"] * statuses.count(409)
+    with ctx.db.read() as conn:
+        [row] = repo.list_chunks(conn, "m-1")
+    assert sha256_hex((ctx.settings.data_dir / row.local_path).read_bytes()) == row.sha256
+    assert (await finalize(client, "m-1", mic=1)).status_code == 200
+
+
+async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempotent(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き込みロックを待つ間に、同じ内容が登録されて会議が確定しても、冪等な再送として 200 を返す（登録済みの録音を「確定済み」の失敗にしない）。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    wav = build_wav(sine_pcm(1))
+    registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                            duration_ms=1000, sample_count=16000, local_path="recordings/x.wav", size_bytes=len(wav),
+                            sha256=sha256_hex(wav), created_at=0)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write() as conn:
+        putting = asyncio.create_task(_raw_put(client))
+        await _wait_until(lambda: reads[0] >= 1)
+        repo.upsert_chunk(conn, registered)
+        repo.set_meeting_status(conn, "m-1", "transcribing")
+    # Act
+    r = await putting
+    # Assert
+    assert r.status_code == 200 and r.json()["sha256"] == registered.sha256
+
+
+async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write() as conn:
+        putting = asyncio.create_task(_raw_put(client))
+        await _wait_until(lambda: reads[0] >= 1)
+        shutil.rmtree(recording_dir(ctx, "m-1"))
+        repo.delete_meeting(conn, "m-1")
+    # Act
+    r = await putting
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    assert not recording_dir(ctx, "m-1").exists()
 
 
 def test_concurrent_atomic_writes_to_same_path_do_not_share_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7570,6 +7925,34 @@ def test_rotate_token_creates_token_owner_only_from_creation(tmp_path: Path, mon
     # Assert
     assert opened
     assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in opened)
+
+
+def test_rotate_token_writes_every_byte_even_when_writes_are_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """os.write は途中までしか書かないことがある。1 回で終えると、サーバーが受け付ける値とファイルの値が食い違う。"""
+    # Arrange
+    path, real_write = tmp_path / "data" / "token", os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, data[:10]))
+    # Act
+    token = rotate_token(path)
+    # Assert
+    assert len(token) == 64 and read_token(path) == token
+
+
+def test_rotate_token_raises_when_a_later_write_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """続きの書き込みの失敗（ディスク満杯）も送出する。書きかけのトークンで起動しない。"""
+    # Arrange: 1 回目は途中まで、2 回目は失敗
+    calls, real_write = 0, os.write
+
+    def short_then_full(fd: int, data: bytes) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_write(fd, data[:10])
+        raise OSError(errno.ENOSPC, "disk full")
+    monkeypatch.setattr(os, "write", short_then_full)
+    # Act / Assert
+    with pytest.raises(OSError):
+        rotate_token(tmp_path / "data" / "token")
 
 
 def test_acquire_data_dir_lock_allows_only_one_server(tmp_path: Path) -> None:
@@ -8051,6 +8434,31 @@ async def test_runner_loop_survives_failed_iteration(ctx: AppContext, monkeypatc
     await asyncio.wait_for(runner.run_forever(idle_sleep_s=0.01), timeout=5)
     # Assert: 失敗の後も次の周回が回った
     assert calls == 2
+
+
+async def test_heartbeat_keeps_renewing_after_a_failed_renewal(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """lease の延長が 1 回失敗しても（DB のロック・ディスク満杯）次の周で延長する。終わると、走っているジョブの lease が切れて二重に実行される。"""
+    # Arrange: 1 回目の延長だけ失敗させる
+    monkeypatch.setattr("minutes_local.jobs.runner.HEARTBEAT_INTERVAL_S", 0.01)
+    renewed = asyncio.Event()
+    calls = 0
+
+    def flaky(*_args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        renewed.set()
+        return True
+
+    monkeypatch.setattr(repo, "heartbeat_job", flaky)
+    # Act
+    beating = asyncio.create_task(JobRunner(ctx, {})._heartbeat("j"))
+    await asyncio.wait_for(renewed.wait(), timeout=2)
+    # Assert: 失敗の後も延長した。取り消せば従来どおり終わる
+    beating.cancel()
+    await asyncio.wait_for(beating, timeout=2)
+    assert calls >= 2
 
 
 async def test_sweeper_loop_survives_failed_iteration(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -9718,7 +10126,7 @@ from minutes_local.config import Thresholds
 from minutes_local.db.models import Segment
 from minutes_local.merge.dedupe import Candidate, decide_pair, similarity
 from minutes_local.merge.merger import resolve_source
-from minutes_local.merge.normalize import normalize
+from minutes_local.merge.normalize import normalize, normalize_words
 from minutes_local.stt.overlap import build_input, to_absolute
 from minutes_local.stt.provider import STTSegment
 
@@ -9761,9 +10169,10 @@ def test_to_absolute_uses_actual_prefix_and_keeps_opening_segments_without_overl
 def test_normalize_and_similarity() -> None:
     assert normalize("仕様について、確認します。") == normalize("仕様について確認します")
     assert normalize("ＡＢＣ 123") == "abc123"
-    assert similarity("仕様について確認します", "仕様について確認しました") > 0.8
-    assert similarity("the quick brown fox", "the quick brown dog") == 0.75
-    assert similarity("全く別の話", "予算の見直し") < 0.5
+    assert normalize_words("The quick, brown fox.") == ("the", "quick", "brown", "fox")
+    assert _sim("仕様について確認します", "仕様について確認しました") > 0.8
+    assert _sim("the quick brown fox", "the quick brown dog") == 0.75
+    assert _sim("全く別の話", "予算の見直し") < 0.5
 
 
 def test_similarity_treats_empty_normalized_text_as_different() -> None:
@@ -9773,9 +10182,9 @@ def test_similarity_treats_empty_normalized_text_as_different() -> None:
     片方が削除される。除算（max(len_a, len_b) == 0）も起きない。
     """
     assert normalize("……") == ""
-    assert similarity("", "") == 0.0
-    assert similarity("", "予算の見直し") == 0.0
-    assert similarity("予算の見直し", "") == 0.0
+    assert _sim("……", "……") == 0.0
+    assert _sim("……", "予算の見直し") == 0.0
+    assert _sim("予算の見直し", "……") == 0.0
 
 
 def test_empty_candidates_are_kept_both() -> None:
@@ -9786,7 +10195,11 @@ def test_empty_candidates_are_kept_both() -> None:
 
 
 def _cand(i: str, chunk: str, s: int, e: int, text: str, conf: float = 0.5) -> Candidate:
-    return Candidate(i, chunk, s, e, normalize(text), conf)
+    return Candidate(i, chunk, s, e, normalize(text), normalize_words(text), conf)
+
+
+def _sim(a: str, b: str) -> float:
+    return similarity(_cand("a", "c0", 0, 1000, a), _cand("b", "c1", 0, 1000, b))
 
 
 def test_decide_pair_rules() -> None:
@@ -9828,6 +10241,19 @@ def test_resolve_source_is_deterministic_and_marks_dups() -> None:
     assert r1["s2"] == "dup_of:s3" and r1["s3"] == "kept"
     assert r1["s6"] == "dup_of:s5" and r1["s5"] == "kept"
     assert r1["s1"] == "kept" and r1["s4"] == "kept"
+
+
+def test_english_overlap_is_deduplicated_by_words() -> None:
+    """英語の重複は単語単位の類似度で見つける。保存する normalized_text には空白が無く、それを分けると全文が 1 語になって、1 語違うだけで 0 になる。"""
+    # Arrange: normalized_text は本番と同じ normalize の結果。8 語のうち 1 語だけ違う組と、別の発話の組
+    th = Thresholds()
+    same = [_seg("a", "c0", 27000, 30000, "We should ship the new release on Friday."),
+            _seg("b", "c1", 27100, 30100, "we should ship this new release on Friday")]
+    different = [_seg("a", "c0", 27000, 30000, "We should ship the new release on Friday."),
+                 _seg("b", "c1", 27100, 30100, "Please review the budget before the next meeting")]
+    # Act / Assert
+    assert resolve_source(same, th) == {"a": "kept", "b": "dup_of:a"}
+    assert resolve_source(different, th) == {"a": "kept", "b": "kept"}
 ```
 
 ## 23.7 要約の検証と Map-Reduce
@@ -9837,6 +10263,7 @@ def test_resolve_source_is_deterministic_and_marks_dups() -> None:
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -9845,6 +10272,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.map_reduce import split_windows, synthesize
 from minutes_local.llm.schema import MeetingSummaryDraft
 from minutes_local.llm.validate import SegmentIndex, _deadline_supported, parse_draft, validate
+from minutes_local.merge.merger import TranscriptLine, format_for_llm
 from tests.conftest import valid_summary_response
 
 SEGS = {
@@ -9902,6 +10330,52 @@ def test_validate_stage3_to_7() -> None:
     assert unresolved == ["deadbeef"]
     with pytest.raises(BusinessValidationError):
         validate(_draft(summary="   "), index)
+
+
+def test_rejected_item_does_not_suppress_a_later_valid_duplicate() -> None:
+    """重複の基準は採用した項目だけ（段 6）。根拠の無い項目が先に来ても、同じ内容の正しい項目を落とさない。採用した後の重複は落とす。"""
+    # Arrange: どの種類も「根拠の無い項目 → 正しい項目 → その重複」の順
+    draft = _draft(
+        topics=[{"title": "仕様", "description": "d", "sourceSegmentIds": ids} for ids in (["deadbeef"], [A[:8]], [A[:8]])],
+        decisions=[{"text": "予算は据え置き", "sourceSegmentIds": ids, **EV_B} for ids in (["deadbeef"], [B[:8]], [B[:8]])],
+        actionItems=[{"task": "仕様書を更新", "sourceSegmentIds": ids, **EV_A} for ids in (["deadbeef"], [A[:8]], [A[:8]])],
+    )
+    # Act
+    accepted, rejected, _ = validate(draft, SegmentIndex(SEGS))
+    # Assert
+    assert [t.sourceSegmentIds for t in accepted.topics] == [[A]]
+    assert [d.sourceSegmentIds for d in accepted.decisions] == [[B]]
+    assert [a.sourceSegmentIds for a in accepted.actionItems] == [[A]]
+    for kind in ("topic", "decision", "actionItem"):
+        first, second = [r.reasons for r in rejected if r.kind == kind]
+        assert "SEGMENT_ID_NOT_FOUND" in first and "DUPLICATE" not in first and second == ["DUPLICATE"]
+
+
+def test_colliding_segment_refs_resolve_to_their_own_line() -> None:
+    """transcript の行に出した短縮 ID は、先頭が何件衝突しても、それぞれ元の行に解決する。衝突した長さの ID はどれにも解決しない（§11.5）。"""
+    # Arrange: 8 桁で 3 件、12 桁でも 2 件が衝突する。最後の 1 件は衝突しない
+    ids = ["aaaaaaaa-1111-4000-8000-000000000001", "aaaaaaaa-2222-4000-8000-000000000001", "aaaaaaaa-3333-4000-8000-000000000001",
+           "bbbbbbbb-1111-4000-8000-000000000001", "bbbbbbbb-1111-4000-8000-000000000002", "cccccccc-1111-4000-8000-000000000001"]
+    text = format_for_llm([TranscriptLine(i, "mic", n, n + 1, "発言") for n, i in enumerate(ids)], [])
+    index = SegmentIndex({i: "発言" for i in ids})
+    # Act
+    refs = re.findall(r"\[seg:([^\]]+)\]", text)
+    # Assert
+    assert [index.resolve(ref) for ref in refs] == ids
+    assert [len(ref) for ref in refs] == [12, 12, 12, 36, 36, 8]
+    assert [index.resolve(ref) for ref in ("aaaaaaaa", "bbbbbbbb", "bbbbbbbb-111")] == [None, None, None]
+
+
+def test_nonexistent_full_id_is_not_resolved_by_its_prefix() -> None:
+    """実在しない完全 ID は、先頭が実在の行と同じでも解決しない。切り詰めて解決すると、AI が作った ID が別の行の引用になる（段 3）。"""
+    # Arrange
+    made_up = A[:8] + "-ffff-4fff-8fff-ffffffffffff"
+    draft = _draft(topics=[{"title": "仕様", "description": "d", "sourceSegmentIds": [made_up]}])
+    # Act
+    accepted, rejected, unresolved = validate(draft, SegmentIndex(SEGS))
+    # Assert
+    assert accepted.topics == [] and unresolved == [made_up]
+    assert [r.reasons for r in rejected] == [["SEGMENT_ID_NOT_FOUND"]]
 
 
 def test_validate_rejects_unquoted_and_misplaced_claims() -> None:
@@ -10389,6 +10863,22 @@ def test_deadline_year_must_match_the_quote() -> None:
     # 2 桁の年（「26年」）も年まで比べる。元号の付いた年は元号まで比べる（test_deadline_era_must_match_the_quote）
     assert reasons_for("26年3月5日") == []
     assert reasons_for("27年3月5日") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    ("2027年の11月20日", "2026年の11月20日に提出します", False),
+    ("2027年の11月20日", "2027年の11月20日に提出します", True),
+    ("2027年11月20日", "2027年の11月20日に提出します", True),           # 「の」の有無は問わない
+    ("2027年の11月20日", "2027年11月20日に提出します", True),
+    ("27年の11月20日", "26年の11月20日に提出します", False),
+    ("令和9年の11月20日", "平成9年の11月20日に提出します", False),
+    ("令和9年の11月20日", "令和9年の11月20日に提出します", True),
+    ("令和元年の5月1日", "平成元年の5月1日に提出します", False),
+    ("11月20日", "2027年の11月20日に提出します", False),               # 年の無い期限は、年の付いた quote では裏付けない
+])
+def test_deadline_absolute_year_joined_with_no_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """数字・元号の年と月日の間に「の」が入っても、年まで 1 つの表現。落とすと、quote の 2026 年が deadline の 2027 年を裏付ける（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
 
 
 def test_deadline_relative_year_must_match_the_quote() -> None:
@@ -11101,16 +11591,19 @@ async def test_resend_does_not_duplicate_samples(client: httpx.AsyncClient, ctx:
 
 ### 23.8.2 実モデルの経路（デバイス・プールの作り直し・モデルの選び直し・取得）
 
-Fake Provider のテストは、実行デバイスの選定、faster-whisper の呼び出し、プロセスプール、起動後のモデルの選び直し、モデルの取得を通らない。ここは実モデルなしで確かめられる範囲を固定する（`faster_whisper` はスタブに差し替え、プールは実プロセスを起こす）。
+Fake Provider のテストは、実行デバイスの選定、faster-whisper の呼び出し、プロセスプール、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP を通らない。ここは実モデルなしで確かめられる範囲を固定する（`faster_whisper` はスタブに差し替え、プールは実プロセスを起こし、Ollama は `127.0.0.1` の実サーバーで応答を返す）。
 
 ```python
 # tests/test_stt_runtime.py
-"""Fake Provider のテストが通らない経路：デバイスの選定、faster-whisper の呼び出し、プールの作り直し、モデルの選び直し、取得。"""
+"""Fake Provider のテストが通らない経路：デバイスの選定、faster-whisper・Silero・Ollama の呼び出し、プールの作り直し、モデルの選び直し、取得。"""
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import types
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -11119,17 +11612,21 @@ import pytest
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.hw import tiers
+from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import HANDLERS
-from minutes_local.jobs.retry import ModelMissingError, OOMError, is_oom_message
+from minutes_local.jobs.retry import ModelMissingError, OOMError, ProviderUnreachableError, is_oom_message
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
-from minutes_local.jobs.selection import refresh_llm
+from minutes_local.jobs.selection import refresh_llm, refresh_stt, select_models
 from minutes_local.llm.fake_provider import FakeSummaryProvider
+from minutes_local.llm.ollama_provider import OllamaProvider
+from minutes_local.llm.provider import LLMRequest
 from minutes_local.storage import models_dir
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
-from minutes_local.stt.provider import STTRequest
+from minutes_local.stt.provider import STTRequest, STTResult
+from minutes_local.vad import silero_provider
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
 GIB = 1024 ** 3
@@ -11155,6 +11652,122 @@ def test_cpu_only_and_forced_model_follow_the_backend() -> None:
     forced = tiers.select_stt("gpu_medium", {"large-v3"}, 8 * GIB, "large-v3", "apple")   # 区分外の強制指定
     assert cpu is not None and (cpu.device, cpu.compute_type) == ("cpu", "int8")
     assert forced is not None and (forced.name, forced.device, forced.compute_type) == ("large-v3", "cpu", "int8")
+
+
+# ---- LLM の選定と VRAM の予算（基本設計 §5.2・§7.2） ----
+
+@pytest.mark.parametrize(("tier", "available", "expected"), [
+    ("cpu_only", ["llama2:13b", "qwen2.5:3b"], "qwen2.5:3b"),                 # 「13b」の中の「3b」に当てない
+    ("cpu_only", ["model:11.5b", "qwen2.5:1.5b"], "qwen2.5:1.5b"),
+    ("gpu_medium", ["phi3:3.8b", "llama3.1:8b"], "llama3.1:8b"),               # 「3.8b」の中の「8b」
+    ("gpu_small", ["gemma2:27b", "mixtral:8x7b", "hf.co/x/Qwen2.5-7B-Instruct-GGUF:Q4_K_M"], "hf.co/x/Qwen2.5-7B-Instruct-GGUF:Q4_K_M"),
+    ("gpu_small", ["qwen3:30b-a3b", "llama3.2:3b-instruct-q4_K_M"], "llama3.2:3b-instruct-q4_K_M"),
+])
+def test_llm_size_is_matched_as_a_whole_token(tier: tiers.Tier, available: list[str], expected: str) -> None:
+    """区分の候補は、モデル名の大きさの表記の全体で比べる。部分文字列で比べると、大きいモデルを小さい区分に選ぶ。"""
+    assert tiers.select_llm(tier, available, None) == expected
+    assert tiers.select_llm(tier, available, available[0]) == available[0]     # 利用者の指定は大きさを問わない
+
+
+def _cuda(vram_gib: int) -> Hardware:
+    return Hardware(gpu=GpuInfo(True, "test-gpu", vram_gib * GIB, "cuda"), cpu_cores=8, total_memory_bytes=32 * GIB, free_disk_bytes=GIB)
+
+
+@pytest.mark.parametrize(("vram_gib", "llm", "allowed"), [
+    (8, "llama3.1:8b", True),              # 8 - 1（medium）= 7 GiB に 5 GiB
+    (8, "llama2:13b", False),              # 8 GiB は載らない
+    (8, "gemma2:9b", False),               # 表に無い大きさは、それ以上で最小の表の値（13b の 8 GiB）で見積もる
+    (24, "gemma2:27b", False),             # 表の最大を超える・大きさを読めないものは見積もれないので重ねない
+    (24, "mistral:latest", False),
+])
+async def test_concurrency_follows_the_selected_llm(ctx: AppContext, llm_provider: FakeSummaryProvider,
+                                                    vram_gib: int, llm: str, allowed: bool) -> None:
+    """STT と LLM を重ねてよいかは、選んだ LLM の目安で決める。起動時・STT の選び直し・LLM の選び直しのどれでも同じ。"""
+    # Arrange: medium（目安 1 GiB）だけを配置した GPU
+    model = models_dir.whisper_model_dir(ctx.settings.models_dir, "medium")
+    model.mkdir(parents=True)
+    (model / "model.bin").write_bytes(b"x")
+    ctx.settings = ctx.settings.with_overrides({"stt_model": "medium"})
+    ctx.hardware = _cuda(vram_gib)
+    # Act
+    ctx.models = select_models(ctx.settings, ctx.hardware, [llm], True)
+    at_startup = ctx.models.allow_concurrent_stt_and_llm
+    ctx.models.allow_concurrent_stt_and_llm = not allowed
+    refresh_stt(ctx)
+    after_stt = ctx.models.allow_concurrent_stt_and_llm
+    ctx.models.llm, ctx.models.allow_concurrent_stt_and_llm = None, not allowed
+    llm_provider.models = [llm]
+    await refresh_llm(ctx)
+    # Assert
+    assert ctx.models.stt is not None and ctx.models.stt.name == "medium" and ctx.models.llm == llm
+    assert (at_startup, after_stt, ctx.models.allow_concurrent_stt_and_llm) == (allowed, allowed, allowed)
+
+
+# ---- Silero VAD の集計（基本設計 §13.1） ----
+
+@pytest.mark.parametrize(("runs", "voiced"), [
+    ([7], 0),             # 224ms。min_speech_ms（250ms）に届かない
+    ([8], 8),             # 256ms。届いた区間は、届くまでの窓も数える
+    ([16], 16),           # 512ms。min_voiced_ms（500ms）以上の発話を無音にしない
+    ([7, 9, 3], 9),       # 区間ごとに判定する
+])
+def test_voiced_windows_count_whole_runs(runs: list[int], voiced: int) -> None:
+    # Arrange: しきい値以上の窓の並び（runs の長さ）を、しきい値未満の窓で区切る
+    probs = [0.1]
+    for n in runs:
+        probs += [0.9] * n + [0.1]
+    # Act / Assert: 512 サンプル = 32ms の窓
+    assert silero_provider.voiced_windows(probs, 0.5, 250) == voiced
+
+
+# ---- Ollama の呼び出し（127.0.0.1 の実サーバー） ----
+
+@asynccontextmanager
+async def _http_server(status: str, body: bytes) -> AsyncIterator[tuple[str, list[bytes]]]:
+    """決まった応答を返す HTTP サーバー。(URL, 受けた要求の一覧) を渡す。"""
+    received: list[bytes] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = next((int(line.split(b":")[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")), 0)
+        received.append(head + await reader.readexactly(length))
+        writer.write(f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    async with server:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", received
+
+
+_LLM_REQUEST = LLMRequest(model="m", system="s", user="[00:00] [mic] [seg:aaaaaaaa] 会議の発言", json_schema={}, temperature=0.2, num_ctx=1024)
+
+
+async def test_ollama_requests_do_not_go_through_a_configured_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロキシの環境変数があっても、Ollama へは直接つなぐ。httpx の既定（trust_env）では、transcript を載せた要求がプロキシへ届く。"""
+    # Arrange: プロキシの除外（NO_PROXY）は設定していない
+    chat = json.dumps({"message": {"content": "{}"}, "models": [{"name": "llama3.1:8b"}]}).encode()
+    async with _http_server("200 OK", chat) as (ollama, to_ollama), _http_server("502 Bad Gateway", b"") as (proxy, to_proxy):
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, proxy)
+            monkeypatch.setenv(name.upper(), proxy)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        provider = OllamaProvider(ollama, 2.0, 2.0)
+        # Act
+        models = await provider.list_models()
+        response = await provider.generate(_LLM_REQUEST)
+    # Assert
+    assert to_proxy == []
+    assert models == ["llama3.1:8b"] and response.content == "{}" and len(to_ollama) == 2
+
+
+@pytest.mark.parametrize("body", [b'{"message": null}', b'{"message": "text"}', b"null", b"[]", b"{}", b"not json"])
+async def test_ollama_malformed_response_is_unreachable(body: bytes) -> None:
+    """形の違う応答は、欠けた項目と同じく「届かない」として待つ（回数を使わない）。TypeError のまま上げると INTERNAL として回数切れになる。"""
+    async with _http_server("200 OK", body) as (url, _received):
+        with pytest.raises(ProviderUnreachableError, match="malformed response"):
+            await OllamaProvider(url, 2.0, 2.0).generate(_LLM_REQUEST)
 
 
 # ---- faster-whisper の呼び出し（スタブ） ----
@@ -11268,6 +11881,29 @@ async def test_downgrade_skips_models_that_are_not_installed(client: httpx.Async
     await r1._on_failure(j1, OOMError("out of memory"), 0)
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").stt_model_used == "tiny"  # 未配置の base を選ぶと MODEL_MISSING で止まる
+
+
+async def test_finished_job_does_not_undo_a_downgrade_made_while_it_ran(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """STT の実行中に、同じ会議の別のジョブの OOM でモデルが落とされても、先に始めたジョブの完了が元のモデルに戻さない（§7.3）。"""
+    # Arrange: 会議のモデルが未記録のまま small で走り始め、その間に base へ落とされる
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    assert await runner.run_once()                                    # vad
+    real_transcribe = ctx.stt.transcribe
+
+    async def downgraded_meanwhile(req: STTRequest, timeout_s: float) -> STTResult:
+        async with ctx.db.write() as conn:
+            repo.update_meeting(conn, "m-1", stt_model_used="base")
+        return await real_transcribe(req, timeout_s)
+    monkeypatch.setattr(ctx.stt, "transcribe", downgraded_meanwhile)
+    # Act
+    assert await runner.run_once()                                    # transcribe
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
+        assert repo.get_chunk_by_key(conn, "m-1", "mic", 0).stt_status == "completed"
 
 
 # ---- モデルの選び直し（起動後に状況が変わる） ----
@@ -11407,6 +12043,9 @@ STT の再実行・無音 Chunk の手動 STT・設定の変更・失敗の除�
 """状態を書き換えるエンドポイントが、前提を満たさない呼び出しを 4xx で断り、何も変えないこと。"""
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -11417,7 +12056,7 @@ from minutes_local.jobs import handlers
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import create_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 
 async def _detail(client: httpx.AsyncClient) -> dict:  # type: ignore[type-arg]
@@ -11574,6 +12213,91 @@ async def test_settings_are_validated_and_model_can_be_reset_to_auto(client: htt
 async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClient) -> None:
     r = await client.post("/v1/meetings/nope/jobs/exclude-failed")
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"     # 外部キー違反の 500 にしない
+
+
+async def test_exclude_failed_is_refused_while_recording_and_upload_continues(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """Chunk がまだ 1 件も無い録音中の会議で通すと、merge が作られて会議が transcribed に進み、以後の Chunk の PUT が 409 になる。"""
+    # Arrange
+    await create_meeting(client)
+    # Act
+    r = await client.post("/v1/meetings/m-1/jobs/exclude-failed")
+    # Assert: 断り、ジョブを作らない。録音の保存は続けられる
+    assert r.status_code == 422 and r.json()["code"] == "VALIDATION"
+    with ctx.db.read() as conn:
+        assert repo.list_jobs(conn, "m-1") == []
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 201
+
+
+# ---- 会議の削除（確認項目書 DL-01） ----
+
+async def test_delete_keeps_the_meeting_until_its_recordings_are_removed(client: httpx.AsyncClient, ctx: AppContext,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音を消せなければ会議の行を残し、もう一度の削除でやり直せる。行を先に消すと、残った録音の掃除に二度と届かない（次の削除は 404）。"""
+    # Arrange: 録音の削除が途中で失敗する（開いているファイル・権限など）
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    rec = recording_dir(ctx, "m-1")
+
+    def half_removed(path: Path, ignore_errors: bool = False) -> None:
+        (rec / "mic/000000.wav").unlink()
+        if not ignore_errors:
+            raise PermissionError(13, "in use", str(path))
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", half_removed)
+        failed = await client.delete("/v1/meetings/m-1")
+    # Assert: 消せたと返さず、会議を残す
+    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200 and (rec / "mic/000001.wav").exists()
+    # Act: やり直す
+    retried = await client.delete("/v1/meetings/m-1")
+    # Assert
+    assert retried.status_code == 204 and not rec.exists()
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+
+
+async def test_delete_interrupted_after_removing_recordings_can_be_retried(client: httpx.AsyncClient, ctx: AppContext,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音を消した後・会議の行を消す前に落ちても行が残る。次の削除は、もう無い録音を消せたものとして扱い、行を消す。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    rec = recording_dir(ctx, "m-1")
+
+    def interrupted(*_args: object) -> None:
+        raise RuntimeError("interrupted")
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(repo, "delete_meeting", interrupted)
+        assert (await client.delete("/v1/meetings/m-1")).status_code == 500
+    # Assert
+    assert not rec.exists() and (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+
+
+# ---- ノートの楽観ロック（基本設計 §14：If-Match は必須） ----
+
+@pytest.mark.parametrize(("if_match", "status"), [
+    (None, 428),                                     # 付け忘れ
+    ("", 422), ('"1"', 422), ("*", 422), ("-1", 422), ("1.0", 422),
+    (b"\xb2", 422),                                  # 「²」。str.isdigit() は通すが int() は受けない
+    ("9" * 5000, 422),                               # int() の桁数の上限を超える
+], ids=["missing", "empty", "quoted", "any", "negative", "decimal", "superscript", "too-long"])
+async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match: str | bytes | None, status: int) -> None:
+    """If-Match が無い・revision として読めない保存は、無条件の上書きにせず断る。通すと、別の画面の新しい保存を 409 なしで消す。"""
+    # Arrange: revision 1 のノート
+    await create_meeting(client)
+    saved = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["保存済み"]}, headers={"If-Match": "0"})
+    assert saved.status_code == 200 and saved.json()["revision"] == 1
+    # Act
+    r = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["上書き"]},
+                         headers={} if if_match is None else {"If-Match": if_match})
+    # Assert
+    assert r.status_code == status and r.json()["code"] == "VALIDATION"
+    notes = (await client.get("/v1/meetings/m-1/notes")).json()
+    assert notes["blocknoteJson"] == ["保存済み"] and notes["revision"] == 1
 ```
 
 ## 23.9 テストと基本設計 §26 の対応
@@ -11581,22 +12305,25 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | 基本設計 §26 の項目 | テスト |
 | --- | --- |
 | faster-whisper 正常処理 | `test_full_pipeline_with_silent_chunk` |
-| GPU OOM retry + ダウングレード | `test_oom_downgrades_model_per_meeting`、`test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once`、`test_downgrade_skips_models_that_are_not_installed`、`test_provider_loads_on_the_requested_device_and_keeps_one_model` |
+| GPU OOM retry + ダウングレード | `test_oom_downgrades_model_per_meeting`、`test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once`、`test_downgrade_skips_models_that_are_not_installed`、`test_provider_loads_on_the_requested_device_and_keeps_one_model`、落とす前から走っていたジョブの完了が元に戻さないことは `test_finished_job_does_not_undo_a_downgrade_made_while_it_ran` |
 | ワーカークラッシュ → Sweeper → 再 lease | `test_sweeper_recovers_expired_lease_and_ignores_stale_owner`、`test_pool_is_rebuilt_after_a_worker_crash`、`test_pool_is_rebuilt_after_a_timeout` |
 | 落ち続けるジョブを永久に実行しない（lease 切れの回数上限） | `test_sweeper_fails_job_whose_lease_keeps_expiring` |
 | 合成の途中で落ちた要約は、控えた版から transcript が進んでいれば回数切れでも failed にせず戻す。版が同じ・控える前に落ちたときは回数を数える（§14・§12.7） | `test_sweep_requeues_expired_summary_only_when_transcript_advanced` |
 | 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired`、完了のイベントは `test_committed_summary_publishes_completion_even_when_finish_job_raises` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。書き込みの前に落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
-| 常駐ループが 1 周の失敗で終わらない | `test_runner_loop_survives_failed_iteration`、`test_sweeper_loop_survives_failed_iteration` |
+| 常駐ループと lease の延長が 1 周の失敗で終わらない | `test_runner_loop_survives_failed_iteration`、`test_sweeper_loop_survives_failed_iteration`、`test_heartbeat_keeps_renewing_after_a_failed_renewal` |
 | invalid audio no-retry | `test_failed_chunk_blocks_until_excluded`、`test_retry_decisions` |
 | duplicate job / duplicate segment | `test_lease_is_exclusive`、`test_list_and_finalize`（finalize 冪等） |
 | DLQ = failed + 再試行 | `test_retry_failed_job_via_api`、`test_failed_chunk_blocks_until_excluded` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
+| 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
-| AI 再生成 / Manual Notes 保護 | `test_regenerate_creates_new_version_and_keeps_notes` |
-| Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing` |
+| AI 再生成 / Manual Notes 保護（revision の無い保存で上書きしない） | `test_regenerate_creates_new_version_and_keeps_notes`、`test_notes_put_requires_a_revision` |
+| Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing`、形の違う応答も待つことは `test_ollama_malformed_response_is_unreachable` |
 | ハードウェア区分と実行デバイス（Apple Silicon は CPU の int8） | `test_apple_silicon_runs_whisper_on_cpu_int8`、`test_cuda_keeps_tier_compute_type_and_small_gpu_uses_the_gpu`、`test_cpu_only_and_forced_model_follow_the_backend` |
+| LLM は大きさの表記の全体で選び、STT と重ねるかは選んだ LLM の目安で決める（起動時・選び直しのどちらでも） | `test_llm_size_is_matched_as_a_whole_token`、`test_concurrency_follows_the_selected_llm` |
+| サーバー VAD の音声区間の集計（基本設計 §13.1） | `test_voiced_windows_count_whole_runs` |
 | モデル未配置で待機 → 配置後に再開 | `test_transcribe_runs_once_a_model_is_placed_after_the_server`、`test_download_result_is_visible_and_reselects_the_model` |
 | モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost` |
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
@@ -11604,13 +12331,16 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | Runner と Sweeper は流す job・meeting_status を書き込みトランザクションの中で確定し、コミットの後に読み直さない（読み直しの失敗でハンドラが止まらず、イベントも落ちない。§13・§14） | `test_runner_publishes_job_events_without_reading_after_commit`、`test_sweeper_publishes_recovered_jobs_without_reading_after_commit` |
 | VAD false negative の手動 STT（merge の実行中に受け付け・完了しても、作り直した merge が入れる） | `test_manual_transcribe_of_skipped_chunk_reaches_the_transcript`、`test_manual_transcribe_is_refused_unless_the_chunk_is_skipped`、`test_manual_transcribe_is_refused_before_the_transcript_exists`、`test_manual_stt_committed_during_merge_schedules_followup_merge`、`test_manual_stt_finishing_after_running_merge_remerges` |
 | 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent`、`test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_finds_silent` |
-| 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed` |
+| 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed`、`test_exclude_failed_is_refused_while_recording_and_upload_continues` |
+| 会議の削除は録音を消せるまで終わらない（消せなければ会議が残り、やり直せる。確認項目書 DL-01） | `test_delete_keeps_the_meeting_until_its_recordings_are_removed`、`test_delete_interrupted_after_removing_recordings_can_be_retried` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
 | STT 実行中は要約を lease しない | `test_allowed_types_excludes_summary_while_stt_running` |
-| 外部通信ゼロ（モジュール規則） | `test_httpx_only_in_allowed_modules`・`test_network_modules_only_in_allowed_modules` |
+| 外部通信ゼロ（モジュール規則・Ollama への要求はプロキシを通らない） | `test_httpx_only_in_allowed_modules`・`test_network_modules_only_in_allowed_modules`・`test_ollama_requests_do_not_go_through_a_configured_proxy` |
+| ワーカーは DB を触らない（どの import の形でも見つける） | `test_stt_worker_does_not_import_db`、`test_db_import_is_detected_in_every_form` |
 | 既存 DB のアップグレード（列補完） | `test_phase1_db_gains_missing_columns_and_keeps_rows`、`test_migrate_is_idempotent` |
 | lease 失効ワーカーの結果を書かせない | `test_expired_worker_cannot_write_segments` |
 | 空の正規化テキストを重複扱いしない | `test_similarity_treats_empty_normalized_text_as_different`、`test_empty_candidates_are_kept_both` |
+| 英語の重複は単語単位で比べる（本番と同じ、空白の無い `normalized_text` から） | `test_english_overlap_is_deduplicated_by_words` |
 | Mic/System 同期誤差の保存と P95/P99 | `test_drift_samples_are_stored_and_aggregated`、`test_mic_only_meeting_has_no_drift`、`test_resend_does_not_duplicate_samples` |
 | `frameClockDriftMs` 欠落時の後方互換 | `test_missing_drift_field_is_ignored_not_rejected` |
 
@@ -11620,7 +12350,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | --- | --- |
 | `test_health_auth_cors_and_persistent_restart` | `test_preflight_is_answered_without_token_for_dev_origin_only`、`test_error_responses_carry_cors_headers_and_api_error_body`、`test_rotate_token_changes_value_and_keeps_owner_only_permission`、§23.3 の `test_health_without_token_has_no_capabilities`・`test_health_with_token` |
 | `test_put_validation_idempotency_and_finalize` | `test_put_to_unknown_meeting_is_404`、`test_finalize_returns_404_when_meeting_is_deleted_during_file_check`、`test_first_finalize_wins_and_resend_does_not_republish_status`、§23.3 の `test_create_meeting_idempotent`・`test_put_chunk_idempotent_and_conflict`・`test_put_chunk_rejects_invalid_wav_and_bad_hash`・`test_list_and_finalize` |
-| `test_parallel_put_same_key` | `test_parallel_put_of_same_key_registers_once` |
+| `test_parallel_put_same_key` | `test_parallel_put_of_same_key_registers_once`、内容の違う PUT・確定・削除と重なる場合は `test_competing_puts_of_same_key_keep_file_and_row_consistent`・`test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempotent`・`test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting` |
 | `test_hash_integrity_cors_and_storage_full` | `test_put_chunk_rejects_bad_key_and_headers`、`test_disk_full_returns_507_and_leaves_no_row`、`test_corrupt_file_blocks_finalize_until_resend_repairs_it`、`test_resend_repairs_unreadable_chunk_file_instead_of_500` |
 | `test_put_rejects_new_chunk_after_finalize_but_allows_retry_and_repair` | `test_after_finalize_new_chunk_is_rejected_but_resend_and_repair_pass` |
 | `test_concurrent_finalize_keeps_first_result_in_db_and_snapshot`、`test_concurrent_atomic_writes_to_same_path_do_not_share_temp_file` | 同名のテスト |
@@ -11628,7 +12358,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | `test_existing_database_gets_nullable_stop_columns_without_changing_recordings` | §23.4.1 の `test_phase1_db_gains_missing_columns_and_keeps_rows` |
 | `test_start_server_state_creates_data_dir_and_token_owner_only_from_creation` | `test_acquire_data_dir_lock_creates_data_dir_owner_only`、`test_build_context_creates_data_dir_owner_only`（データディレクトリを作る 2 つの入口）、`test_rotate_token_creates_token_owner_only_from_creation` |
 | `test_start_server_state_tightens_loose_existing_permissions` | `test_restrict_to_current_user_sets_owner_only_mode_on_unix`、`test_rotate_token_changes_value_and_keeps_owner_only_permission` |
-| （Phase 1 のテストにない規則） | `test_create_meeting_rejects_unsafe_id`、`test_put_chunk_rejects_meta_that_disagrees_with_url_or_wav`、`test_finalize_requires_both_sources_and_non_negative_counts`、`test_finalize_rejects_sequence_gap_even_when_count_matches`、`test_meeting_without_chunks_completes`、`test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api` ほか |
+| （Phase 1 のテストにない規則） | `test_create_meeting_rejects_unsafe_id`、`test_put_chunk_rejects_meta_that_disagrees_with_url_or_wav`、`test_finalize_requires_both_sources_and_non_negative_counts`、`test_finalize_rejects_sequence_gap_even_when_count_matches`、`test_finalize_does_not_confirm_a_meeting_recreated_during_file_check`、`test_finalize_binds_to_the_verified_rows`、`test_unhandled_exception_is_logged_with_its_traceback`、`test_rotate_token_writes_every_byte_even_when_writes_are_short`、`test_meeting_without_chunks_completes`、`test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api` ほか |
 
 ---
 
@@ -11658,19 +12388,19 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | Step | 本書のセクション | 通過すべきテスト |
 | --- | --- | --- |
 | 2-a | §1.2（移行手順）、§5〜§8、§21.1・§21.2 | `test_phase1_contract.py`、`test_phase1_server_compat.py`、`test_imports.py`。移行前は既存の `server_tests` 12 件も通ったまま |
-| 2-b | §9、§10.2、§13.1（`jobs/selection.py`）、§21.4、§22 | `doctor` の出力確認。`test_stt_runtime.py` のうちデバイスの選定とモデル取得の 7 件（`test_apple_silicon_*`・`test_cuda_*`・`test_cpu_only_*`・`test_whisper_files_*`・`test_download_*`）。**Apple Silicon の実機では `doctor` の `stt` 行が `<モデル名>/int8` になること**を確かめる |
-| 2-c | §11〜§15、§17 | `test_jobs.py` |
+| 2-b | §9、§10.2、§13.1（`jobs/selection.py`）、§21.4、§22 | `doctor` の出力確認。`test_stt_runtime.py` のうちデバイスと LLM の選定・モデル取得（`test_apple_silicon_*`・`test_cuda_*`・`test_cpu_only_*`・`test_llm_size_*`・`test_concurrency_*`・`test_whisper_files_*`・`test_download_*`）。**Apple Silicon の実機では `doctor` の `stt` 行が `<モデル名>/int8` になること**を確かめる |
+| 2-c | §11〜§15、§17 | `test_jobs.py`、`test_stt_runtime.py` の `test_voiced_windows_*` |
 | 2-d | §16、§20（`handle_transcribe`）、§21.3、§21.5 | `test_pipeline.py`、`test_sse_and_outage.py`、`test_stt_runtime.py` の残り（Provider・プール・ダウングレード・モデルの選び直し）、`test_route_guards.py` |
 | 2-e | §18 | `test_overlap_and_merge.py` |
-| 2-f | §19、§20（`handle_summary`） | `test_summary.py` |
-| 2-g | §21.3（notes） | `test_regenerate_creates_new_version_and_keeps_notes` |
+| 2-f | §19、§20（`handle_summary`） | `test_summary.py`、`test_stt_runtime.py` の `test_ollama_requests_*`・`test_ollama_malformed_*` |
+| 2-g | §21.3（notes） | `test_regenerate_creates_new_version_and_keeps_notes`、`test_notes_put_requires_a_revision` |
 | 2-h〜2-i | ブラウザ側文書 | 実機 |
 
 ---
 
 # 26. 残課題（本書に未反映の事項）
 
-2026-11-13 のレビューで見つけ、本書では直していないもの。実装の前に要否を判断する。
+2026-11-13 のレビューで見つけ、本書では直していないもの。実装の前に要否を判断する（R5 は 2026-12-23 に対応済み。番号は振り直さない）。
 
 | # | 事項 | 現状 | 影響 |
 | --- | --- | --- | --- |
@@ -11678,7 +12408,7 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 | R2 | 無音 Chunk のサンプリング STT（基本設計 §13.2、設定 `vad_sampling_ratio`） | 設定の保存と検証だけがあり、値を読むコードがない | 設定しても何も起きない。実装するか、設定項目を外すかを決める |
 | R3 | LLM の OOM 時に `num_ctx` を縮める・1 段小さい LLM に落とす（基本設計 §5.2） | 未実装。`OOM` は同じ条件のまま再試行し、上限で `failed` | VRAM が足りない構成では要約が必ず失敗する。利用者は `PUT /v1/settings` の `llmModel` で小さいモデルを選べる |
 | R4 | SSE の `job` イベントの形 | `JobRunner` は DB 行（snake_case）を流し、`GET /jobs` は camelCase（`job_view`）。ブラウザ側 §3 の `jobFromServerRow` が両方を受ける | 動作はするが契約が 2 つある。`job_view` を共有の場所へ移して SSE もそれを流せば 1 つにできる |
-| R5 | `PUT /notes` の `If-Match` なし | 無条件の上書きとして受ける（本書のクライアントは必ず付ける） | 他のクライアントが付け忘れると楽観ロックが効かない。必須（428）にするかを決める |
+| R5 | `PUT /notes` の `If-Match` なし | **対応済み（2026-12-23）**：基本設計 §14 の「必須」に合わせ、無ければ 428、revision として読めなければ 422 で断る（§21.3） | — |
 | R6 | `transcribe_chunk` 実行中の排他は片方向 | STT 実行中は要約を lease しないが、要約の実行中に別の会議の STT は始まる（基本設計 §5.2 の規則どおり） | `gpu_small` で要約と STT が重なり OOM になりうる（どちらも retryable） |
 | R7 | サーバーの通常終了（Ctrl-C）が実行中のジョブの lease を返さない | `_cmd_serve` の `finally` は Task を cancel するだけで、ジョブは `processing` のまま残る。次の起動では lease の期限（最長 5 分）が切れるまで再実行されず、切れた時点で 1 回分の試行として数える（§14） | 同じジョブの実行中に 5 回終了すると `failed` になる（利用者の再試行で戻せる）。直すなら、cancel を受けた `_execute` が `attempts` を戻して `pending` にし、`_cmd_serve` が Task の終了を待ってから DB を閉じる |
 
