@@ -30,12 +30,13 @@ name = "minutes-local"
 version = "0.3.0"
 description = "議事録アプリ ローカル常駐サーバー（Phase 3）"
 requires-python = ">=3.11"
+# FastAPI は pydantic v1 も許すが、model_validator と Field(strict=) を使うので v2 を明示する。版そのものは uv.lock で固定する
 dependencies = [
-  "fastapi>=0.115",
-  "uvicorn[standard]>=0.30",
-  "httpx>=0.27",
-  "pydantic>=2.7",
-  "psutil>=5.9",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "psutil>=5.9,<8",
 ]
 
 [project.optional-dependencies]
@@ -44,13 +45,14 @@ cuda = ["faster-whisper>=1.0", "onnxruntime-gpu>=1.17"]
 flac = ["soundfile>=0.12", "numpy>=1.26"]
 lan = ["cryptography>=42"]
 diarization = ["pyannote.audio>=3.1,<4.1"]   # 4.1 以降はテレメトリ（§12 の表「通信」）の止め方を確かめていない
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "anyio>=4", "cryptography>=42", "soundfile>=0.12", "numpy>=1.26"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "anyio>=4,<5", "cryptography>=42", "soundfile>=0.12", "numpy>=1.26"]
 
 [project.scripts]
 minutes-local = "minutes_local.__main__:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 ```
 
@@ -3468,13 +3470,16 @@ CORS_HEADERS = ["Authorization", "Content-Type", "X-Chunk-SHA256", "X-Chunk-Meta
 def create_app(ctx: AppContext, token: str) -> FastAPI:
     from . import routes_jobs, routes_meetings, routes_models, routes_phase1, routes_phase3, sse
 
-    app = FastAPI(title="minutes-local", version=ctx.server_version, docs_url=None, redoc_url=None)
+    # API の仕様書は配らない（確認項目書 LG-09）。/v1/ の外なので認証が掛からず、openapi_url を残すと未認証で読める
+    app = FastAPI(title="minutes-local", version=ctx.server_version, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
     app.state.token = token
 
     @app.middleware("http")
     async def auth_and_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        path = request.url.path
+        # 認証が要るかと会議の所有者（_ownership_denied）は、ルータと同じ値で決める。request.url は Host ヘッダから組み立てるので、
+        # Host を検証しない版の Starlette では、細工した Host（「127.0.0.1/x?」）で /v1/ の外に見せられ、どちらの確認も受けずに通る
+        path: str = request.scope["path"]
         user_id = _resolve_user(request, ctx, token)
         request.state.authenticated = user_id is not None
         request.state.user_id = user_id or LOCAL_USER_ID
