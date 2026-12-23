@@ -1,0 +1,63 @@
+# minutes_local/api/routes_jobs.py
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from ..db import repo
+from ..jobs import pipeline
+from .common import error_body, get_ctx
+
+router = APIRouter(prefix="/v1")
+
+STATUSES = ("pending", "leased", "processing", "retrying", "completed", "failed", "cancelled")
+
+
+def job_view(j: Any) -> dict[str, Any]:
+    return {"jobId": j.id, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
+            "errorClass": j.error_class, "lastError": j.last_error, "modelName": j.model_name,
+            "durationMs": j.duration_ms, "updatedAt": j.updated_at}
+
+
+@router.get("/meetings/{meeting_id}/jobs")
+async def list_jobs(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        jobs = repo.list_jobs(conn, meeting_id)
+    counts = {s: 0 for s in STATUSES}
+    for j in jobs:
+        counts[j.status] += 1
+    return {"meetingId": meeting_id, "jobs": [job_view(j) for j in jobs], "counts": counts}
+
+
+@router.post("/jobs/{job_id}/retry")
+async def retry(job_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        ok = repo.retry_job(conn, job_id)
+        job = repo.get_job(conn, job_id)
+        # queued に戻すのは transcribe だけ。vad の再試行で queued にすると、VAD の結果が適用済みの Chunk
+        # （completed など）を戻してしまい、transcribe ジョブは既存なので作り直されず止まる（§14）
+        # transcribe でも completed の Chunk は戻さない。結果のコミット後に lease 切れで回収されたジョブの再試行で queued にすると、
+        # 再試行が失敗したとき on_transcribe_failed が completed を見られず failed（書き込み済みの segments が gap）にする。
+        # 再試行が成功すれば on_transcribe_completed が completed を書き直す
+        if ok and job is not None and job.chunk_id is not None and job.job_type == "transcribe_chunk":
+            chunk = repo.get_chunk(conn, job.chunk_id)
+            if chunk is not None and chunk.stt_status != "completed":
+                repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+    if not ok:
+        return JSONResponse(error_body("VALIDATION", "job is not failed"), status_code=422)
+    return {"jobId": job_id, "status": "pending"}
+
+
+@router.post("/meetings/{meeting_id}/jobs/exclude-failed")
+async def exclude_failed(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        n = pipeline.exclude_failed(conn, meeting_id)
+    return {"meetingId": meeting_id, "excluded": n}

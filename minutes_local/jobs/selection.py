@@ -1,0 +1,44 @@
+# minutes_local/jobs/selection.py
+"""モデルの選定（起動時）と選び直し（起動後）。基本設計 §5.3・§7.2。"""
+from __future__ import annotations
+
+from ..config import Settings
+from ..hw import tiers
+from ..hw.detect import Hardware
+from ..storage.models_dir import installed_whisper_models
+from .context import AppContext, ModelSelection
+
+
+def _select_stt(settings: Settings, hw: Hardware, tier: tiers.Tier, installed: set[str]) -> tiers.SttCandidate | None:
+    budget = hw.gpu.vram_bytes if hw.gpu.available else hw.total_memory_bytes // 2
+    return tiers.select_stt(tier, installed, budget, settings.stt_model, hw.gpu.backend)
+
+
+def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:
+    tier = tiers.classify(hw)
+    installed = installed_whisper_models(settings.models_dir)
+    stt = _select_stt(settings, hw, tier, installed)
+    llm = tiers.select_llm(tier, available_llm, settings.llm_model)
+    return ModelSelection(
+        tier=tier, stt=stt, llm=llm, installed_stt=installed, available_llm=available_llm,
+        ollama_reachable=ollama_reachable,
+        max_concurrent_stt=settings.max_concurrent_stt or tiers.max_concurrent_stt(tier, hw.cpu_cores),
+        allow_concurrent_stt_and_llm=tiers.allow_concurrent_stt_and_llm(tier, hw, stt, None),
+    )
+
+
+def refresh_stt(ctx: AppContext) -> None:
+    """配置済みの Whisper モデルを読み直し、STT モデルを選び直す（ctx.models をその場で書き換える）。"""
+    m = ctx.models
+    m.installed_stt = installed_whisper_models(ctx.settings.models_dir)
+    m.stt = _select_stt(ctx.settings, ctx.hardware, m.tier, m.installed_stt)
+    m.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(m.tier, ctx.hardware, m.stt, None)
+
+
+async def refresh_llm(ctx: AppContext) -> None:
+    """Provider のモデル一覧を取り直し、LLM を選び直す。届かなければ ollama_reachable を False にする。"""
+    listed = await ctx.llm.list_models()
+    m = ctx.models
+    m.ollama_reachable = listed is not None
+    m.available_llm = listed or []
+    m.llm = tiers.select_llm(m.tier, m.available_llm, ctx.settings.llm_model)

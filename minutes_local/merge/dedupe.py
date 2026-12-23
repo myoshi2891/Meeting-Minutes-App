@@ -1,0 +1,88 @@
+# minutes_local/merge/dedupe.py
+"""基本設計 §11.3 の判定。純関数。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from .normalize import is_mostly_latin
+
+Decision = Literal["keep_both", "keep_a", "keep_b"]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    id: str
+    chunk_id: str
+    start_ms: int
+    end_ms: int
+    norm: str
+    confidence: float
+
+
+def levenshtein(a: list[str] | str, b: list[str] | str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def similarity(norm_a: str, norm_b: str) -> float:
+    """基本設計 §11.3。正規化後が空なら 0.0（＝別発話扱い）を返す。
+
+    空同士を 1.0（完全一致）にすると、記号やフィラーだけの発話が必ず重複判定され、
+    片方が削除される。取りこぼしより二重残しを選ぶ方針（§11.3）にも反する。
+    ここで 0.0 を返すことで max(len_a, len_b) == 0 での除算も起きない。
+    """
+    if not norm_a or not norm_b:
+        return 0.0
+    if is_mostly_latin(norm_a) and is_mostly_latin(norm_b):
+        ua, ub = norm_a.split(), norm_b.split()
+    else:
+        ua, ub = list(norm_a), list(norm_b)
+    denom = max(len(ua), len(ub))
+    if denom == 0:
+        return 0.0
+    return 1.0 - levenshtein(ua, ub) / denom
+
+
+def time_overlap_ratio(a: Candidate, b: Candidate) -> float:
+    overlap = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+    shortest = min(a.end_ms - a.start_ms, b.end_ms - b.start_ms)
+    if shortest <= 0:
+        return 0.0
+    return max(0.0, overlap / shortest)
+
+
+def containment(norm_a: str, norm_b: str, min_ratio: float, max_ratio: float) -> Literal["a_in_b", "b_in_a", None]:
+    if not norm_a or not norm_b:
+        return None
+    if norm_a in norm_b and min_ratio <= len(norm_a) / len(norm_b) <= max_ratio:
+        return "a_in_b"
+    if norm_b in norm_a and min_ratio <= len(norm_b) / len(norm_a) <= max_ratio:
+        return "b_in_a"
+    return None
+
+
+def decide_pair(a: Candidate, b: Candidate, *, overlap_ratio: float, text_similarity: float,
+                containment_min: float, containment_max: float) -> Decision:
+    """a は時間的に先行する側（前 Chunk）。"""
+    if a.chunk_id == b.chunk_id:
+        return "keep_both"
+    if time_overlap_ratio(a, b) < overlap_ratio:
+        return "keep_both"
+    c = containment(a.norm, b.norm, containment_min, containment_max)
+    if c == "a_in_b":
+        return "keep_b"   # 部分重複：長い方を残す
+    if c == "b_in_a":
+        return "keep_a"
+    if similarity(a.norm, b.norm) < text_similarity:
+        return "keep_both"  # 別発話とみなす（取りこぼしより二重残しを選ぶ）
+    if b.confidence > a.confidence:
+        return "keep_b"
+    return "keep_a"          # 同点は先行 Chunk 側

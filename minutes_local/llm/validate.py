@@ -1,0 +1,519 @@
+# minutes_local/llm/validate.py
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from typing import Any
+
+from pydantic import ValidationError
+
+from ..jobs.retry import BusinessValidationError, SchemaValidationError
+from ..merge.normalize import normalize
+from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionReason, SummaryActionItem, SummaryDecision, SummaryTopic
+
+# 期限らしい表現（日本語・英語）。網羅性は基本設計 §28 の持ち越し事項。
+# 選択（|）は左の候補から試して最初に当たったものを採る（最長一致ではない）。複合形（「来月末」）は、その一部（「来月」）より前に置く。
+# 置かないと「来月末」が「来月」と切り出され、quote の「来月上旬」が deadline の「来月末」を裏付けてしまう（_deadline_supported）。
+# 「再来月」「再来週」も、組（「再来月末」「再来週末」）と単独の両方を持つ。無いと「再」の位置で何も当たらず、次の「来」の位置で
+# 「来月末」が切り出され、quote の「再来月末」が deadline の「来月末」を裏付けてしまう（「再来週末」は「再来週」に縮む）。
+# 月・週と時期（末・初旬・上旬・中旬・下旬、月の「第N週」）の組は 1 つの表現として切り出す。別々に切り出すと、quote の別の日付の部品
+# （「今月上旬に確認し、来月下旬に提出」の「来月」と「上旬」）を寄せ集めて deadline の「来月上旬」を裏付けてしまう。
+# 組にした表現は、その部品だけの deadline（「上旬」）も裏付けない（どの月の上旬かを quote から言えないため。基本設計 §12.5 段 5）。
+# 組の間には「の」を挟んでよい（「来月の末」「来週の末」「今月の上旬」。_hint_key が落とすので「来月末」と同じ表現になる）。
+# 挟めないと「来月の末」が「来月」だけに縮み、quote の「来月に提出」が deadline の「来月の末」を裏付けてしまう。
+# 年の付いた日付（「2026年11月20日」「26年11月20日」「2026/11/20」「26/11/20」）も年まで 1 つの表現にする。月日だけを切り出すと、quote の 2026 年が deadline の
+# 2027 年の同じ月日を裏付けてしまう（「2026/11/20」は「26/11」と切り出され、同じ年月の別の日も通る。2 桁の年の「26/11/20」も
+# 年まで切り出さないと「26/11」に縮み、「26/11/21」と同じ表現になる）。年が後ろの「11/20/2026」も年まで切り出す。スラッシュの日付は
+# 後ろに数字が続く位置で止めない（止めると「11/20/2026」が「11/20/20」に縮み、「11/20/2027」と同じ表現になる）。元号の付いた年（「令和8年」「令和元年」）は
+# 元号まで含める。数字の年だけを切り出すと、令和 8 年と平成 8 年の同じ月日が同じ表現になる（「元年」は数字でないので、月日だけになる）。
+# 相対の年（「再来年」「来年」「今年」「去年」。「の」は挟んでよい）も月日と 1 つの表現にする。月日だけを切り出すと、quote の
+# 「再来年11月20日」が deadline の「来年11月20日」を裏付けてしまう。「再来年」は「来年」より前に置く（「再来月」と同じ理由）。
+# 年の無い月日の deadline は、年の付いた quote では裏付けない（どの年かを deadline から言えない。組にした表現と同じ扱い）。
+# 週と曜日の組（「来週金曜」「来週の金曜」「next week friday」「friday next week」）も 1 つの表現にする。別々に切り出すと、quote の
+# 「今週金曜」の「金曜」と別の「来週」を寄せ集めて deadline の「来週金曜」を裏付けてしまう。
+# 曜日の後に付く時刻（「来週金曜9時」「月曜日の17時」）も曜日と 1 つの表現にする（日付と時刻と同じ）。別々に切り出すと、quote の
+# 「来週金曜9時、月曜17時」の別の句の曜日と時刻を寄せ集めて deadline の「来週金曜17時」を裏付けてしまう。「金曜日」の「日」は
+# 挟んでよく、_hint_key が「金曜」にそろえる（「日」で切れると時刻が曜日から離れる）。
+# 相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現にする。月だけを切り出すと「20日」はどの候補にも当たらずに落ち、quote の
+# 「来月21日」が deadline の「来月20日」を裏付けてしまう。日の付いた quote は日の無い「来月」を裏付けない（年の無い月日と同じ扱い）。
+# 英語の「next friday」「this friday」「last friday」も 1 つの表現にする。曜日だけを切り出すと、quote の「this friday」が deadline の「next friday」を、
+# quote の「friday」が deadline の「last friday」（前の週の金曜）を裏付けてしまう（週の修飾が落ちる）。「next friday」と「friday next week」は言い方が違うので別の表現として比べる（通さない側に倒す）
+# 照合する文字列は normalize 済みで空白が無い（「next week」は「nextweek」）。英語の週と曜日の組は空白を任意にする。空白を必須にすると
+# 組が切り出されず、「next week friday」が「friday」だけに縮んで「this week friday」に通る。
+# 組でない「next week」「this week」「end of」は空白付きのまま（normalize 済みの文字列には当たらない）にし、文字列そのものが quote に
+# 現れることを求める（期限の表現を含まない deadline と同じ扱い）。部品として切り出すと、「end of month」が「end of the week」の
+# 「end of」に、「next weekend」が「next week」に通り、別々の句の部品を寄せ集めて「end of next week」も通る。
+# 「day after tomorrow」も 1 つの表現にする（「明後日」と同じ）。「tomorrow」だけを切り出すと、quote の「the day after tomorrow」が
+# deadline の「tomorrow」を裏付けてしまう。findall は左から切り出すので、「day」の位置で長い方が当たり、中の「tomorrow」は残らない
+_WEEKDAYS_JA = "月曜|火曜|水曜|木曜|金曜|土曜|日曜"
+# 時刻（「午後5時」「17時30分」「5時半」「17:00」）。日付の後に付けば日付と 1 つの表現にする（「の」は挟んでよい。_hint_key が落とす）。
+# 日付だけを切り出すと、quote の「11月20日午前9時」が deadline の「11月20日午後5時」を裏付けてしまう（時刻が落ちる）。
+# 時刻だけの表現も切り出す（「午後5時」は「午前9時」と別の表現）。「2時間」の「2時」は時刻ではないので当てない
+_TIME = r"(?:(?:午前|午後)?\d{1,2}時(?!間)(?:\d{1,2}分|半)?|\d{1,2}:\d{2})"
+# 英語の時刻（「5pm」「9 am」「5:30pm」）。日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」）の後に付けば 1 つの表現にする
+# （「at」は挟んでよい。_hint_key が落とす）。別々に切り出すと、quote の「next Friday 9am」が deadline の「next Friday 5pm」を裏付け、
+# 別の句の曜日と時刻（「next Friday 9am and Monday 5pm」）を寄せ集めても通ってしまう。_TIME より前に試す（「5:30pm」を「5:30」と
+# 切り出して am / pm を落とさない）。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず、別の表現として比べる（通さない側に倒す）。
+# 時刻が前に来る言い方（「5pm next friday」）は時刻と曜日を別々に切り出すので、「next friday 5pm」とは別の表現になる（通さない側）
+_TIME_EN = r"\d{1,2}(?::\d{2})? ?(?:am|pm)"
+# 日本語の時間帯（「来週金曜午後」の「午後」）。時刻（_TIME）の付かない「午前」「午後」だけで、日付・曜日などの後ろに付くとき
+# （_TIME_SUFFIX）に限って 1 つの表現に含める。落とすと、quote の「来週金曜午前」が deadline の「来週金曜午後」を裏付けてしまう
+# （英語の時間帯「friday afternoon」を落とさないのと同じ。_EN_UNPAIRED_QUALIFIER）。「午前中」は「午前」まで取る（「中」は期限を変えない）。
+# 時間帯だけの表現（日付の付かない「午後」）は切り出さない（何日の午後かを quote から言えない。deadline の「午後」は句として比べる）。
+# 「朝」「昼」「夕方」「夜」は含めない。「朝会」「昼休み」「今夜」のように語の中に現れ、時間帯として切り出すと誤って当たる
+_TIME_OF_DAY_JA = r"(?:午前|午後)"
+# 日付・曜日の後ろに付く時刻と時間帯（「の」は挟んでよい）。日付（「11月20日」「来月20日」）と曜日（「来週金曜」「月曜日」）で共有する。
+# 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
+# 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）。
+# 文の終わり（「。」「！」「？」）は改行で残るので挟めない（「明日？午後5時」「11/20。17:00」は別々の表現になる）
+# 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
+# 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
+_TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
+_WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+# 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
+_EN_DAY = (
+    rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this|last) ?(?:{_WEEKDAYS_EN})|"
+    rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow"
+)
+# 英語の日の後ろの時刻は、12 時間制（_TIME_EN）と 24 時間制（「17:00」）の両方を 1 つの表現にする（_TIME_EN を先に試す）。
+# 24 時間制を外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の「friday 9:00 … monday 17:00」の別の句の曜日と時刻を
+# 寄せ集めて deadline の「friday 17:00」を裏付けてしまう
+_EN_DAY_TIME = rf"(?:{_EN_DAY})(?: ?(?:at ?)?(?:{_TIME_EN}|\d{{1,2}}:\d{{2}}))?"
+_EN_DEADLINE_ALTS = rf"{_EN_DAY_TIME}|next week|this week|end of|eod|eow"
+# 3 つ組のスラッシュの日付の終わり。後ろに数字が続くなら、それが時刻の始まり（区切りを書かずに続けた「26/11/205pm」）の
+# ときだけ止まる。数字だけで止めると「11/20/2026」が「11/20/20」に縮んで「11/20/2027」と同じ表現になる。
+# 区切りのあった「2026/12/1 7pm」は、照合する文字列（_hint_text）に空白が残るので、日と時刻の数字がつながらない
+_SLASH_DATE_END = r"(?:(?!\d)|(?=" + _TIME_EN + "|" + _TIME + "))"
+# 後ろに時刻を付けてよい日本語・数字の表現：日付（年・元号・相対の年を含む）、日本語の曜日（週の修飾・「日」を含む）、相対の月と日、相対の月の時期、
+# 週末、相対の日、月日の付かない相対の年。
+# _DEADLINE_HINTS と _ATTACHED_TIME_EN で共有する
+_DATE = (
+    r"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|(?:再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
+    r"(?:\d{4}|\d{2})/\d{1,2}/\d{1,2}" + _SLASH_DATE_END + r"|\d{1,2}/\d{1,2}/\d{4}" + _SLASH_DATE_END +
+    r"|\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})"
+)
+# 週の修飾には「翌週」も含める。外すと「翌週金曜」が「金曜」に縮み、quote の「金曜」だけで裏付けてしまう
+_DAY_JA = rf"(?:(?:再来週|今週|来週|翌週)の?)?(?:{_WEEKDAYS_JA})日?"
+# 日付の後ろの曜日（「11月20日金曜」「11月20日の金曜日」）も日付と 1 つの表現にする（時刻と同じ。後ろの時刻もさらに付けてよい）。
+# 別々に切り出すと、quote の「11月20日に確認し、金曜に提出」の別の句の日付と曜日を寄せ集めて deadline の「11月20日金曜」を裏付けてしまう。
+# 相対の月と日（「来月20日金曜」）の後ろの曜日も同じ
+_DATE_WEEKDAY_JA = rf"(?:の?(?:{_WEEKDAYS_JA})日?)?"
+_MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
+# 相対の月の時期（「来月上旬」「今月の末」）。後ろの時刻（「来月上旬午後5時」）も 1 つの表現にする（日付と同じ）。別々に切り出すと、quote の
+# 「今月上旬午後5時」の時刻と別の句の「来月上旬」を寄せ集めて deadline の「来月上旬午後5時」を裏付けてしまう
+# 「初旬」（「上旬」の言い換え）も時期に含める。外すと「来月初旬」が「来月」に縮み、quote の「来月中に」が裏付けてしまう。
+# 番号の付いた週（「来月第2週」）も時期に含める。外すと「来月」に縮み、quote の「来月第3週」が裏付けてしまう（数字は normalize が半角にそろえる）
+# 番号の付いた週の後ろの曜日（「来月第2週金曜」「来月第2週の金曜日」）も 1 つの表現にする（日付の後ろの曜日と同じ）。別々に切り出すと、quote の
+# 「来月第2週に確認し、来月第3週金曜に提出」の別の句の週と曜日を寄せ集めて deadline の「来月第2週金曜」を裏付けてしまう
+# 番号の付いた月（「11月末」「2027年11月の上旬」）も同じ。外すと「月末」「上旬」に縮み、quote の「12月末」「12月上旬」が裏付けてしまう。
+# 年は _NUM_WEEK_JA と同じ形（外すと「2027年11月末」が「11月末」に縮み、quote の「2026年11月末」が裏付けてしまう）
+# 末・旬の後ろの曜日（「11月末金曜」「来月上旬の金曜日」）も週と同じく 1 つの表現にする。別々に切り出すと、quote の
+# 「11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「11月末金曜」を裏付けてしまう
+_MONTH_PERIOD_JA = (
+    r"(?:再来月|今月|来月|(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年)の?)?\d{1,2}月)"
+    rf"の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週){_DATE_WEEKDAY_JA}"
+)
+# 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
+# 週の修飾には「翌週」も含める（_DAY_JA と同じ）。外すと「翌週末」が「週末」に縮み、quote の「週末」だけで裏付けてしまう
+_WEEK_END_JA = r"(?:(?:再来週|今週|来週|翌週)の?末|週末)"
+# 相対の日（「明日」「明後日」）も同じ。後ろの時刻（「明日午後5時」）と 1 つの表現にする。別々に切り出すと、quote の「明日確認し、
+# 明後日午後5時に提出」の別の句の「明日」と時刻を寄せ集めて deadline の「明日午後5時」を裏付けてしまう
+_REL_DAY_JA = r"(?:明後日|明日)"
+# 月日の付かない相対の年（「来年」「来年11月」「来年の末」「来年度末」「来年春」「来年度上期」）。後ろの月・年度・時期（季節・半期を含む）も
+# 1 つの表現にする（相対の月の時期と同じ）。
+# 表現として切り出さないと _phrase_in の部分一致になり、deadline の「来年」が quote の「再来年」の中に当たる。年だけを切り出すと、
+# deadline の「来年11月」が「来年」に縮み、quote の「来年3月」が裏付けてしまう。月日の付いたもの（「来年11月20日」）は _DATE が先に取る
+# 後ろの時刻（「来年度末午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。別々に切り出すと、quote の「今年度末午後5時に確認し、
+# 来年度末に提出」の別の年の時刻と「来年度末」を寄せ集めて deadline の「来年度末午後5時」を裏付けてしまう
+# 月の後ろの番号の付いた週（「来年11月第2週」「来年11月の第2週金曜」）も 1 つの表現にする（相対の月の時期と同じ）。外すと「来年11月」に縮み、
+# quote の「来年11月第3週」が裏付けてしまう。月の無い週（「来年第2週金曜」）も同じ（外すと「来年」と「金曜」に分かれ、quote の「来年」と別の句の「金曜」で通る）
+# 時期の後ろの曜日（「来年11月末金曜」「来年度末の金曜日」）も 1 つの表現にする（_MONTH_PERIOD_JA の「11月末金曜」と同じ）。外すと「来年11月末」と
+# 「金曜」に分かれ、quote の「来年11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。
+# 時期の無い「来年11月金曜」には付けない（_MONTH_PERIOD_JA も時期の無い「11月金曜」には付けない）
+_REL_YEAR_JA = (
+    rf"(?:再来年|来年|今年|去年)(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
+    rf"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け){_DATE_WEEKDAY_JA})?)"
+)
+# 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
+# 別々に切り出すと、quote の「今月午後5時に確認し、来月に提出」の別の月の時刻と「来月」を寄せ集めて deadline の「来月午後5時」を裏付けてしまう。
+# 時期・末の付いたもの（「来月上旬」「11月末」「来週末」）は _MONTH_PERIOD_JA・_WEEK_END_JA が先に取る
+_REL_PERIOD_JA = r"(?:再来週|今週|来週|再来月|今月|来月|月末)"
+# 絶対の年・月の番号の付いた週（「2027年11月第2週金曜」「11月第2週の金曜日」「第2週金曜」）。年・月・週と後ろの曜日を 1 つの表現にする。
+# 切り出さないと「金曜」だけに縮み、quote の「金曜」や「2026年11月第3週金曜」が裏付けてしまう。相対の年・月の付いたもの（「来年11月第2週」
+# 「来月第2週」）は _REL_YEAR_JA・_MONTH_PERIOD_JA が先に取る
+_NUM_WEEK_JA = (
+    rf"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{{1,2}}|元)年|\d{{1,4}}年)の?)?(?:\d{{1,2}}月の?)?第\d{{1,2}}週{_DATE_WEEKDAY_JA}"
+)
+_DEADLINE_HINTS = re.compile(
+    rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_NUM_WEEK_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
+    rf"{_REL_YEAR_JA}{_TIME_SUFFIX}|"
+    rf"{_DAY_JA}{_TIME_SUFFIX}|"
+    rf"{_MONTH_DAY_JA}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|"
+    rf"{_MONTH_PERIOD_JA}{_TIME_SUFFIX}|"
+    rf"{_WEEK_END_JA}{_TIME_SUFFIX}|"
+    rf"{_REL_DAY_JA}{_TIME_SUFFIX}|"
+    rf"{_REL_PERIOD_JA}{_TIME_SUFFIX}|"
+    r"年内|初旬|上旬|中旬|下旬|"
+    rf"{_EN_DEADLINE_ALTS})",
+    re.IGNORECASE,
+)
+# 英語の候補だけを、正規化前の quote から語の境目つきで切り出す（_deadline_supported）。normalize は空白を落とすので、
+# 正規化した文字列では「Simon day」が「simonday」になって「monday」に、「meow」が「eow」に、「deodorant」が「eod」に当たる。
+# 「next week」「this week」「end of」はここでは除く（deadline 側の正規化した文字列には当たらず、quote 側だけに出ても使われないが、
+# 部品として扱わないことをはっきりさせる）
+# 時刻だけの表現（「5pm」）も、時刻の付いた曜日（「next friday 5pm」）もここで切り出す
+_EN_DEADLINE_HINTS = re.compile(
+    rf"(?<![a-z0-9])(?:{_EN_DAY_TIME}|{_TIME_EN}|eod|eow)(?![a-z0-9])",
+)
+# 日付の後ろの英語の時刻（「11月20日5pm」の「5pm」）。_quote_hints が、日本語・数字の表現から英字を含むものを捨てるときに、
+# これだけは英字として数えない（日付と 1 つの表現なので、捨てると同じ日付・時刻の quote でも通らない）
+_TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
+# 正規化前の quote（_spaced）で、日付・日本語の曜日・相対の月と日・相対の月の時期・週末・相対の日・相対の年・相対の週と月の後ろに付いた英語の時刻（「11/20 5pm」「金曜日の 5pm」「明日 5pm」「来月 5pm」）。
+# 日本語・数字の表現を切り出す文字列（_hint_text）では日付と 1 つの表現（「11/20 5pm」）になるので、_quote_hints は英語の表現を切り出す前にこの時刻を
+# 落とす。落とさないと、同じ時刻が時刻だけの表現（「5pm」）としても数えられ、quote の「11/20 5pm」が deadline の「5pm」を裏付けてしまう。
+# 区切りは _spaced で空白 1 つになり、「の」は挟んでよい（_TIME_SUFFIX と同じ）。「at」を挟んだもの（「11/20 at 5pm」）は日付に付かない
+_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
+# 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
+# 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
+# 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
+# 日本語の助詞・語（「来週中に11月20日」の「中に」）は対象にしない（表現の間に挟まる語で、期限を変えない）。
+# 「last」の週・月・年（「friday last week」）も組として切り出さないので、残れば deadline 全体を句として求める（曜日だけに縮めない）
+_EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this|last)(?:week|month|year)|morning|afternoon|evening|night|noon")
+# 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
+_EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
+
+
+# 数字と数字の間の区切り（空白・「の」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる
+_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s*の\s*|\s+)(?=[0-9])")
+
+
+def _hint_key(hint: str) -> str:
+    """切り出した期限の表現を比べる形にする。大文字小文字・空白・「の」（「来週の金曜」）・時刻の前の「at」を落とし、「曜日」を「曜」に、英語の曜日と週の順序をそろえる。
+    数字と数字の間の区切り（「2026/12/1 7pm」「2026/12/1の7pm」）だけは空白 1 つにそろえて残す（落とすと「2026/12/17pm」と同じ形になる）"""
+    joined = _DIGIT_JOINER.sub(" ", hint.lower())
+    key = re.sub(r"at(?=\d)", "", re.sub(r"(?<![0-9])\s+|\s+(?![0-9])|の", "", joined)).replace("曜日", "曜")
+    m = _EN_DAY_THEN_WEEK.fullmatch(key)
+    return f"{m.group(2)}week{m.group(1)}{m.group(3)}" if m else key
+
+
+def parse_draft(content: str) -> MeetingSummaryDraft:
+    """段 1〜2。"""
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        raise SchemaValidationError(f"not JSON: {e}") from e
+    try:
+        return MeetingSummaryDraft.model_validate(data)
+    except ValidationError as e:
+        raise SchemaValidationError(f"schema mismatch: {e.errors()[:3]}") from e
+
+
+class SegmentIndex:
+    """短縮 ID（先頭 8 桁）→ 完全 ID と正規化テキスト。衝突時は 12 桁に伸ばす（基本設計 §11.5）。"""
+
+    def __init__(self, segments: dict[str, str], id_len: int = 8) -> None:
+        self.id_len = id_len
+        self.full_by_short: dict[str, str] = {}
+        self.norm_by_full: dict[str, str] = {}
+        # evidenceSpan は「セグメント本文の文字位置」なので、正規化後ではなく
+        # 生テキストに対して照合する必要がある（normalize は句読点を落とし長さを変える）
+        self.raw_by_full: dict[str, str] = {}
+        for full, text in segments.items():
+            self.raw_by_full[full] = text
+            self.norm_by_full[full] = normalize(text)
+            short = full[:id_len]
+            if short in self.full_by_short and self.full_by_short[short] != full:
+                self.full_by_short[full[:12]] = full
+                other = self.full_by_short.pop(short)
+                self.full_by_short[other[:12]] = other
+            else:
+                self.full_by_short[short] = full
+
+    def resolve(self, ref: str) -> str | None:
+        if ref in self.norm_by_full:
+            return ref
+        return self.full_by_short.get(ref) or self.full_by_short.get(ref[:12]) or self.full_by_short.get(ref[:self.id_len])
+
+    def text_of(self, ids: list[str]) -> str:
+        return " ".join(self.norm_by_full.get(i, "") for i in ids)
+
+    def raw_of(self, segment_id: str) -> str | None:
+        return self.raw_by_full.get(segment_id)
+
+
+def _bigrams(s: str) -> set[str]:
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else ({s} if s else set())
+
+
+def _supported_by(claim: str, quote_norm: str, threshold: float = 0.5) -> bool:
+    """claim が quote に裏付けられているかの決定的な近似（v4.0 §66.2 段階2）。
+
+    完全一致を求めると言い換え・要約表現がすべて落ち、含意判定をLLMに任せると
+    検証がLLMの出力に依存して意味を失う。claim の文字バイグラムのうち quote に
+    現れる割合を見る。全く別の内容を書いた場合は 0 になり、要約的な言い換えは通る。
+    落ちた項目は破棄ではなく「要確認送り」（v4.0 §66.2）なので、閾値は控えめにする。
+
+    測るのは語彙の重なりであって含意ではない。quote を否定・反転した claim（「据え置きで決定」に対する
+    「据え置きを見送り」、「予定です」に対する「予定ではない」）も、文字の多くが重なれば通る。否定・極性の検査は
+    入れない（日本語の否定は語尾・助詞・語彙の言い換えで表れ、決定的な規則では誤検出と見逃しが多い）。
+    逐語の quote と根拠位置は段階2 の前段で保証され、UI は採用した項目ごとに根拠リンク（sourceSegmentIds から
+    Transcript の該当行へスクロール。基本設計 §18）を出すので、矛盾は利用者が元発言と照らして気づく前提とする
+    （基本設計 §12.5 段 3a の既知の制限）
+    """
+    grams = _bigrams(normalize(claim))
+    if not grams:
+        return False
+    return len(grams & _bigrams(quote_norm)) / len(grams) >= threshold
+
+
+def _deadline_supported(deadline: str, quote: str) -> bool:
+    """deadline が quote に裏付けられているか（段 5）。quote に期限らしい表現があるだけでは通さない。
+
+    deadline に期限の表現（_DEADLINE_HINTS）があれば、そのすべてが quote にも現れることを求める
+    （「来週中に11月20日」は「来週」と「11月20日」の両方。quote の「来週」は deadline の「月末」「11月20日」を裏付けない）。
+    「来週金曜」のような週と曜日の組は 1 つの表現で、比べるのは _hint_key でそろえた形（「来週の金曜」も同じ）。
+    日付と時刻（「11月20日午後5時」）も 1 つの表現で、quote の「11月20日午前9時」は通らない。日付・曜日などの後ろの日本語の時間帯
+    （「来週金曜午後」。_TIME_OF_DAY_JA）も同じで、quote の「来週金曜午前」や「来週金曜に確認し、午後に提出」の寄せ集めでは通らない。日付と曜日（「11月20日金曜」）も同じで、
+    quote の「11月20日に確認し、金曜に提出」の寄せ集めでは通らず、曜日の付いた quote は曜日の無い deadline「11月20日」も裏付けない。曜日と時刻（「来週金曜9時」）・
+    相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・月の時期と曜日（「11月末金曜」）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
+    英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
+    曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
+    「friday 9:00 … monday 17:00」の寄せ集めは通らない。
+    表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
+    「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
+    月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
+    日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
+    日本語・数字の表現は文の終わり（「。」「！」「？」）をまたがない（_hint_text）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
+    別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
+    quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
+    「Simon day」が「monday」に当たる）。
+    相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
+    （会議の日付・タイムゾーン）をこの検証は持たず、換算の正しさを確かめられない。
+    期限の表現を含まない deadline（「次回の定例まで」）は、正規化した文字列がそのまま quote に現れることを求める。
+    英数字で始まる・終わる deadline は、quote の中でも英数字に挟まれない句全体として現れることを求める（_phrase_in）。
+    期限の表現と、組にならない週・月・年・時間帯の修飾（「next week 5pm」「5pm next week」「next month 5pm」「friday afternoon」）を併せ持つ deadline は、表現のすべてに加えて
+    deadline 全体が句として quote に現れることを求める（時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る）。
+    相対の月の時期・週末・相対の日・相対の年・相対の週と月と時刻（「来月上旬午後5時」「来週末午後5時」「明日午後5時」「来年度末午後5時」「来月午後5時」）も 1 つの表現で、quote の「今月上旬午後5時」の時刻と別の句の「来月上旬」、
+    「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻、
+    「今月午後5時に確認し、来月に提出」の別の月の時刻では通らない。
+    部分文字列で比べると、「next week」が「next weekend」の、「end of month」が「end of monthly」の先頭に当たる。
+    quote は正規化前のもの（正規化は空白を落とし、語の境目が分からなくなる）。
+
+    確かめるのは期限の表現が quote にあることで、その期限がこの項目のタスクに掛かることではない。1 つの quote に
+    複数のタスクと期限がある（「今月上旬に確認し、来月下旬に提出」）と、別のタスクの期限も通る。担当者（段 4）も同じ。
+    どの期限・人がどのタスクに掛かるかは係り受けの解析が要り、決定的な規則では誤検出と見逃しが多いので、既知の制限とする
+    （基本設計 §12.5 段 4・5。段 3a (4) の否定と同じ扱い。UI の根拠リンクで利用者が元発言と照らす）
+    期限表現の前後の向き・範囲の語（「まで」「以降」「から」「以前」「by」「after」）も比べない。deadline の「11月20日まで」は
+    quote の「11月20日以降」でも通る（同じ「11月20日」を裏付けとみなす）。向きは期限表現の外の助詞・語で表れ、言い換え（「以後」「より後」
+    「を過ぎてから」）も多いので、決定的な規則では誤検出と見逃しが多い。段 3a (4) の否定・極性と同じ理由で既知の制限とする
+    """
+    d = normalize(deadline)
+    wanted = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))}
+    if not wanted:
+        return d != "" and _phrase_in(d, quote)
+    # 組にならない週・月・年・時間帯の修飾（「next week 5pm」の「next week」、「friday afternoon」の「afternoon」）は表現として切り出されないので、
+    # 時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る。残っていれば deadline 全体が句として quote に
+    # 現れることも求める（期限の表現を含まない deadline と同じ扱い）
+    if _EN_UNPAIRED_QUALIFIER.search(_DEADLINE_HINTS.sub("", d)):
+        return wanted <= _quote_hints(quote) and _phrase_in(d, quote)
+    return wanted <= _quote_hints(quote)
+
+
+def _quote_hints(quote: str) -> set[str]:
+    """quote の期限の表現（_hint_key でそろえた形）。
+
+    日本語・数字の表現は正規化した文字列（_hint_text。文の終わりは改行で、数字と数字の間の区切りは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わず、文の終わりはまたがない）。英語の表現（英字を含むもの）は
+    そこから捨て、正規化前の quote（_spaced。区切りを空白に置き換える）から語の境目つきで切り出す（_EN_DEADLINE_HINTS）。
+    正規化した文字列では語の境目が分からず、「Simon day」が「monday」に、「meow」が「eow」に当たる。
+    日付・日本語の曜日に付いた英語の時刻（「11/20 5pm」の「5pm」）は日本語の表現（「11/20 5pm」）が使ったので、英語の表現からは除く
+    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す。
+    _spaced は文の終わりも空白にするので、文の終わりの直後の英語の時刻（「11/20。5pm」の「5pm」）も日付に付いたものとして除く。日本語の表現は
+    文をまたがず「11/20」だけになるので、この時刻はどちらにも数えない（時刻だけの deadline「5pm」は通らない。通さない側に倒す既知の制限で、
+    文の終わりを区切る前から同じ）
+    """
+    japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
+    english = {_hint_key(m) for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(quote)))}
+    return japanese | english
+
+
+def _is_japanese_hint(hint: str) -> bool:
+    """日本語・数字の表現か。英字を含むものは英語の表現（_EN_DEADLINE_HINTS が語の境目つきで切り出す）。
+    日付の後ろの英語の時刻（「11月20日5pm」）だけは日付と 1 つの表現なので、英字として数えない（時刻だけの「5pm」は英語の表現）。"""
+    rest = _TRAILING_TIME_EN.sub("", hint)
+    return rest != "" and not re.search(r"[a-z]", rest)
+
+
+# normalize（merge/normalize.py の _PUNCT）が落とす文字。_phrase_in は落とさずに空白へ置き換え、語の境目として残す
+_SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・\s　]+")
+
+
+# 数字と数字の間にある区切り（_SEPARATORS と同じ文字の並び）。_hint_text が空白 1 つで残す
+_DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
+
+
+# 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。_hint_text が改行 1 つで残す。
+# 「.」（「．」も NFKC で「.」になる）は含めない。「5 p.m.」「Fri.」の略記や数字の間（「2026.12.1」）にも現れ、文の終わりと見分けられない
+_SENTENCE_END = re.compile(r"[。!?]+")
+
+
+def _hint_text(text: str) -> str:
+    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間の区切りを空白 1 つで残す。
+
+    normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
+    （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。
+    文の終わり（「。」「！」「？」）も落とすと、quote の「来年11月末。金曜に提出」が「来年11月末金曜」になり、別の文の時期と曜日を
+    寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。空白で残すと、時刻の前の空白を許す表現（_TIME_SUFFIX の「明日 午後5時」、
+    数字の間の「11/20 17:00」）が文をまたいでつながるので、どの表現も当てない改行で残す。読点・「の」は従来どおり落とす（「来週、金曜」を問わない）。
+    deadline と quote の両方をこれで切り出し、_hint_key が数字の間の区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
+    """
+    s = unicodedata.normalize("NFKC", text).lower()
+    return "\n".join(" ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(sentence))
+                     for sentence in _SENTENCE_END.split(s))
+
+
+def _spaced(quote: str) -> str:
+    """normalize と同じ NFKC・小文字にし、normalize が落とす区切りを空白に置き換える（語の境目を残す）。"""
+    return _SEPARATORS.sub(" ", unicodedata.normalize("NFKC", quote).lower())
+
+
+def _is_ascii_alnum(c: str) -> bool:
+    return c.isascii() and c.isalnum()
+
+
+def _phrase_in(phrase_norm: str, quote: str) -> bool:
+    """normalize 済みの phrase が、quote に句全体として現れるか。
+
+    比べるのは normalize と同じ形（NFKC・小文字・区切りの無視）なので、区切りの位置の違い（「next week」と「nextweek」）は問わない。
+    phrase の先頭・末尾が英数字なら、quote の中でその外側が英数字でないことを求める（「next week」は「next weekend」に当たらない）。
+    日本語は語の境目を文字から決められないので、先頭・末尾が英数字でなければ外側を見ない（「次回の定例まで」は「次回の定例までに」に当たる）
+    """
+    spaced = _spaced(quote)
+    body = r"\s*".join(re.escape(c) for c in phrase_norm)
+    before = r"(?<![a-z0-9])" if _is_ascii_alnum(phrase_norm[0]) else ""
+    after = r"(?![a-z0-9])" if _is_ascii_alnum(phrase_norm[-1]) else ""
+    return re.search(before + body + after, spaced) is not None
+
+
+def _resolved_span(span: EvidenceSpan, index: SegmentIndex) -> EvidenceSpan:
+    """保存する根拠位置の segmentId を完全 ID にする（sourceSegmentIds と同じ形。位置はそのまま。§11.5）。
+
+    LLM は短縮 ID で返す。短縮 ID のまま保存すると、「evidenceSpan.segmentId は sourceSegmentIds のどれか」が成り立たない。
+    採用する項目は _check_evidence で解決できることを確かめ済み
+    """
+    full = index.resolve(span.segmentId)
+    return span if full is None else span.model_copy(update={"segmentId": full})
+
+
+def _check_evidence(ids: list[str], quote: str, span: EvidenceSpan, index: SegmentIndex) -> tuple[str, list[RejectionReason]]:
+    """戻り値は (正規化済み quote, 却下理由)。ids は解決済みの完全IDであること。"""
+    reasons: list[RejectionReason] = []
+    # LLM には短縮IDを渡しているので、span 側も同じ解決を通す（§11.5）
+    target = index.resolve(span.segmentId)
+    if target is None or target not in ids:
+        # 引用していないセグメントを根拠位置に指定させない
+        return "", ["EVIDENCE_SPAN_MISMATCH"]
+    raw = index.raw_of(target)
+    if raw is None:
+        return "", ["EVIDENCE_SPAN_MISMATCH"]
+    if not (0 <= span.start < span.end <= len(raw)):
+        return "", ["EVIDENCE_SPAN_MISMATCH"]
+    if quote == "":
+        return "", ["QUOTE_NOT_VERBATIM"]
+    if quote not in raw:
+        reasons.append("QUOTE_NOT_VERBATIM")          # 逐語一致しない＝本文にない文を引用した
+    elif raw[span.start:span.end] != quote:
+        reasons.append("EVIDENCE_SPAN_MISMATCH")      # 本文にはあるが位置指定が別の場所
+    return normalize(quote), reasons
+
+
+def _check_ids(ids: list[str], index: SegmentIndex, unresolved: list[str]) -> tuple[list[str], list[RejectionReason]]:
+    if not ids:
+        return [], ["SEGMENT_ID_EMPTY"]
+    resolved: list[str] = []
+    reasons: list[RejectionReason] = []
+    for ref in ids:
+        full = index.resolve(ref)
+        if full is None:
+            unresolved.append(ref)
+            if "SEGMENT_ID_NOT_FOUND" not in reasons:
+                reasons.append("SEGMENT_ID_NOT_FOUND")
+        else:
+            resolved.append(full)
+    return resolved, reasons
+
+
+def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSummaryDraft, list[RejectedItem], list[str]]:
+    """段 3〜7。戻り値は (採用分, rejected, unresolved ids)。
+
+    決定事項・ActionItem は段階2（v4.0 §66.2）を通ったものだけを採用分に載せる。
+    落ちた項目は rejected に入り、呼び出し側が「要確認」として利用者に提示する。
+    MeetingSummary として確定するのはこの採用分だけである。
+    """
+    unresolved: list[str] = []
+    rejected: list[RejectedItem] = []
+    seen: set[tuple[str, str]] = set()
+
+    topics: list[SummaryTopic] = []
+    for t in draft.topics:
+        ids, reasons = _check_ids(t.sourceSegmentIds, index, unresolved)
+        key = ("topic", normalize(t.title))
+        if key in seen:
+            reasons.append("DUPLICATE")
+        seen.add(key)
+        if reasons:
+            rejected.append(RejectedItem(kind="topic", item=t.model_dump(), reasons=reasons))
+        else:
+            topics.append(SummaryTopic(title=t.title, description=t.description, sourceSegmentIds=ids))
+
+    decisions: list[SummaryDecision] = []
+    for d in draft.decisions:
+        ids, reasons = _check_ids(d.sourceSegmentIds, index, unresolved)
+        quote_norm, quote_reasons = _check_evidence(ids, d.quote, d.evidenceSpan, index)
+        reasons.extend(quote_reasons)                               # 段階2（v4.0 §66.2）
+        if not quote_reasons and not _supported_by(d.text, quote_norm):
+            reasons.append("CLAIM_NOT_SUPPORTED")
+        key = ("decision", normalize(d.text))
+        if key in seen:
+            reasons.append("DUPLICATE")
+        seen.add(key)
+        if reasons:
+            rejected.append(RejectedItem(kind="decision", item=d.model_dump(), reasons=reasons))
+        else:
+            decisions.append(SummaryDecision(text=d.text, sourceSegmentIds=ids, quote=d.quote,
+                                             evidenceSpan=_resolved_span(d.evidenceSpan, index)))
+
+    actions: list[SummaryActionItem] = []
+    for a in draft.actionItems:
+        ids, reasons = _check_ids(a.sourceSegmentIds, index, unresolved)
+        quote_norm, quote_reasons = _check_evidence(ids, a.quote, a.evidenceSpan, index)
+        reasons.extend(quote_reasons)
+        # 担当者・期限は引用元セグメント全体ではなく quote に現れることを求める。
+        # セグメント全体を根拠にすると、同じセグメントに出てくる別人の名前を
+        # 担当者として書いた項目が通ってしまう（v4.0 §66.1 の典型的な失敗）
+        evidence = quote_norm
+        if a.assignee and normalize(a.assignee) not in evidence:
+            reasons.append("ASSIGNEE_NOT_IN_TRANSCRIPT")            # 段 4（v4.0 §63）
+        # 期限は正規化前の quote で比べる（句の境目を見る。_deadline_supported）。根拠位置で落ちた（evidence が空）なら quote を根拠にしない
+        if a.deadline and not _deadline_supported(a.deadline, a.quote if evidence else ""):
+            reasons.append("DEADLINE_NOT_IN_TRANSCRIPT")            # 段 5
+        if not quote_reasons and not _supported_by(a.task, quote_norm):
+            reasons.append("CLAIM_NOT_SUPPORTED")
+        key = ("action", normalize(a.task))
+        if key in seen:
+            reasons.append("DUPLICATE")                             # 段 6
+        seen.add(key)
+        if reasons:
+            rejected.append(RejectedItem(kind="actionItem", item=a.model_dump(), reasons=reasons))
+        else:
+            actions.append(SummaryActionItem(task=a.task, assignee=a.assignee, deadline=a.deadline, sourceSegmentIds=ids,
+                                             quote=a.quote, evidenceSpan=_resolved_span(a.evidenceSpan, index)))
+
+    if not draft.summary.strip():                                   # 段 7
+        raise BusinessValidationError("summary is empty")
+    accepted = MeetingSummaryDraft(summary=draft.summary, topics=topics, decisions=decisions, actionItems=actions)
+    return accepted, rejected, unresolved
+
+
+def to_dict(obj: Any) -> dict[str, Any]:
+    return obj.model_dump() if hasattr(obj, "model_dump") else dict(obj)

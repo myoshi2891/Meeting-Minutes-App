@@ -1,0 +1,219 @@
+# minutes_local/api/routes_meetings.py
+"""基本設計 §14 の会議・transcript・summary・notes・settings。"""
+from __future__ import annotations
+
+import json
+import shutil
+from typing import Any
+
+from fastapi import APIRouter, Header, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+
+from ..db import repo
+from ..jobs import pipeline
+from ..jobs.selection import refresh_llm, refresh_stt
+from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx
+
+router = APIRouter(prefix="/v1")
+
+
+class RerunRequest(BaseModel):
+    sttModel: str | None = None
+
+
+class NotesPutRequest(BaseModel):
+    blocknoteJson: Any
+    lastAppliedSummaryVersion: int | None = None
+
+
+class SettingsPutRequest(BaseModel):
+    language: str | None = None
+    sttModel: str | None = None
+    llmModel: str | None = None
+    vadSamplingRatio: float | None = None
+
+
+@router.get("/meetings")
+async def list_meetings(request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        ms = repo.list_meetings(conn)
+    return {"meetings": [{"meetingId": m.id, "title": m.title, "status": m.status, "createdAt": m.created_at,
+                          "transcriptVersion": m.transcript_version} for m in ms]}
+
+
+@router.get("/meetings/{meeting_id}")
+async def meeting_detail(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        chunks = repo.list_chunks(conn, meeting_id)
+        stt_counts = repo.count_chunks_by_stt(conn, meeting_id)
+        latest = repo.latest_summary(conn, meeting_id)
+        drift = repo.sync_drift_percentiles(conn, meeting_id)      # 基本設計 §16.3.1
+    return {
+        "meetingId": m.id, "title": m.title, "status": m.status,
+        "chunkCounts": {"mic": sum(1 for c in chunks if c.source == "mic"), "system": sum(1 for c in chunks if c.source == "system")},
+        "sttStatusCounts": stt_counts, "transcriptVersion": m.transcript_version,
+        "latestSummaryVersion": latest.version if latest else None,
+        "sttModelUsed": m.stt_model_used, "llmModelUsed": m.llm_model_used, "syncDriftMs": drift,
+    }
+
+
+@router.delete("/meetings/{meeting_id}", status_code=204)
+async def delete_meeting(meeting_id: str, request: Request) -> Response:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        repo.delete_meeting(conn, meeting_id)
+    shutil.rmtree(ctx.settings.recordings_dir / meeting_id, ignore_errors=True)
+    return Response(status_code=204)
+
+
+@router.get("/meetings/{meeting_id}/transcript")
+async def transcript(meeting_id: str, request: Request, version: int | None = None) -> Any:
+    from ..merge.merger import render_lines
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        v = version if version is not None else m.transcript_version
+        segs = repo.list_segments(conn, meeting_id, merged_version=v)
+        chunks = {c.id: c for c in repo.list_chunks(conn, meeting_id)}
+        _, gaps = render_lines(conn, meeting_id, v)
+    return {
+        "meetingId": meeting_id, "transcriptVersion": v,
+        "segments": [{"id": s.id, "source": s.source, "startMs": s.start_ms, "endMs": s.end_ms, "text": s.text,
+                      "confidence": s.confidence, "language": s.language,
+                      "chunkSequenceNo": chunks[s.chunk_id].sequence_no if s.chunk_id in chunks else -1,
+                      "speakerId": s.speaker_id} for s in segs],
+        "gaps": [{"source": g.source, "startMs": g.start_ms, "endMs": g.end_ms} for g in gaps],
+    }
+
+
+@router.get("/meetings/{meeting_id}/segments")
+async def segments(meeting_id: str, request: Request, includeRejected: bool = False) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        segs = repo.list_segments(conn, meeting_id)
+    if not includeRejected:
+        segs = [s for s in segs if s.merged_version is not None]
+    return {"meetingId": meeting_id, "segments": [s.model_dump() for s in segs]}
+
+
+@router.get("/meetings/{meeting_id}/summary")
+async def summary(meeting_id: str, request: Request, version: int | None = None) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        s = repo.latest_summary(conn, meeting_id, version)
+    if s is None:
+        return JSONResponse(error_body("NOT_FOUND", "summary not found"), status_code=404)
+    return {"meetingId": meeting_id, "version": s.version, "summary": json.loads(s.result_json),
+            "validation": json.loads(s.validation_json)}
+
+
+@router.post("/meetings/{meeting_id}/summary/regenerate", status_code=202)
+async def regenerate(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None or m.transcript_version == 0:
+            return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
+        pipeline.request_regenerate_summary(conn, meeting_id)
+        jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
+    return {"jobId": jobs[0].id if jobs else None}
+
+
+@router.post("/meetings/{meeting_id}/transcript/rerun", status_code=202)
+async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        if m.status not in POST_FINALIZE_STATUSES:
+            # 確定前（録音中）に通すと会議が transcribing に進み、以後の Chunk の PUT が「確定済み」の 409 になる
+            return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
+        if req.sttModel is not None and req.sttModel not in ctx.models.installed_stt:
+            # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（前の版のまま transcript が進まない）
+            return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
+        n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
+    return {"jobsCreated": n}
+
+
+@router.get("/meetings/{meeting_id}/notes")
+async def get_notes(meeting_id: str, request: Request) -> Any:
+    ctx = get_ctx(request)
+    with ctx.db.read() as conn:
+        n = repo.get_notes(conn, meeting_id)
+    if n is None:
+        return {"meetingId": meeting_id, "blocknoteJson": None, "revision": 0, "lastAppliedSummaryVersion": None}
+    return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
+            "lastAppliedSummaryVersion": n.last_applied_summary_version}
+
+
+@router.put("/meetings/{meeting_id}/notes")
+async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
+                    if_match: str | None = Header(default=None)) -> Any:
+    ctx = get_ctx(request)
+    expected = int(if_match) if if_match and if_match.isdigit() else None
+    async with ctx.db.write() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), expected, req.lastAppliedSummaryVersion)
+    if n is None:
+        return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
+    return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
+            "lastAppliedSummaryVersion": n.last_applied_summary_version}
+
+
+@router.post("/meetings/{meeting_id}/chunks/{source}/{sequence_no}/transcribe", status_code=202)
+async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int, request: Request) -> Any:
+    """has_voice=0 の Chunk を手動で STT（基本設計 §13.2）。"""
+    ctx = get_ctx(request)
+    async with ctx.db.write() as conn:
+        m = repo.get_meeting(conn, meeting_id)
+        c = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
+        if m is None or c is None:
+            return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
+        if m.status not in MERGED_STATUSES:
+            # merge の前（録音中・transcribing）は受けない。実行待ちの merge が、この Chunk の STT より先に走りうる
+            return JSONResponse(error_body("VALIDATION", "transcript is not ready"), status_code=422)
+        if c.stt_status != "skipped":
+            # 対象は VAD が無音と判定した Chunk だけ。それ以外は transcribe ジョブが既にあり（一意制約）、
+            # ジョブを作れないまま queued にすると、終端にならない Chunk が残って merge が永久に止まる
+            return JSONResponse(error_body("VALIDATION", "chunk is not a skipped chunk"), status_code=422)
+        job_id = repo.insert_job(conn, meeting_id, "transcribe_chunk", chunk_id=c.id)
+        if job_id is None:
+            return JSONResponse(error_body("VALIDATION", "chunk already has a transcribe job"), status_code=422)
+        repo.update_chunk(conn, c.id, stt_status="queued", has_voice=True)
+        # 完了済みの merge ジョブを消す。この Chunk の STT が終わると ensure_merge_job が作り直し、transcript の版が上がる。
+        # 要約は自動では作り直さない（会議は transcribed に戻る。利用者が再生成を選ぶ）
+        repo.delete_finished_job(conn, meeting_id, "merge_transcript")
+        repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
+    return {"jobId": job_id}
+
+
+@router.put("/settings")
+async def put_settings(req: SettingsPutRequest, request: Request) -> Any:
+    ctx = get_ctx(request)
+    values = {k: v for k, v in {"language": req.language, "stt_model": req.sttModel, "llm_model": req.llmModel,
+                                "vad_sampling_ratio": req.vadSamplingRatio}.items() if v is not None}
+    error = clean_settings(values)      # 検査に通らなければ 1 つも保存しない
+    if error is not None:
+        return JSONResponse(error_body("VALIDATION", error), status_code=422)
+    async with ctx.db.write() as conn:
+        for k, v in values.items():
+            repo.put_setting(conn, k, v)
+    ctx.settings = ctx.settings.with_overrides(values)
+    # モデルの指定を変えたら選定をやり直す（やり直さないと再起動するまで前のモデルで走る）
+    if "stt_model" in values:
+        refresh_stt(ctx)
+    if "llm_model" in values:
+        await refresh_llm(ctx)
+    return {"updated": sorted(values)}

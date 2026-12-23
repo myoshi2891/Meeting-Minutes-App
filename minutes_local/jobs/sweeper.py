@@ -1,0 +1,112 @@
+# minutes_local/jobs/sweeper.py
+"""lease 期限切れジョブの回収。起動時と 30 秒ごと。基本設計 §9.3。起動時には確定済みで止まった会議も回収する。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+from ..db import repo
+from ..db.connection import Database, now_ms
+from ..db.models import AudioChunk, Job, Meeting
+from . import pipeline
+from .events import EventBroker
+
+log = logging.getLogger(__name__)
+
+SWEEP_INTERVAL_S = 30.0
+
+
+async def resume_finalized(db: Database, data_dir: Path) -> int:
+    """status が finalized のまま止まった会議に vad_chunk を作り、パイプラインを始める。起動時に 1 回呼ぶ。戻り値は始めた会議数。
+
+    Phase 2 の finalize は finalized への遷移と on_finalized（transcribing への遷移）を 1 トランザクションで行うので、
+    finalized が残るのは Phase 1 のサーバーで確定した会議（移行した DB）と、Phase 3 の doctor --rebuild が復元した会議だけ。
+    finalize の再送は確定済みの会議にジョブを作らない（冪等）ので、ここで拾わないと処理されないまま残る。
+    on_finalized は transcribing に進めるので 2 回目の起動では拾わない。insert_job は既存ジョブを作り直さない（冪等）。
+    始める前に finalize と同じ規則（source ごとの連番の連続、pipeline.chunk_file_intact）で登録済みファイルを照合する。
+    欠損・破損があれば始めず finalized のまま残す（失敗する vad ジョブで止めない。ファイルを直せば次の起動で拾う）。
+    sha256 の計算は書き込みロックの外で行い、ロック下では状態だけ確かめ直す。
+    """
+    with db.read() as conn:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM meetings WHERE status = 'finalized' ORDER BY id").fetchall()]
+        chunks_of = {meeting_id: repo.list_chunks(conn, meeting_id) for meeting_id in ids}
+    intact = [meeting_id for meeting_id in ids if _chunks_intact(data_dir, chunks_of[meeting_id])]
+    resumed = 0
+    async with db.write() as conn:
+        for meeting_id in intact:
+            current = repo.get_meeting(conn, meeting_id)
+            if current is None or current.status != "finalized":
+                continue
+            pipeline.on_finalized(conn, meeting_id)
+            resumed += 1
+        if len(intact) < len(ids):
+            repo.record_metric(conn, "resume_finalized_skipped", len(ids) - len(intact))
+    return resumed
+
+
+def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
+    for source in ("mic", "system"):
+        seqs = sorted(c.sequence_no for c in chunks if c.source == source)
+        if seqs != list(range(len(seqs))):
+            return False
+    return all(pipeline.chunk_file_intact(data_dir, c) for c in chunks)
+
+
+async def sweep_once(db: Database, events: EventBroker) -> int:
+    """lease が切れたジョブを回収する。戻り値は回収した件数（pending に戻した数 + 回数切れで failed にした数）。"""
+    async with db.write() as conn:
+        now = now_ms()
+        # 要約は、合成に使った版（handle_summary が控える）から transcript が進んでいれば古い版に対する試行なので、回数切れでも
+        # failed にせず、同じ行を pending に戻す（requeue_job。試行回数は戻す。§12.7。Runner._on_failure の版の比較と同じ）。
+        # failed にすると会議も failed になり、新しい版の要約は利用者が再試行するまで作られない。lease を外す前（下の 2 つより先）に
+        # 戻す（requeue_job は lease の所有者と attempts で行を選ぶ）。版が同じなら下の規則どおり回数を数える
+        stale: list[Job] = []
+        for job in repo.list_expired_stale_summaries(conn, now):
+            if repo.requeue_job(conn, job.id, job.lease_owner or "", job.attempts):
+                requeued_job = repo.get_job(conn, job.id)
+                if requeued_job is not None:
+                    stale.append(requeued_job)
+        # 回数を使い切ったものは pending に戻さず failed にする（落ち続けるジョブを永久に実行しない。§8 fail_exhausted_expired）
+        exhausted = repo.fail_exhausted_expired(conn, now)
+        followups: list[Job] = []   # on_job_failed が作ったジョブ（Phase 3 の分離の失敗で作る merge）。行はトランザクションの中で読む
+        for job in exhausted:
+            followup_id = pipeline.on_job_failed(conn, job)
+            followup = repo.get_job(conn, followup_id) if followup_id is not None else None
+            if followup is not None:
+                followups.append(followup)
+        requeued = stale + repo.sweep_expired(conn, now)
+        if requeued or exhausted:
+            repo.record_metric(conn, "lease_expired", len(requeued) + len(exhausted))
+        if exhausted:
+            repo.record_metric(conn, "lease_expired_exhausted", len(exhausted))
+        # 流す内容はトランザクションの中で確定させる。コミット後に読み直すと、読み取りの失敗でイベントが失われ、
+        # 次の周は回収済みのジョブを選ばないので二度と流れない。ジョブは RETURNING の行（on_job_failed は回収したジョブの行を変えない）と、
+        # on_job_failed が作ったジョブ（流さないと lease されるまで pending の行がイベントに出ない）
+        jobs = exhausted + requeued + followups
+        meetings = {j.meeting_id: repo.get_meeting(conn, j.meeting_id) for j in jobs}
+    # 配信はコミットの後。トランザクションの中で流すと、受け取ったブラウザの GET /jobs が回収前の状態を読む
+    _publish(events, jobs, meetings)
+    return len(requeued) + len(exhausted)
+
+
+def _publish(events: EventBroker, jobs: list[Job], meetings: dict[str, Meeting | None]) -> None:
+    """回収したジョブと会議の状態を、Runner._job_events と同じ形で流す。会議の状態は会議ごとに 1 回。"""
+    for job in jobs:
+        events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
+    for meeting_id, meeting in meetings.items():
+        if meeting is not None:
+            events.publish(meeting_id, {"type": "meeting_status", "status": meeting.status})
+
+
+async def run_forever(db: Database, events: EventBroker, stop: asyncio.Event, interval_s: float = SWEEP_INTERVAL_S) -> None:
+    while not stop.is_set():
+        try:
+            await sweep_once(db, events)
+        except Exception:  # noqa: BLE001
+            # 1 回の失敗（DB のロックなど）でループを終わらせない。終わると、落ちたワーカーの lease が回収されなくなる
+            log.exception("sweeper iteration failed; retrying")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_s)
+        except asyncio.TimeoutError:
+            pass

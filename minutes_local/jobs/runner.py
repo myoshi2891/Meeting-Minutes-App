@@ -1,0 +1,262 @@
+# minutes_local/jobs/runner.py
+"""lease 取得 → ハンドラ実行 → 完了/retry/failed の記録。基本設計 §9.1〜§9.4。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from ..db import repo
+from ..db.connection import now_ms
+from ..db.models import Job
+from . import pipeline
+from .context import AppContext
+from .retry import JobError, decide, normalize_exception
+
+log = logging.getLogger(__name__)
+
+Handler = Callable[[AppContext, Job], Awaitable[str | None]]
+"""ハンドラは成功時に None（または使用モデル名）を返し、失敗時に JobError を送出する。"""
+
+JobEvent = tuple[str, dict[str, Any]]
+"""流すイベント（会議 ID, イベント）。書き込みトランザクションの中で組み立て、コミットの後に流す（JobRunner._job_events）。"""
+
+HEARTBEAT_INTERVAL_S = 60.0
+LEASE_MS = 300_000
+
+
+class JobRunner:
+    def __init__(self, ctx: AppContext, handlers: dict[str, Handler], worker_index: int = 0) -> None:
+        self.ctx = ctx
+        self.handlers = handlers
+        self.owner = f"{os.getpid()}:{worker_index}"
+        self._stop = asyncio.Event()
+
+    # ---- 排他規則（基本設計 §5.2） ----
+
+    def allowed_types(self) -> list[str]:
+        types = ["vad_chunk", "transcribe_chunk", "merge_transcript"]
+        with self.ctx.db.read() as conn:
+            stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"])
+        if stt_running == 0 or self.ctx.models.allow_concurrent_stt_and_llm:
+            types.append("synthesize_minutes")
+        return types
+
+    # ---- 1 件実行 ----
+
+    async def run_once(self) -> bool:
+        """1 件 lease して実行する。実行したら True、対象なしなら False。"""
+        now = now_ms()
+        async with self.ctx.db.write() as conn:
+            job = repo.lease_job(conn, self.owner, self.allowed_types(), now, LEASE_MS)
+        if job is None:
+            return False
+        await self._execute(job)
+        return True
+
+    async def run_until_idle(self, max_jobs: int = 10_000) -> int:
+        """テストと finalize 直後の同期実行用。対象がなくなるまで回す。"""
+        n = 0
+        while n < max_jobs and await self.run_once():
+            n += 1
+        return n
+
+    async def run_forever(self, idle_sleep_s: float = 1.0) -> None:
+        while not self._stop.is_set():
+            try:
+                ran = await self.run_once()
+            except Exception:  # noqa: BLE001
+                # ハンドラの例外は _execute が JobError にして記録する。ここへ来るのは lease や結果の記録そのものの失敗
+                # （DB のロック・ディスク満杯）。ループを終わらせると、サーバーは Chunk を受け取り続けるのに以後のジョブが
+                # 1 件も動かない。lease したままのジョブは Sweeper が期限切れで回収する
+                log.exception("job runner iteration failed; retrying")
+                ran = False
+            if not ran:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=idle_sleep_s)
+                except asyncio.TimeoutError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ---- 内部 ----
+
+    async def _execute(self, job: Job) -> None:
+        handler = self.handlers.get(job.job_type)
+        if handler is None:
+            async with self.ctx.db.write() as conn:
+                repo.finish_job(conn, job.id, self.owner, job.attempts, "failed", error_class="INTERNAL",
+                                last_error=f"no handler for {job.job_type}")
+            return
+
+        async with self.ctx.db.write() as conn:
+            if not repo.mark_processing(conn, job.id, self.owner, job.model_name):
+                return  # Sweeper に回収済み
+            if job.job_type == "synthesize_minutes":
+                pipeline.on_summary_started(conn, job.meeting_id)
+            # 流す行はこのトランザクションの中で読んで確定する（_job_events）。コミットの後に読み直すと、その読み取りの失敗で
+            # ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う
+            processing_events = self._job_events(conn, job.id)
+        self._publish(processing_events)
+
+        hb = asyncio.create_task(self._heartbeat(job.id))
+        started = time.monotonic()
+        try:
+            model_used = await handler(self.ctx, job)
+        except BaseException as exc:  # noqa: BLE001 - JobError に正規化して記録する
+            hb.cancel()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            await self._on_failure(job, normalize_exception(exc), int((time.monotonic() - started) * 1000))
+            return
+        hb.cancel()
+        duration = int((time.monotonic() - started) * 1000)
+        removed: Job | None = None   # 下で消した完了済みの行の控え（消した後は読み直せない）
+        followup: str | None = None  # この完了処理で作った・作り直したジョブの id
+        try:
+            async with self.ctx.db.write() as conn:
+                ok = repo.finish_job(conn, job.id, self.owner, job.attempts, "completed", duration_ms=duration)
+                if ok and model_used is not None:
+                    conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (model_used, job.id))
+                if ok and job.job_type in ("vad_chunk", "transcribe_chunk"):
+                    # 自分自身が processing のままではハンドラ内の ensure_merge_job が成立しないため、完了確定後に再判定する。
+                    # 作った merge は下で流す（流さないと lease されるまで pending の行がイベントに出ない）
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+                if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
+                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
+                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
+                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
+                    removed = repo.get_job(conn, job.id)
+                    repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
+                    followup = pipeline.ensure_merge_job(conn, job.meeting_id)
+                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する（_job_events）
+                events = self._job_events(conn, job.id, removed=removed)
+                if followup is not None:
+                    events += self._job_events(conn, followup)
+        except Exception:
+            # 要約は handle_summary が結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が summarizing のまま止まる）。
+            # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
+            # 失敗は隠さず、そのまま送出する
+            if job.job_type == "synthesize_minutes":
+                try:
+                    self._publish_job(job.id)
+                except Exception:  # noqa: BLE001  元の失敗を配信の失敗で置き換えない
+                    log.exception("publishing the committed summary job failed")
+            raise
+        # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
+        self._publish(events)
+
+    async def _on_failure(self, job: Job, err: JobError, duration_ms: int) -> None:
+        now = now_ms()
+        d = decide(err, job.attempts, job.max_attempts, now)
+        followup: str | None = None  # 失敗の後続処理で作ったジョブの id（入れ替え待ちの撮り直しを公開する merge）
+        removed: Job | None = None   # 後続処理が消した failed の行の控え（消した後は読み直せない）
+        async with self.ctx.db.write() as conn:
+            # 要約の失敗は、合成に使った版（handle_summary が付ける）と今の版を、この記録と同じトランザクションで比べる。
+            # 進んでいれば古い版に対する失敗なので記録せず、同じ行を pending に戻す（requeue_job。試行回数は戻す。§12.7）。
+            # lease を失っていれば requeue_job も finish_job も 0 行で、何も書かない
+            requeued = self._input_advanced(conn, job, err) and repo.requeue_job(conn, job.id, self.owner, job.attempts)
+            if not requeued:
+                ok = repo.finish_job(conn, job.id, self.owner, job.attempts, d.next_status, error_class=err.error_class,
+                                     last_error=err.message[:2000], next_run_at=d.next_run_at, duration_ms=duration_ms)
+                if not ok:
+                    return  # 旧ワーカーの報告は無視（基本設計 §9.3）
+                if not d.consume_attempt:
+                    conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
+                if err.error_class == "OOM" and job.job_type == "transcribe_chunk":
+                    self._downgrade_stt(conn, job.meeting_id, job.model_name)
+                if d.next_status == "failed":
+                    # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
+                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
+                    failed_row = repo.get_job(conn, job.id)
+                    followup = pipeline.on_job_failed(conn, job)
+                    if repo.get_job(conn, job.id) is None:
+                        removed = failed_row
+                elif job.job_type == "synthesize_minutes":
+                    # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
+                    pipeline.on_summary_deferred(conn, job.meeting_id)
+                repo.record_metric(conn, f"job_error_{err.error_class.lower()}", 1, meeting_id=job.meeting_id)
+            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する（_job_events）
+            events = self._job_events(conn, job.id, removed=removed)
+            if followup is not None:
+                events += self._job_events(conn, followup)
+        # 完了時と同じく、どちらもコミットの後に流す
+        self._publish(events)
+
+    @staticmethod
+    def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
+        """ハンドラが失敗に付けた入力の transcript の版（handle_summary）が、今の会議の版と違うか。付いていなければ False。"""
+        if err.input_transcript_version is None:
+            return False
+        current = repo.get_meeting(conn, job.meeting_id)
+        return current is not None and current.transcript_version != err.input_transcript_version
+
+    def _downgrade_stt(self, conn, meeting_id: str, ran_with: str | None) -> None:  # type: ignore[no-untyped-def]
+        """会議単位でモデルを 1 段落とす（基本設計 §7.3）。ran_with は失敗したジョブが使ったモデル（lease 時点の model_name）。
+
+        落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
+        2 件目は既に落とした後なので何もしない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
+        落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
+        """
+        from ..hw.tiers import downgrade_stt
+        m = repo.get_meeting(conn, meeting_id)
+        current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
+        if current is None:
+            return
+        if ran_with is not None and ran_with != current:
+            return
+        nxt = downgrade_stt(current)
+        while nxt is not None and nxt not in self.ctx.models.installed_stt:
+            nxt = downgrade_stt(nxt)
+        if nxt is None:
+            return
+        repo.update_meeting(conn, meeting_id, stt_model_used=nxt)
+        conn.execute(
+            "UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')",
+            (nxt, meeting_id),
+        )
+        repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
+
+    async def _heartbeat(self, job_id: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+                async with self.ctx.db.write() as conn:
+                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+        except asyncio.CancelledError:
+            return
+
+    @staticmethod
+    def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
+        """流す job と meeting_status を、書き込みトランザクションの接続で読んで組み立てる（流すのはコミットの後に _publish で）。
+
+        コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。読み直しが失敗すると、開始ではハンドラもハートビートも
+        始まらずに lease 切れまで止まり（試行を 1 回失う）、完了・失敗ではイベントが二度と流れない（画面は processing のまま）。
+        removed はこのトランザクションで消した行の控え（消した行は読み直せないので控えを流す）。
+        """
+        job = removed if removed is not None else repo.get_job(conn, job_id)
+        if job is None:
+            return []
+        events: list[JobEvent] = [(job.meeting_id, {"type": "job", "job": job.model_dump()})]
+        meeting = repo.get_meeting(conn, job.meeting_id)
+        if meeting is not None:
+            events.append((job.meeting_id, {"type": "meeting_status", "status": meeting.status}))
+        return events
+
+    def _publish(self, events: list[JobEvent]) -> None:
+        """_job_events で確定したイベントを流す。DB を読まない。"""
+        for meeting_id, event in events:
+            self.ctx.events.publish(meeting_id, event)
+
+    def _publish_job(self, job_id: str) -> None:
+        """コミットの後に読み直して流す。要約のコミット後に完了の記録が失敗した経路（_execute）だけが使う。
+        その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
+        with self.ctx.db.read() as conn:
+            events = self._job_events(conn, job_id)
+        self._publish(events)

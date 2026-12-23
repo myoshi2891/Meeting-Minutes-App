@@ -1,0 +1,147 @@
+# minutes_local/storage/models_dir.py
+"""モデルファイルの配置確認と、明示操作によるダウンロード（Zero External Data Egress の唯一の例外）。"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+# faster-whisper の CTranslate2 モデル配布元（Systran/faster-whisper-*）と、そのリダイレクト先。
+# 2026-11-13 に確認：huggingface.co の resolve/main/model.bin は us.aws.cdn.hf.co へ 302 する。cdn-lfs* は以前の配布先。
+# 配布元が CDN を変えると、取得は「許可外のホスト」として失敗する（黙って通さない）。そのときはここに足す（基本設計 §28）。
+DOWNLOAD_ALLOWLIST: frozenset[str] = frozenset({
+    "huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co",
+})
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class DisallowedHostError(RuntimeError):
+    pass
+
+
+def whisper_model_dir(models_dir: Path, name: str) -> Path:
+    return models_dir / "whisper" / name
+
+
+def whisper_files(name: str) -> tuple[str, ...]:
+    """モデルごとの取得ファイル（2026-11-13 に配布元のファイル一覧で確認）。model.bin は必ず最後。
+
+    large-v3 だけ語彙が vocabulary.json で、preprocessor_config.json（メル 128 本）を持つ。これがないと
+    faster-whisper は 80 本の既定値で特徴量を作り、モデルと合わない。
+    配置済みの判定は model.bin の有無（installed_whisper_models）なので、model.bin を最後に取れば、
+    途中で失敗したモデルが配置済みに見えることがない。
+    """
+    if name == "large-v3":
+        return ("config.json", "tokenizer.json", "vocabulary.json", "preprocessor_config.json", "model.bin")
+    return ("config.json", "tokenizer.json", "vocabulary.txt", "model.bin")
+
+
+def installed_whisper_models(models_dir: Path) -> set[str]:
+    """model.bin が存在するモデルを配置済みとみなす。"""
+    found: set[str] = set()
+    for name in WHISPER_MODELS:
+        if (whisper_model_dir(models_dir, name) / "model.bin").exists():
+            found.add(name)
+    return found
+
+
+def silero_model_path(models_dir: Path) -> Path | None:
+    p = models_dir / "vad" / "silero_vad.onnx"
+    return p if p.exists() else None
+
+
+def assert_allowed_host(url: str) -> None:
+    """https かつ allowlist のホストだけを通す。"""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or host not in DOWNLOAD_ALLOWLIST:
+        raise DisallowedHostError(f"download url not allowed: {parsed.scheme}://{host}")
+
+
+def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
+                  progress: Callable[[int, int | None], None] | None = None) -> Path:
+    """allowlist 検査 → .part にストリーム書き込み → rename。会議データは一切送らない（ヘッダも本文も付けない）。
+
+    リダイレクトは httpx に任せず 1 段ずつたどり、**要求を出す前に**行き先を allowlist で確かめる。
+    任せると、許可外のホストへ要求を出した後でしか行き先を検査できない（外向き通信の例外を allowlist の外へ広げる）。
+    失敗したら .part を消す。
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    own_client = client is None
+    c = client or httpx.Client(timeout=60.0)
+    try:
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            assert_allowed_host(current)
+            with c.stream("GET", current, follow_redirects=False) as r:
+                if r.status_code in REDIRECT_STATUSES:
+                    location = r.headers.get("location")
+                    if not location:
+                        raise RuntimeError(f"redirect without Location from {urlparse(current).hostname}")
+                    current = urljoin(current, location)
+                    continue
+                r.raise_for_status()
+                total = int(r.headers.get("content-length", "0")) or None
+                done = 0
+                with part.open("wb") as f:
+                    for block in r.iter_bytes(1024 * 1024):
+                        f.write(block)
+                        done += len(block)
+                        if progress is not None:
+                            progress(done, total)
+            part.replace(dest)
+            return dest
+        raise RuntimeError(f"too many redirects (> {MAX_REDIRECTS})")
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        if own_client:
+            c.close()
+
+
+@dataclass
+class DownloadState:
+    name: str
+    status: str                 # "running" | "completed" | "failed"
+    error: str | None = None
+
+
+class ModelDownloads:
+    """明示操作で始めたモデル取得の状態（AppContext.downloads）。GET /v1/models が返す。
+
+    SSE は会議単位の購読しかなく、取得の結果を届ける先がない。状態として持ち、設定画面が GET /v1/models を
+    取り直して見る。タスクの参照もここで持つ（asyncio は実行中のタスクを弱参照でしか持たず、参照がないと途中で消えうる）。
+    """
+
+    def __init__(self) -> None:
+        self._states: dict[str, DownloadState] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def is_running(self, name: str) -> bool:
+        return name in self._tasks
+
+    def start(self, name: str, work: Coroutine[Any, Any, None]) -> None:
+        """work は自分で finish() を呼んで終わること（例外を外へ出さない）。"""
+        self._states[name] = DownloadState(name, "running")
+        task = asyncio.create_task(work)
+        self._tasks[name] = task
+        task.add_done_callback(lambda _t: self._tasks.pop(name, None))
+
+    def finish(self, name: str, error: str | None) -> None:
+        self._states[name] = DownloadState(name, "failed" if error is not None else "completed", error)
+
+    def view(self) -> list[dict[str, Any]]:
+        return [{"name": s.name, "status": s.status, "error": s.error} for _, s in sorted(self._states.items())]
+
+    async def wait(self) -> None:
+        """進行中の取得がすべて終わるまで待つ（テスト・終了処理用）。"""
+        await asyncio.gather(*list(self._tasks.values()))
