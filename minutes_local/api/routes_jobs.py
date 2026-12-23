@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from ..db import repo
 from ..jobs import pipeline
-from .common import error_body, get_ctx
+from .common import POST_FINALIZE_STATUSES, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
 
@@ -56,8 +56,13 @@ async def retry(job_id: str, request: Request) -> Any:
 async def exclude_failed(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
-        if repo.get_meeting(conn, meeting_id) is None:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
             # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        if m.status not in POST_FINALIZE_STATUSES:
+            # 確定前（録音中）に通すと、Chunk がまだ 1 件も無い会議に merge が作られて transcribed に進み、以後の Chunk の PUT が
+            # 「確定済み」の 409 になる。0 件で確定した会議の merge は on_finalized が作る
+            return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         n = pipeline.exclude_failed(conn, meeting_id)
     return {"meetingId": meeting_id, "excluded": n}

@@ -16,7 +16,8 @@ class Candidate:
     chunk_id: str
     start_ms: int
     end_ms: int
-    norm: str
+    norm: str                   # normalize の結果（空白なし）。包含の判定と日本語の類似度に使う
+    words: tuple[str, ...]      # normalize_words の結果。英語の類似度に使う（norm には語の境目が残っていない）
     confidence: float
 
 
@@ -32,19 +33,19 @@ def levenshtein(a: list[str] | str, b: list[str] | str) -> int:
     return prev[-1]
 
 
-def similarity(norm_a: str, norm_b: str) -> float:
-    """基本設計 §11.3。正規化後が空なら 0.0（＝別発話扱い）を返す。
+def similarity(a: Candidate, b: Candidate) -> float:
+    """基本設計 §11.3。日本語は文字単位、英語は単語単位。正規化後が空なら 0.0（＝別発話扱い）を返す。
 
     空同士を 1.0（完全一致）にすると、記号やフィラーだけの発話が必ず重複判定され、
     片方が削除される。取りこぼしより二重残しを選ぶ方針（§11.3）にも反する。
     ここで 0.0 を返すことで max(len_a, len_b) == 0 での除算も起きない。
     """
-    if not norm_a or not norm_b:
+    if not a.norm or not b.norm:
         return 0.0
-    if is_mostly_latin(norm_a) and is_mostly_latin(norm_b):
-        ua, ub = norm_a.split(), norm_b.split()
+    if is_mostly_latin(a.norm) and is_mostly_latin(b.norm):
+        ua, ub = list(a.words), list(b.words)
     else:
-        ua, ub = list(norm_a), list(norm_b)
+        ua, ub = list(a.norm), list(b.norm)
     denom = max(len(ua), len(ub))
     if denom == 0:
         return 0.0
@@ -81,7 +82,7 @@ def decide_pair(a: Candidate, b: Candidate, *, overlap_ratio: float, text_simila
         return "keep_b"   # 部分重複：長い方を残す
     if c == "b_in_a":
         return "keep_a"
-    if similarity(a.norm, b.norm) < text_similarity:
+    if similarity(a, b) < text_similarity:
         return "keep_both"  # 別発話とみなす（取りこぼしより二重残しを選ぶ）
     if b.confidence > a.confidence:
         return "keep_b"

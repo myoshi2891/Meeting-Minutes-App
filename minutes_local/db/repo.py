@@ -548,20 +548,20 @@ def get_notes(conn: sqlite3.Connection, meeting_id: str) -> Notes | None:
     return _row(Notes, conn.execute("SELECT * FROM meeting_notes WHERE meeting_id = ?", (meeting_id,)).fetchone())
 
 
-def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int | None,
+def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int,
               last_applied_summary_version: int | None) -> Notes | None:
-    """楽観ロック。expected_revision が現在値と一致しなければ None（呼び出し側が 409）。"""
+    """楽観ロック。expected_revision が現在値（まだ無ければ 0）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。"""
     current = get_notes(conn, meeting_id)
     t = now_ms()
     if current is None:
-        if expected_revision not in (None, 0):
+        if expected_revision != 0:
             return None
         conn.execute(
             "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,1,?,?)",
             (meeting_id, blocknote_json, last_applied_summary_version, t),
         )
         return get_notes(conn, meeting_id)
-    if expected_revision is not None and expected_revision != current.revision:
+    if expected_revision != current.revision:
         return None
     conn.execute(
         "UPDATE meeting_notes SET blocknote_json = ?, revision = revision + 1, last_applied_summary_version = COALESCE(?, last_applied_summary_version), updated_at = ? WHERE meeting_id = ?",

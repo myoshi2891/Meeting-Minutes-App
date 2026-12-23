@@ -9,7 +9,7 @@ from ..config import Thresholds
 from ..db import repo
 from ..db.models import Segment
 from .dedupe import Candidate, decide_pair
-from .normalize import normalize
+from .normalize import normalize, normalize_words, segment_refs
 
 
 @dataclass(frozen=True)
@@ -21,7 +21,7 @@ class MergeReport:
 
 def _candidates(segments: list[Segment]) -> list[Candidate]:
     return [
-        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), s.confidence or 0.0)
+        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0)
         for s in segments
     ]
 
@@ -105,11 +105,12 @@ def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tup
     return lines, gaps
 
 
-def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap], id_len: int = 8) -> str:
+def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap]) -> str:
     """基本設計 §11.5 の行形式。gap は失敗区間として明示する（v4.0 §98）。"""
+    refs = segment_refs(ln.segment_id for ln in lines)
     rows: list[tuple[int, str]] = []
     for ln in lines:
-        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}] [seg:{ln.segment_id[:id_len]}] {ln.text}"))
+        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}] [seg:{refs[ln.segment_id]}] {ln.text}"))
     for g in gaps:
         rows.append((g.start_ms, f"[{_mmss(g.start_ms)}] [{g.source}] [seg:—] （この区間は文字起こしに失敗しました）"))
     rows.sort(key=lambda r: r[0])

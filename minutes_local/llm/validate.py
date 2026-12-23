@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..jobs.retry import BusinessValidationError, SchemaValidationError
-from ..merge.normalize import normalize
+from ..merge.normalize import normalize, segment_refs
 from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionReason, SummaryActionItem, SummaryDecision, SummaryTopic
 
 # 期限らしい表現（日本語・英語）。網羅性は基本設計 §28 の持ち越し事項。
@@ -27,6 +27,7 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 年まで切り出さないと「26/11」に縮み、「26/11/21」と同じ表現になる）。年が後ろの「11/20/2026」も年まで切り出す。スラッシュの日付は
 # 後ろに数字が続く位置で止めない（止めると「11/20/2026」が「11/20/20」に縮み、「11/20/2027」と同じ表現になる）。元号の付いた年（「令和8年」「令和元年」）は
 # 元号まで含める。数字の年だけを切り出すと、令和 8 年と平成 8 年の同じ月日が同じ表現になる（「元年」は数字でないので、月日だけになる）。
+# 年と月日の間には「の」を挟んでよい（「2026年の11月20日」「令和8年の11月20日」）。挟めないと月日だけに縮み、年の違う同じ月日を裏付けてしまう。
 # 相対の年（「再来年」「来年」「今年」「去年」。「の」は挟んでよい）も月日と 1 つの表現にする。月日だけを切り出すと、quote の
 # 「再来年11月20日」が deadline の「来年11月20日」を裏付けてしまう。「再来年」は「来年」より前に置く（「再来月」と同じ理由）。
 # 年の無い月日の deadline は、年の付いた quote では裏付けない（どの年かを deadline から言えない。組にした表現と同じ扱い）。
@@ -89,7 +90,7 @@ _SLASH_DATE_END = r"(?:(?!\d)|(?=" + _TIME_EN + "|" + _TIME + "))"
 # 週末、相対の日、月日の付かない相対の年。
 # _DEADLINE_HINTS と _ATTACHED_TIME_EN で共有する
 _DATE = (
-    r"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|(?:再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
+    r"(?:(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
     r"(?:\d{4}|\d{2})/\d{1,2}/\d{1,2}" + _SLASH_DATE_END + r"|\d{1,2}/\d{1,2}/\d{4}" + _SLASH_DATE_END +
     r"|\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})"
 )
@@ -210,11 +211,10 @@ def parse_draft(content: str) -> MeetingSummaryDraft:
 
 
 class SegmentIndex:
-    """短縮 ID（先頭 8 桁）→ 完全 ID と正規化テキスト。衝突時は 12 桁に伸ばす（基本設計 §11.5）。"""
+    """transcript の行に出した短縮 ID（segment_refs。衝突時は長くする。基本設計 §11.5）→ 完全 ID と正規化テキスト。"""
 
-    def __init__(self, segments: dict[str, str], id_len: int = 8) -> None:
-        self.id_len = id_len
-        self.full_by_short: dict[str, str] = {}
+    def __init__(self, segments: dict[str, str]) -> None:
+        self.full_by_short = {short: full for full, short in segment_refs(segments).items()}
         self.norm_by_full: dict[str, str] = {}
         # evidenceSpan は「セグメント本文の文字位置」なので、正規化後ではなく
         # 生テキストに対して照合する必要がある（normalize は句読点を落とし長さを変える）
@@ -222,18 +222,15 @@ class SegmentIndex:
         for full, text in segments.items():
             self.raw_by_full[full] = text
             self.norm_by_full[full] = normalize(text)
-            short = full[:id_len]
-            if short in self.full_by_short and self.full_by_short[short] != full:
-                self.full_by_short[full[:12]] = full
-                other = self.full_by_short.pop(short)
-                self.full_by_short[other[:12]] = other
-            else:
-                self.full_by_short[short] = full
 
     def resolve(self, ref: str) -> str | None:
+        """完全 ID か、行に出した短縮 ID とちょうど一致するときだけ解決する。
+
+        長い ID を切り詰めて短縮 ID と比べない。LLM が作った実在しない ID が、先頭の同じ別の行の引用になる。
+        """
         if ref in self.norm_by_full:
             return ref
-        return self.full_by_short.get(ref) or self.full_by_short.get(ref[:12]) or self.full_by_short.get(ref[:self.id_len])
+        return self.full_by_short.get(ref)
 
     def text_of(self, ids: list[str]) -> str:
         return " ".join(self.norm_by_full.get(i, "") for i in ids)
@@ -452,7 +449,7 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
     """
     unresolved: list[str] = []
     rejected: list[RejectedItem] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()      # 採用した項目だけを入れる。落ちた項目を入れると、同じ内容の後の正しい項目まで重複として落ちる
 
     topics: list[SummaryTopic] = []
     for t in draft.topics:
@@ -460,10 +457,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("topic", normalize(t.title))
         if key in seen:
             reasons.append("DUPLICATE")
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="topic", item=t.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             topics.append(SummaryTopic(title=t.title, description=t.description, sourceSegmentIds=ids))
 
     decisions: list[SummaryDecision] = []
@@ -476,10 +473,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("decision", normalize(d.text))
         if key in seen:
             reasons.append("DUPLICATE")
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="decision", item=d.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             decisions.append(SummaryDecision(text=d.text, sourceSegmentIds=ids, quote=d.quote,
                                              evidenceSpan=_resolved_span(d.evidenceSpan, index)))
 
@@ -502,10 +499,10 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         key = ("action", normalize(a.task))
         if key in seen:
             reasons.append("DUPLICATE")                             # 段 6
-        seen.add(key)
         if reasons:
             rejected.append(RejectedItem(kind="actionItem", item=a.model_dump(), reasons=reasons))
         else:
+            seen.add(key)
             actions.append(SummaryActionItem(task=a.task, assignee=a.assignee, deadline=a.deadline, sourceSegmentIds=ids,
                                              quote=a.quote, evidenceSpan=_resolved_span(a.evidenceSpan, index)))
 

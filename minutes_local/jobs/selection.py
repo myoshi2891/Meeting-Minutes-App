@@ -14,6 +14,11 @@ def _select_stt(settings: Settings, hw: Hardware, tier: tiers.Tier, installed: s
     return tiers.select_stt(tier, installed, budget, settings.stt_model, hw.gpu.backend)
 
 
+def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None) -> bool:
+    """STT と LLM を重ねてよいか。どちらかを選び直したら計算し直す（起動時のままだと、後から選んだ LLM の大きさを見ない）。"""
+    return tiers.allow_concurrent_stt_and_llm(tier, hw, stt, tiers.estimate_llm_bytes(llm))
+
+
 def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:
     tier = tiers.classify(hw)
     installed = installed_whisper_models(settings.models_dir)
@@ -23,7 +28,7 @@ def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ol
         tier=tier, stt=stt, llm=llm, installed_stt=installed, available_llm=available_llm,
         ollama_reachable=ollama_reachable,
         max_concurrent_stt=settings.max_concurrent_stt or tiers.max_concurrent_stt(tier, hw.cpu_cores),
-        allow_concurrent_stt_and_llm=tiers.allow_concurrent_stt_and_llm(tier, hw, stt, None),
+        allow_concurrent_stt_and_llm=_allow_concurrent(hw, tier, stt, llm),
     )
 
 
@@ -32,7 +37,7 @@ def refresh_stt(ctx: AppContext) -> None:
     m = ctx.models
     m.installed_stt = installed_whisper_models(ctx.settings.models_dir)
     m.stt = _select_stt(ctx.settings, ctx.hardware, m.tier, m.installed_stt)
-    m.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(m.tier, ctx.hardware, m.stt, None)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)
 
 
 async def refresh_llm(ctx: AppContext) -> None:
@@ -42,3 +47,4 @@ async def refresh_llm(ctx: AppContext) -> None:
     m.ollama_reachable = listed is not None
     m.available_llm = listed or []
     m.llm = tiers.select_llm(m.tier, m.available_llm, ctx.settings.llm_model)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)

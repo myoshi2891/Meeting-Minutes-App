@@ -2,6 +2,7 @@
 """基本設計 §7.2 の区分表とモデル選定規則。数値は候補を絞る閾値であり精度の保証ではない。"""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -22,7 +23,7 @@ class SttCandidate:
 
 @dataclass(frozen=True)
 class LlmCandidate:
-    pattern: str            # Ollama モデル名に含まれる文字列（"13b" / "8b" / "7b" / "3b"）
+    size_b: float           # パラメータ数（10 億）。Ollama のモデル名の大きさの表記と比べる（llm_size_b）
     estimated_memory_bytes: int
 
 
@@ -50,11 +51,14 @@ STT_CANDIDATES: dict[Tier, tuple[SttCandidate, ...]] = {
 }
 
 LLM_CANDIDATES: dict[Tier, tuple[LlmCandidate, ...]] = {
-    "gpu_large": (LlmCandidate("13b", 8 * GIB), LlmCandidate("8b", 5 * GIB)),
-    "gpu_medium": (LlmCandidate("8b", 5 * GIB), LlmCandidate("7b", int(4.5 * GIB))),
-    "gpu_small": (LlmCandidate("7b", int(4.5 * GIB)), LlmCandidate("3b", 2 * GIB)),
-    "cpu_only": (LlmCandidate("3b", 2 * GIB), LlmCandidate("1.5b", int(1.2 * GIB))),
+    "gpu_large": (LlmCandidate(13, 8 * GIB), LlmCandidate(8, 5 * GIB)),
+    "gpu_medium": (LlmCandidate(8, 5 * GIB), LlmCandidate(7, int(4.5 * GIB))),
+    "gpu_small": (LlmCandidate(7, int(4.5 * GIB)), LlmCandidate(3, 2 * GIB)),
+    "cpu_only": (LlmCandidate(3, 2 * GIB), LlmCandidate(1.5, int(1.2 * GIB))),
 }
+# モデル名の大きさの表記（「7b」「1.5b」）。前後に英数字や「.」が続けば別の表記の一部なので当てない
+# （「13b」の「3b」、「3.8b」の「8b」、MoE の「8x7b」の「7b」・「30b-a3b」の「3b」）
+_LLM_SIZE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)b(?![a-z0-9])")
 
 # 同一区分内でのダウングレード順（§13）。
 STT_DOWNGRADE_ORDER: tuple[str, ...] = ("large-v3", "medium", "small", "base", "tiny")
@@ -118,14 +122,31 @@ def select_stt(tier: Tier, installed: set[str], budget_bytes: int | None, forced
     return None
 
 
+def llm_size_b(name: str) -> float | None:
+    """Ollama のモデル名から読んだ大きさ（10 億パラメータ）。表記が無ければ（「mistral:latest」）None。"""
+    m = _LLM_SIZE.search(name.lower())
+    return float(m.group(1)) if m is not None else None
+
+
 def select_llm(tier: Tier, available: list[str], forced: str | None) -> str | None:
     if forced is not None:
         return forced if forced in available else None
     for cand in LLM_CANDIDATES[tier]:
         for name in available:
-            if cand.pattern in name.lower():
+            if llm_size_b(name) == cand.size_b:
                 return name
     return available[0] if available else None
+
+
+def estimate_llm_bytes(name: str | None) -> int | None:
+    """選んだ LLM の目安メモリ（基本設計 §7.2 の表。q4 の値）。見積もれなければ None。
+
+    表に無い大きさは、それ以上で最小の表の値にする（9B は 13B 級の値）。表の最大を超えるもの・名前から大きさを読めないものは見積もらない。
+    """
+    size = llm_size_b(name) if name is not None else None
+    if size is None:
+        return None
+    return min((c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands if c.size_b >= size), default=None)
 
 
 def downgrade_stt(current: str) -> str | None:
@@ -137,12 +158,13 @@ def downgrade_stt(current: str) -> str | None:
 
 
 def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None) -> bool:
-    """基本設計 §5.2 の VRAM 予算判定。"""
+    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。"""
     if tier == "cpu_only":
         return True
     if tier == "gpu_small":
         return False
+    if llm_bytes is None:
+        return False            # 見積もれない（未選定・大きさ不明・表の最大超え）。小さいとみなさず、STT が終わってから要約する
     vram = hw.gpu.vram_bytes or 0
     used = stt.estimated_memory_bytes if stt is not None else 0
-    need = llm_bytes if llm_bytes is not None else 5 * GIB
-    return vram - used >= need
+    return vram - used >= llm_bytes

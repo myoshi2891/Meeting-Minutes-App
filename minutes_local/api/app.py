@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
@@ -13,6 +14,8 @@ from fastapi.staticfiles import StaticFiles
 
 from ..jobs.context import AppContext
 from .common import error_body
+
+log = logging.getLogger(__name__)
 
 CSP = (
     "default-src 'self'; connect-src 'self' http://127.0.0.1:43117 http://localhost:43117; "
@@ -46,7 +49,9 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
         try:
             response = await call_next(request)
         except Exception:
-            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない
+            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない。
+            # 原因はサーバーのログにだけ残す。書くのはメソッドとパスまで（クエリ・ヘッダは書かない。パスは %r で改行を無害にする）
+            log.exception("unhandled error: %s %r", request.method, path)
             return JSONResponse(error_body("INTERNAL", "internal server error"), status_code=500)
         response.headers["Content-Security-Policy"] = CSP
         response.headers["X-Content-Type-Options"] = "nosniff"

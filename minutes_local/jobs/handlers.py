@@ -316,7 +316,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 初めての完了でも消す：手動 STT を受け付けた時点で実行中だった merge（transcribe_silent_chunk は消せない）が先に終わっていると、
         # 残した完了済みの行が一意制約で作り直しを止め、この Chunk は transcript に入らない
         repo.delete_finished_job(conn, chunk.meeting_id, "merge_transcript")
-        if meeting.stt_model_used is None:
+        # 会議のモデルが未記録のときだけ記録する。STT の前に読んだ meeting では決めない（その間に別のジョブの OOM で落としたモデルを
+        # 元に戻し、残りの Chunk がまた OOM になる。Runner の _downgrade_stt）
+        latest = repo.get_meeting(conn, chunk.meeting_id)
+        if latest is not None and latest.stt_model_used is None:
             repo.update_meeting(conn, chunk.meeting_id, stt_model_used=model_name)
         repo.record_metric(conn, "stt_seconds", chunk.duration_ms / 1000, model_name=model_name, meeting_id=chunk.meeting_id)
         if result.model_load_ms:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -227,8 +228,13 @@ class JobRunner:
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-                async with self.ctx.db.write() as conn:
-                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                try:
+                    async with self.ctx.db.write() as conn:
+                        repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                except sqlite3.Error:
+                    # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
+                    # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
+                    log.exception("lease renewal for job %s failed; retrying", job_id)
         except asyncio.CancelledError:
             return
 

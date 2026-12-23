@@ -39,7 +39,9 @@ def rotate_token(path: Path) -> str:
             os.fchmod(fd, 0o600)
         else:
             os.chmod(path, 0o600)
-        os.write(fd, token.encode("ascii"))
+        rest = token.encode("ascii")
+        while rest:      # os.write は途中までしか書かないことがある。全部書けるまで続け、失敗（ディスク満杯など）は送出する
+            rest = rest[os.write(fd, rest):]
         os.fsync(fd)
     finally:
         os.close(fd)

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
@@ -16,6 +19,9 @@ from ..jobs.selection import refresh_llm, refresh_stt
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
+
+# If-Match に載せるノートの revision（0 以上の 10 進数）。str.isdigit() は「²」も通し、int() は 4300 桁を超えると例外になる
+REVISION = re.compile(r"[0-9]{1,18}")
 
 
 class RerunRequest(BaseModel):
@@ -63,14 +69,26 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
+def _remove_recordings(path: Path) -> None:
+    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(path)
+
+
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request) -> Response:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
+        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
+        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
+        _remove_recordings(ctx.settings.recordings_dir / meeting_id)
         repo.delete_meeting(conn, meeting_id)
-    shutil.rmtree(ctx.settings.recordings_dir / meeting_id, ignore_errors=True)
     return Response(status_code=204)
 
 
@@ -161,11 +179,15 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
 async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
                     if_match: str | None = Header(default=None)) -> Any:
     ctx = get_ctx(request)
-    expected = int(if_match) if if_match and if_match.isdigit() else None
+    # If-Match は必須（基本設計 §14）。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消す
+    if if_match is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
+    if REVISION.fullmatch(if_match) is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match must be a revision number"), status_code=422)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), expected, req.lastAppliedSummaryVersion)
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion)
     if n is None:
         return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
