@@ -1,0 +1,117 @@
+# tests/test_overlap_and_merge.py
+from __future__ import annotations
+
+from minutes_local.config import Thresholds
+from minutes_local.db.models import Segment
+from minutes_local.merge.dedupe import Candidate, decide_pair, similarity
+from minutes_local.merge.merger import resolve_source
+from minutes_local.merge.normalize import normalize
+from minutes_local.stt.overlap import build_input, to_absolute
+from minutes_local.stt.provider import STTSegment
+
+
+def test_build_input_prepends_tail_and_reports_prefix() -> None:
+    prev = bytes(range(256)) * 400       # 102,400 bytes = 3,200 ms
+    cur = b"\x01\x00" * 16000
+    joined, prefix_ms = build_input(prev, cur, 3000)
+    assert prefix_ms == 3000 and len(joined) == 3000 * 32 + len(cur)
+    assert joined[:3000 * 32] == prev[-3000 * 32:]
+    short_prev = b"\x00\x00" * 8000      # 500 ms
+    joined, prefix_ms = build_input(short_prev, cur, 3000)
+    assert prefix_ms == 500
+    assert build_input(None, cur, 3000) == (cur, 0)
+
+
+def test_to_absolute_drops_prefix_only_segments_and_shifts() -> None:
+    segs = [STTSegment(0.5, 2.5, "前 Chunk 担当", -0.1, 0.0),
+            STTSegment(2.0, 4.0, "境界跨ぎ", -0.1, 0.0),
+            STTSegment(5.0, 7.0, "本体", -0.1, 0.0)]
+    out = to_absolute(segs, chunk_start_ms=30000, prefix_ms=3000)
+    assert [s.text for s in out] == ["境界跨ぎ", "本体"]
+    assert out[0].start_ms == 29000 and out[0].end_ms == 31000
+    assert out[1].start_ms == 32000
+
+
+def test_to_absolute_uses_actual_prefix_and_keeps_opening_segments_without_overlap() -> None:
+    """捨てる範囲とずらす幅は実際に付けた長さ（prefix_ms）。Overlap を付けなかった（0）ときは冒頭のセグメントを捨てず、ずらさない。"""
+    # Arrange: 冒頭 0.4 秒で終わるセグメントと、その後のセグメント
+    segs = [STTSegment(0.0, 0.4, "冒頭", -0.1, 0.0), STTSegment(0.4, 2.0, "続き", -0.1, 0.0)]
+    # Act
+    short = to_absolute(segs, chunk_start_ms=30000, prefix_ms=500)
+    none = to_absolute(segs, chunk_start_ms=30000, prefix_ms=0)
+    # Assert: 前 Chunk が短く 500 ms だけ付けたときは、その中に収まる「冒頭」だけを捨て、500 ms ずらす
+    assert [(s.text, s.start_ms, s.end_ms) for s in short] == [("続き", 29900, 31500)]
+    # Assert: 付けなかったときは捨てず、Chunk の開始からの時刻のまま
+    assert [(s.text, s.start_ms, s.end_ms) for s in none] == [("冒頭", 30000, 30400), ("続き", 30400, 32000)]
+
+
+def test_normalize_and_similarity() -> None:
+    assert normalize("仕様について、確認します。") == normalize("仕様について確認します")
+    assert normalize("ＡＢＣ 123") == "abc123"
+    assert similarity("仕様について確認します", "仕様について確認しました") > 0.8
+    assert similarity("the quick brown fox", "the quick brown dog") == 0.75
+    assert similarity("全く別の話", "予算の見直し") < 0.5
+
+
+def test_similarity_treats_empty_normalized_text_as_different() -> None:
+    """正規化で全部落ちた発話同士を「完全一致」にしない（基本設計 §11.3）。
+
+    記号やフィラーだけの発話は normalize 後に空になる。これを 1.0 にすると必ず重複判定され、
+    片方が削除される。除算（max(len_a, len_b) == 0）も起きない。
+    """
+    assert normalize("……") == ""
+    assert similarity("", "") == 0.0
+    assert similarity("", "予算の見直し") == 0.0
+    assert similarity("予算の見直し", "") == 0.0
+
+
+def test_empty_candidates_are_kept_both() -> None:
+    a = _cand("a", "c1", 0, 2000, "……")
+    b = _cand("b", "c2", 1000, 3000, "〜〜")
+    assert decide_pair(a, b, overlap_ratio=0.5, text_similarity=0.8,
+                       containment_min=0.3, containment_max=0.95) == "keep_both"
+
+
+def _cand(i: str, chunk: str, s: int, e: int, text: str, conf: float = 0.5) -> Candidate:
+    return Candidate(i, chunk, s, e, normalize(text), conf)
+
+
+def test_decide_pair_rules() -> None:
+    th = dict(overlap_ratio=0.5, text_similarity=0.8, containment_min=0.3, containment_max=0.95)
+    a = _cand("a", "c0", 28000, 30000, "来週までに対応します")
+    b = _cand("b", "c1", 28100, 30100, "来週までに対応します。")
+    assert decide_pair(a, b, **th) == "keep_a"                                   # ほぼ同一 → 先行側
+    b_hi = _cand("b", "c1", 28100, 30100, "来週までに対応します", conf=0.9)
+    assert decide_pair(a, b_hi, **th) == "keep_b"                                # confidence が高い方
+    part = _cand("a", "c0", 28000, 30000, "来週までに")
+    full = _cand("b", "c1", 27500, 31000, "来週までに対応します")
+    assert decide_pair(part, full, **th) == "keep_b"                             # 部分重複 → 長い方
+    other = _cand("b", "c1", 28100, 30100, "予算は据え置きです")
+    assert decide_pair(a, other, **th) == "keep_both"                            # 別発話
+    far = _cand("b", "c1", 31000, 33000, "来週までに対応します")
+    assert decide_pair(a, far, **th) == "keep_both"                              # 時間が重ならない
+    same_chunk = _cand("b", "c0", 28100, 30100, "来週までに対応します")
+    assert decide_pair(a, same_chunk, **th) == "keep_both"
+
+
+def _seg(i: str, chunk: str, s: int, e: int, text: str, conf: float = 0.5) -> Segment:
+    return Segment(id=i, meeting_id="m", chunk_id=chunk, source="mic", segment_index=0, start_ms=s, end_ms=e,
+                   text=text, normalized_text=normalize(text), confidence=conf, created_at=0)
+
+
+def test_resolve_source_is_deterministic_and_marks_dups() -> None:
+    th = Thresholds()
+    segs = [
+        _seg("s1", "c0", 0, 5000, "はじめに"),
+        _seg("s2", "c0", 27000, 30500, "来週までに対応"),
+        _seg("s3", "c1", 27200, 31000, "来週までに対応します"),      # s2 を包含 → s2 が dup
+        _seg("s4", "c1", 31000, 36000, "次の議題です"),
+        _seg("s5", "c1", 57000, 60000, "以上です"),
+        _seg("s6", "c2", 57100, 60100, "以上です。"),                 # ほぼ同一 → 後続が dup
+    ]
+    r1 = resolve_source(segs, th)
+    r2 = resolve_source(list(reversed(segs)), th)
+    assert r1 == r2
+    assert r1["s2"] == "dup_of:s3" and r1["s3"] == "kept"
+    assert r1["s6"] == "dup_of:s5" and r1["s5"] == "kept"
+    assert r1["s1"] == "kept" and r1["s4"] == "kept"
