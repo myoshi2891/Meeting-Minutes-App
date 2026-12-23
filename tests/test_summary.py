@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -10,6 +11,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.map_reduce import split_windows, synthesize
 from minutes_local.llm.schema import MeetingSummaryDraft
 from minutes_local.llm.validate import SegmentIndex, _deadline_supported, parse_draft, validate
+from minutes_local.merge.merger import TranscriptLine, format_for_llm
 from tests.conftest import valid_summary_response
 
 SEGS = {
@@ -67,6 +69,52 @@ def test_validate_stage3_to_7() -> None:
     assert unresolved == ["deadbeef"]
     with pytest.raises(BusinessValidationError):
         validate(_draft(summary="   "), index)
+
+
+def test_rejected_item_does_not_suppress_a_later_valid_duplicate() -> None:
+    """重複の基準は採用した項目だけ（段 6）。根拠の無い項目が先に来ても、同じ内容の正しい項目を落とさない。採用した後の重複は落とす。"""
+    # Arrange: どの種類も「根拠の無い項目 → 正しい項目 → その重複」の順
+    draft = _draft(
+        topics=[{"title": "仕様", "description": "d", "sourceSegmentIds": ids} for ids in (["deadbeef"], [A[:8]], [A[:8]])],
+        decisions=[{"text": "予算は据え置き", "sourceSegmentIds": ids, **EV_B} for ids in (["deadbeef"], [B[:8]], [B[:8]])],
+        actionItems=[{"task": "仕様書を更新", "sourceSegmentIds": ids, **EV_A} for ids in (["deadbeef"], [A[:8]], [A[:8]])],
+    )
+    # Act
+    accepted, rejected, _ = validate(draft, SegmentIndex(SEGS))
+    # Assert
+    assert [t.sourceSegmentIds for t in accepted.topics] == [[A]]
+    assert [d.sourceSegmentIds for d in accepted.decisions] == [[B]]
+    assert [a.sourceSegmentIds for a in accepted.actionItems] == [[A]]
+    for kind in ("topic", "decision", "actionItem"):
+        first, second = [r.reasons for r in rejected if r.kind == kind]
+        assert "SEGMENT_ID_NOT_FOUND" in first and "DUPLICATE" not in first and second == ["DUPLICATE"]
+
+
+def test_colliding_segment_refs_resolve_to_their_own_line() -> None:
+    """transcript の行に出した短縮 ID は、先頭が何件衝突しても、それぞれ元の行に解決する。衝突した長さの ID はどれにも解決しない（§11.5）。"""
+    # Arrange: 8 桁で 3 件、12 桁でも 2 件が衝突する。最後の 1 件は衝突しない
+    ids = ["aaaaaaaa-1111-4000-8000-000000000001", "aaaaaaaa-2222-4000-8000-000000000001", "aaaaaaaa-3333-4000-8000-000000000001",
+           "bbbbbbbb-1111-4000-8000-000000000001", "bbbbbbbb-1111-4000-8000-000000000002", "cccccccc-1111-4000-8000-000000000001"]
+    text = format_for_llm([TranscriptLine(i, "mic", n, n + 1, "発言") for n, i in enumerate(ids)], [])
+    index = SegmentIndex({i: "発言" for i in ids})
+    # Act
+    refs = re.findall(r"\[seg:([^\]]+)\]", text)
+    # Assert
+    assert [index.resolve(ref) for ref in refs] == ids
+    assert [len(ref) for ref in refs] == [12, 12, 12, 36, 36, 8]
+    assert [index.resolve(ref) for ref in ("aaaaaaaa", "bbbbbbbb", "bbbbbbbb-111")] == [None, None, None]
+
+
+def test_nonexistent_full_id_is_not_resolved_by_its_prefix() -> None:
+    """実在しない完全 ID は、先頭が実在の行と同じでも解決しない。切り詰めて解決すると、AI が作った ID が別の行の引用になる（段 3）。"""
+    # Arrange
+    made_up = A[:8] + "-ffff-4fff-8fff-ffffffffffff"
+    draft = _draft(topics=[{"title": "仕様", "description": "d", "sourceSegmentIds": [made_up]}])
+    # Act
+    accepted, rejected, unresolved = validate(draft, SegmentIndex(SEGS))
+    # Assert
+    assert accepted.topics == [] and unresolved == [made_up]
+    assert [r.reasons for r in rejected] == [["SEGMENT_ID_NOT_FOUND"]]
 
 
 def test_validate_rejects_unquoted_and_misplaced_claims() -> None:
@@ -554,6 +602,22 @@ def test_deadline_year_must_match_the_quote() -> None:
     # 2 桁の年（「26年」）も年まで比べる。元号の付いた年は元号まで比べる（test_deadline_era_must_match_the_quote）
     assert reasons_for("26年3月5日") == []
     assert reasons_for("27年3月5日") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    ("2027年の11月20日", "2026年の11月20日に提出します", False),
+    ("2027年の11月20日", "2027年の11月20日に提出します", True),
+    ("2027年11月20日", "2027年の11月20日に提出します", True),           # 「の」の有無は問わない
+    ("2027年の11月20日", "2027年11月20日に提出します", True),
+    ("27年の11月20日", "26年の11月20日に提出します", False),
+    ("令和9年の11月20日", "平成9年の11月20日に提出します", False),
+    ("令和9年の11月20日", "令和9年の11月20日に提出します", True),
+    ("令和元年の5月1日", "平成元年の5月1日に提出します", False),
+    ("11月20日", "2027年の11月20日に提出します", False),               # 年の無い期限は、年の付いた quote では裏付けない
+])
+def test_deadline_absolute_year_joined_with_no_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """数字・元号の年と月日の間に「の」が入っても、年まで 1 つの表現。落とすと、quote の 2026 年が deadline の 2027 年を裏付ける（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
 
 
 def test_deadline_relative_year_must_match_the_quote() -> None:

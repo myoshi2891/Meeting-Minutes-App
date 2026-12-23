@@ -16,14 +16,23 @@ NO_DB = {"stt/worker.py", "stt/faster_whisper_provider.py", "stt/provider.py", "
 
 
 def _imports(path: Path) -> set[str]:
+    """import した名前。「from X import Y」は X と X.Y の両方を数える。X だけを見ると、モジュールをメンバーとして import した
+    「from .. import db」が「..」、「from minutes_local import db」が「minutes_local」になり、db の import を見逃す。"""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            names.add(("." * node.level) + (node.module or ""))
+            module = "." * node.level + (node.module or "")
+            names.add(module)
+            names.update(module + ("" if module.endswith(".") else ".") + a.name for a in node.names)
     return names
+
+
+def _imports_db(path: Path) -> bool:
+    """minutes_local.db（相対の「..db」も）か、その下のモジュールを import しているか。"""
+    return any("db" in name.lstrip(".").split(".") for name in _imports(path))
 
 
 def test_httpx_only_in_allowed_modules() -> None:
@@ -501,8 +510,24 @@ def test_subprocess_accepts_unrelated_environment_constant(tmp_path: Path) -> No
 
 def test_stt_worker_does_not_import_db() -> None:
     for rel in NO_DB:
-        names = _imports(ROOT / rel)
-        assert not any(n.endswith("db") or ".db." in n or n.startswith("..db") for n in names), rel
+        assert not _imports_db(ROOT / rel), rel
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("from ..db import repo\n", True),
+    ("from ..db.repo import get_meeting\n", True),
+    ("from .. import db\n", True),                       # モジュールをメンバーとして import する形
+    ("from minutes_local import db\n", True),
+    ("import minutes_local.db.repo\n", True),
+    ("import sqlite3\nfrom .provider import STTRequest\nfrom . import provider\n", False),
+])
+def test_db_import_is_detected_in_every_form(tmp_path: Path, body: str, expected: bool) -> None:
+    """相対・絶対のどちらの形でも、db パッケージそのものの import と、その中の import を拾う。"""
+    # Arrange
+    src = tmp_path / "m.py"
+    src.write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _imports_db(src) is expected
 
 
 def test_begin_only_in_connection() -> None:

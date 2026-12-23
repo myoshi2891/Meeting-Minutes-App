@@ -2,6 +2,9 @@
 """状態を書き換えるエンドポイントが、前提を満たさない呼び出しを 4xx で断り、何も変えないこと。"""
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -12,7 +15,7 @@ from minutes_local.jobs import handlers
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import create_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 
 async def _detail(client: httpx.AsyncClient) -> dict:  # type: ignore[type-arg]
@@ -169,3 +172,88 @@ async def test_settings_are_validated_and_model_can_be_reset_to_auto(client: htt
 async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClient) -> None:
     r = await client.post("/v1/meetings/nope/jobs/exclude-failed")
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"     # 外部キー違反の 500 にしない
+
+
+async def test_exclude_failed_is_refused_while_recording_and_upload_continues(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """Chunk がまだ 1 件も無い録音中の会議で通すと、merge が作られて会議が transcribed に進み、以後の Chunk の PUT が 409 になる。"""
+    # Arrange
+    await create_meeting(client)
+    # Act
+    r = await client.post("/v1/meetings/m-1/jobs/exclude-failed")
+    # Assert: 断り、ジョブを作らない。録音の保存は続けられる
+    assert r.status_code == 422 and r.json()["code"] == "VALIDATION"
+    with ctx.db.read() as conn:
+        assert repo.list_jobs(conn, "m-1") == []
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 201
+
+
+# ---- 会議の削除（確認項目書 DL-01） ----
+
+async def test_delete_keeps_the_meeting_until_its_recordings_are_removed(client: httpx.AsyncClient, ctx: AppContext,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音を消せなければ会議の行を残し、もう一度の削除でやり直せる。行を先に消すと、残った録音の掃除に二度と届かない（次の削除は 404）。"""
+    # Arrange: 録音の削除が途中で失敗する（開いているファイル・権限など）
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    rec = recording_dir(ctx, "m-1")
+
+    def half_removed(path: Path, ignore_errors: bool = False) -> None:
+        (rec / "mic/000000.wav").unlink()
+        if not ignore_errors:
+            raise PermissionError(13, "in use", str(path))
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", half_removed)
+        failed = await client.delete("/v1/meetings/m-1")
+    # Assert: 消せたと返さず、会議を残す
+    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200 and (rec / "mic/000001.wav").exists()
+    # Act: やり直す
+    retried = await client.delete("/v1/meetings/m-1")
+    # Assert
+    assert retried.status_code == 204 and not rec.exists()
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+
+
+async def test_delete_interrupted_after_removing_recordings_can_be_retried(client: httpx.AsyncClient, ctx: AppContext,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音を消した後・会議の行を消す前に落ちても行が残る。次の削除は、もう無い録音を消せたものとして扱い、行を消す。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    rec = recording_dir(ctx, "m-1")
+
+    def interrupted(*_args: object) -> None:
+        raise RuntimeError("interrupted")
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(repo, "delete_meeting", interrupted)
+        assert (await client.delete("/v1/meetings/m-1")).status_code == 500
+    # Assert
+    assert not rec.exists() and (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+
+
+# ---- ノートの楽観ロック（基本設計 §14：If-Match は必須） ----
+
+@pytest.mark.parametrize(("if_match", "status"), [
+    (None, 428),                                     # 付け忘れ
+    ("", 422), ('"1"', 422), ("*", 422), ("-1", 422), ("1.0", 422),
+    (b"\xb2", 422),                                  # 「²」。str.isdigit() は通すが int() は受けない
+    ("9" * 5000, 422),                               # int() の桁数の上限を超える
+], ids=["missing", "empty", "quoted", "any", "negative", "decimal", "superscript", "too-long"])
+async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match: str | bytes | None, status: int) -> None:
+    """If-Match が無い・revision として読めない保存は、無条件の上書きにせず断る。通すと、別の画面の新しい保存を 409 なしで消す。"""
+    # Arrange: revision 1 のノート
+    await create_meeting(client)
+    saved = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["保存済み"]}, headers={"If-Match": "0"})
+    assert saved.status_code == 200 and saved.json()["revision"] == 1
+    # Act
+    r = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["上書き"]},
+                         headers={} if if_match is None else {"If-Match": if_match})
+    # Assert
+    assert r.status_code == status and r.json()["code"] == "VALIDATION"
+    notes = (await client.get("/v1/meetings/m-1/notes")).json()
+    assert notes["blocknoteJson"] == ["保存済み"] and notes["revision"] == 1

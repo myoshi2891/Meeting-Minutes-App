@@ -5,7 +5,7 @@ from minutes_local.config import Thresholds
 from minutes_local.db.models import Segment
 from minutes_local.merge.dedupe import Candidate, decide_pair, similarity
 from minutes_local.merge.merger import resolve_source
-from minutes_local.merge.normalize import normalize
+from minutes_local.merge.normalize import normalize, normalize_words
 from minutes_local.stt.overlap import build_input, to_absolute
 from minutes_local.stt.provider import STTSegment
 
@@ -48,9 +48,10 @@ def test_to_absolute_uses_actual_prefix_and_keeps_opening_segments_without_overl
 def test_normalize_and_similarity() -> None:
     assert normalize("仕様について、確認します。") == normalize("仕様について確認します")
     assert normalize("ＡＢＣ 123") == "abc123"
-    assert similarity("仕様について確認します", "仕様について確認しました") > 0.8
-    assert similarity("the quick brown fox", "the quick brown dog") == 0.75
-    assert similarity("全く別の話", "予算の見直し") < 0.5
+    assert normalize_words("The quick, brown fox.") == ("the", "quick", "brown", "fox")
+    assert _sim("仕様について確認します", "仕様について確認しました") > 0.8
+    assert _sim("the quick brown fox", "the quick brown dog") == 0.75
+    assert _sim("全く別の話", "予算の見直し") < 0.5
 
 
 def test_similarity_treats_empty_normalized_text_as_different() -> None:
@@ -60,9 +61,9 @@ def test_similarity_treats_empty_normalized_text_as_different() -> None:
     片方が削除される。除算（max(len_a, len_b) == 0）も起きない。
     """
     assert normalize("……") == ""
-    assert similarity("", "") == 0.0
-    assert similarity("", "予算の見直し") == 0.0
-    assert similarity("予算の見直し", "") == 0.0
+    assert _sim("……", "……") == 0.0
+    assert _sim("……", "予算の見直し") == 0.0
+    assert _sim("予算の見直し", "……") == 0.0
 
 
 def test_empty_candidates_are_kept_both() -> None:
@@ -73,7 +74,11 @@ def test_empty_candidates_are_kept_both() -> None:
 
 
 def _cand(i: str, chunk: str, s: int, e: int, text: str, conf: float = 0.5) -> Candidate:
-    return Candidate(i, chunk, s, e, normalize(text), conf)
+    return Candidate(i, chunk, s, e, normalize(text), normalize_words(text), conf)
+
+
+def _sim(a: str, b: str) -> float:
+    return similarity(_cand("a", "c0", 0, 1000, a), _cand("b", "c1", 0, 1000, b))
 
 
 def test_decide_pair_rules() -> None:
@@ -115,3 +120,16 @@ def test_resolve_source_is_deterministic_and_marks_dups() -> None:
     assert r1["s2"] == "dup_of:s3" and r1["s3"] == "kept"
     assert r1["s6"] == "dup_of:s5" and r1["s5"] == "kept"
     assert r1["s1"] == "kept" and r1["s4"] == "kept"
+
+
+def test_english_overlap_is_deduplicated_by_words() -> None:
+    """英語の重複は単語単位の類似度で見つける。保存する normalized_text には空白が無く、それを分けると全文が 1 語になって、1 語違うだけで 0 になる。"""
+    # Arrange: normalized_text は本番と同じ normalize の結果。8 語のうち 1 語だけ違う組と、別の発話の組
+    th = Thresholds()
+    same = [_seg("a", "c0", 27000, 30000, "We should ship the new release on Friday."),
+            _seg("b", "c1", 27100, 30100, "we should ship this new release on Friday")]
+    different = [_seg("a", "c0", 27000, 30000, "We should ship the new release on Friday."),
+                 _seg("b", "c1", 27100, 30100, "Please review the budget before the next meeting")]
+    # Act / Assert
+    assert resolve_source(same, th) == {"a": "kept", "b": "dup_of:a"}
+    assert resolve_source(different, th) == {"a": "kept", "b": "kept"}

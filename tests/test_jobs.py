@@ -200,6 +200,31 @@ async def test_runner_loop_survives_failed_iteration(ctx: AppContext, monkeypatc
     assert calls == 2
 
 
+async def test_heartbeat_keeps_renewing_after_a_failed_renewal(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """lease の延長が 1 回失敗しても（DB のロック・ディスク満杯）次の周で延長する。終わると、走っているジョブの lease が切れて二重に実行される。"""
+    # Arrange: 1 回目の延長だけ失敗させる
+    monkeypatch.setattr("minutes_local.jobs.runner.HEARTBEAT_INTERVAL_S", 0.01)
+    renewed = asyncio.Event()
+    calls = 0
+
+    def flaky(*_args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        renewed.set()
+        return True
+
+    monkeypatch.setattr(repo, "heartbeat_job", flaky)
+    # Act
+    beating = asyncio.create_task(JobRunner(ctx, {})._heartbeat("j"))
+    await asyncio.wait_for(renewed.wait(), timeout=2)
+    # Assert: 失敗の後も延長した。取り消せば従来どおり終わる
+    beating.cancel()
+    await asyncio.wait_for(beating, timeout=2)
+    assert calls >= 2
+
+
 async def test_sweeper_loop_survives_failed_iteration(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
     """回収ループも 1 回の失敗で終わらない。終わると、落ちたワーカーの lease が期限切れのまま回収されない。"""
     # Arrange

@@ -9,13 +9,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import itertools
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -30,13 +33,15 @@ from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, 
                                      restrict_to_current_user, rotate_token)
 from minutes_local.config import Settings
 from minutes_local.db import repo
+from minutes_local.db.models import AudioChunk
+from minutes_local.jobs import pipeline
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.storage.files import build_wav, sha256_hex, write_atomic
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import BASE, CPU_HW, TOKEN, finalize, recording_dir, sine_pcm
+from tests.conftest import BASE, CPU_HW, TOKEN, finalize, put_chunk, recording_dir, sine_pcm
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MEETING = {"meetingId": "m-1", "title": "定例", "sessionStartEpochMs": 1000, "nativeSampleRate": 48000, "consentConfirmedAt": 900}
@@ -119,6 +124,25 @@ async def test_unhandled_exception_becomes_internal_error_body(client: httpx.Asy
     monkeypatch.setattr(repo, "list_chunks", boom)
     r = await client.get("/v1/meetings/m-1/chunks")
     assert r.status_code == 500 and r.json() == {"error": "internal server error", "code": "INTERNAL"}
+
+
+async def test_unhandled_exception_is_logged_with_its_traceback(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    """500 の本文に出さない原因はサーバーのログに残す（どこにも無いと調べられない）。トークン・クエリは書かない（確認項目書 LG-04）。"""
+    # Arrange
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("secret detail")
+    await client.post("/v1/meetings", json=MEETING)
+    monkeypatch.setattr(repo, "list_chunks", boom)
+    # Act
+    with caplog.at_level(logging.ERROR, logger="minutes_local.api.app"):
+        r = await client.get("/v1/meetings/m-1/chunks?q=query-value")
+    # Assert
+    assert r.status_code == 500
+    [record] = [x for x in caplog.records if x.name == "minutes_local.api.app"]
+    assert record.exc_info is not None and "secret detail" in str(record.exc_info[1])
+    assert "GET" in record.getMessage() and "/v1/meetings/m-1/chunks" in record.getMessage()
+    assert TOKEN not in caplog.text and "query-value" not in caplog.text
 
 
 # ---- 会議 ID と Chunk ヘッダの検証 ----
@@ -332,6 +356,73 @@ async def test_finalize_returns_404_when_meeting_is_deleted_during_file_check(cl
     # Assert: 削除された会議を「確定した」と返さない
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
 
+
+async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の間に削除され、同じ ID・同じ件数で作り直された会議は、照合した会議ではない。確定せず、作り直した会議は録音を続けられる。"""
+    # Arrange: 照合を終えたところで止める。会議の作成時刻は必ず進める（同じミリ秒に作り直した形にしない）
+    from minutes_local.api import routes_phase1
+    ticks = itertools.count(1_000)
+    monkeypatch.setattr(routes_phase1, "now_ms", lambda: next(ticks))
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    loop, checked, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    real_check = pipeline.chunk_file_intact
+
+    def paused_check(data_dir: Path, chunk: AudioChunk) -> bool:
+        intact = real_check(data_dir, chunk)
+        loop.call_soon_threadsafe(checked.set)
+        resume.wait(timeout=5)
+        return intact
+    monkeypatch.setattr(pipeline, "chunk_file_intact", paused_check)
+    finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
+    await asyncio.wait_for(checked.wait(), timeout=5)
+    # Act: 照合の後・確定の前に、削除して同じ ID で録音をやり直す
+    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
+    assert (await _raw_put(client)).status_code == 201
+    resume.set()
+    r = await finalizing
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    with ctx.db.read() as conn:
+        recreated = repo.get_meeting(conn, "m-1")
+        assert recreated.status == "recording" and recreated.ended_at is None and repo.list_jobs(conn, "m-1") == []
+    assert (await _raw_put(client, seq=1)).status_code == 201
+
+
+@pytest.mark.parametrize(("replaced", "status", "code"), [
+    ("meeting", 404, "NOT_FOUND"),                       # Chunk 0 件どうしは件数でも Chunk の集合でも見分けられない
+    ("chunk", 409, "CONFLICT_CHUNKS_MISSING"),           # 件数は同じで、照合した行と違う
+])
+async def test_finalize_binds_to_the_verified_rows(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                   replaced: str, status: int, code: str) -> None:
+    """確定するのは、照合した会議の行と Chunk の行だけ。ID・状態・件数が同じでも、行が入れ替わっていれば確定しない。"""
+    # Arrange: 確定の要求が会議と Chunk を読んだ後、書き込みロックを待つ間に行が入れ替わる
+    await client.post("/v1/meetings", json=MEETING)
+    count = 1 if replaced == "chunk" else 0
+    if count:
+        assert (await _raw_put(client)).status_code == 201
+    reads = _count_calls(monkeypatch, repo, "list_chunks")
+    async with ctx.db.write() as conn:
+        finalizing = asyncio.create_task(finalize(client, "m-1", mic=count))
+        await _wait_until(lambda: reads[0] >= 1)
+        meeting = repo.get_meeting(conn, "m-1")
+        if replaced == "meeting":
+            repo.delete_meeting(conn, "m-1")
+            assert repo.insert_meeting(conn, meeting.model_copy(update={"created_at": meeting.created_at + 1}))
+        else:
+            chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+            conn.execute("DELETE FROM audio_chunks WHERE id = ?", (chunk.id,))
+            repo.upsert_chunk(conn, chunk.model_copy(update={"id": repo.new_id()}))
+    # Act
+    r = await finalizing
+    # Assert
+    assert r.status_code == status and r.json()["code"] == code
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == "recording" and repo.list_jobs(conn, "m-1") == []
+
+
 async def test_finalize_requires_both_sources_and_non_negative_counts(client: httpx.AsyncClient) -> None:
     await client.post("/v1/meetings", json=MEETING)
     base = {"endedAtEpochMs": 2000, "totalAudioFrames": 0}
@@ -400,6 +491,87 @@ async def test_parallel_put_of_same_key_registers_once(client: httpx.AsyncClient
     assert not list(recording_dir(ctx, "m-1").rglob("*.part"))
     with ctx.db.read() as conn:
         assert len(repo.list_chunks(conn, "m-1")) == 1
+
+
+def _count_calls(monkeypatch: pytest.MonkeyPatch, owner: object, name: str) -> list[int]:
+    """owner.name の呼び出しを数える（戻り値の [0]）。並行する要求が、書き込みロックの手前まで来たことを確かめるのに使う。"""
+    calls, real = [0], getattr(owner, name)
+
+    def counted(*args: object, **kwargs: object) -> object:
+        calls[0] += 1
+        return real(*args, **kwargs)
+    monkeypatch.setattr(owner, name, counted)
+    return calls
+
+
+async def _wait_until(ready: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not ready():
+            await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(("second_freq", "statuses"), [(440.0, [200, 201]), (880.0, [201, 409])])
+async def test_competing_puts_of_same_key_keep_file_and_row_consistent(client: httpx.AsyncClient, ctx: AppContext,
+                                                                       monkeypatch: pytest.MonkeyPatch,
+                                                                       second_freq: float, statuses: list[int]) -> None:
+    """同じ番号の PUT が重なっても、登録された行とファイルは同じ内容になる。内容が同じなら冪等、違えば後の方が 409。
+
+    書き込みロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる。
+    """
+    # Arrange: 他のジョブが書き込みロックを持つ間に 2 つの PUT が来る（空いていれば 1 つずつ最後まで進み、重ならない）
+    await client.post("/v1/meetings", json=MEETING)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write():
+        puts = [asyncio.create_task(put_chunk(client, "m-1", 0, sine_pcm(1, freq=f))) for f in (440.0, second_freq)]
+        await _wait_until(lambda: reads[0] >= 2)
+    # Act
+    results = await asyncio.gather(*puts)
+    # Assert
+    assert sorted(r.status_code for r in results) == statuses
+    assert [r.json()["code"] for r in results if r.status_code == 409] == ["CONFLICT_HASH_MISMATCH"] * statuses.count(409)
+    with ctx.db.read() as conn:
+        [row] = repo.list_chunks(conn, "m-1")
+    assert sha256_hex((ctx.settings.data_dir / row.local_path).read_bytes()) == row.sha256
+    assert (await finalize(client, "m-1", mic=1)).status_code == 200
+
+
+async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempotent(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き込みロックを待つ間に、同じ内容が登録されて会議が確定しても、冪等な再送として 200 を返す（登録済みの録音を「確定済み」の失敗にしない）。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    wav = build_wav(sine_pcm(1))
+    registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                            duration_ms=1000, sample_count=16000, local_path="recordings/x.wav", size_bytes=len(wav),
+                            sha256=sha256_hex(wav), created_at=0)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write() as conn:
+        putting = asyncio.create_task(_raw_put(client))
+        await _wait_until(lambda: reads[0] >= 1)
+        repo.upsert_chunk(conn, registered)
+        repo.set_meeting_status(conn, "m-1", "transcribing")
+    # Act
+    r = await putting
+    # Assert
+    assert r.status_code == 200 and r.json()["sha256"] == registered.sha256
+
+
+async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write() as conn:
+        putting = asyncio.create_task(_raw_put(client))
+        await _wait_until(lambda: reads[0] >= 1)
+        shutil.rmtree(recording_dir(ctx, "m-1"))
+        repo.delete_meeting(conn, "m-1")
+    # Act
+    r = await putting
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    assert not recording_dir(ctx, "m-1").exists()
 
 
 def test_concurrent_atomic_writes_to_same_path_do_not_share_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -506,6 +678,34 @@ def test_rotate_token_creates_token_owner_only_from_creation(tmp_path: Path, mon
     # Assert
     assert opened
     assert all(flags & os.O_CREAT and mode == 0o600 for flags, mode in opened)
+
+
+def test_rotate_token_writes_every_byte_even_when_writes_are_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """os.write は途中までしか書かないことがある。1 回で終えると、サーバーが受け付ける値とファイルの値が食い違う。"""
+    # Arrange
+    path, real_write = tmp_path / "data" / "token", os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, data[:10]))
+    # Act
+    token = rotate_token(path)
+    # Assert
+    assert len(token) == 64 and read_token(path) == token
+
+
+def test_rotate_token_raises_when_a_later_write_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """続きの書き込みの失敗（ディスク満杯）も送出する。書きかけのトークンで起動しない。"""
+    # Arrange: 1 回目は途中まで、2 回目は失敗
+    calls, real_write = 0, os.write
+
+    def short_then_full(fd: int, data: bytes) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_write(fd, data[:10])
+        raise OSError(errno.ENOSPC, "disk full")
+    monkeypatch.setattr(os, "write", short_then_full)
+    # Act / Assert
+    with pytest.raises(OSError):
+        rotate_token(tmp_path / "data" / "token")
 
 
 def test_acquire_data_dir_lock_allows_only_one_server(tmp_path: Path) -> None:

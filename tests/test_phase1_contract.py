@@ -1,10 +1,14 @@
 # tests/test_phase1_contract.py
 from __future__ import annotations
 
+import base64
+import json
+
 import httpx
 
 from minutes_local.db import repo
 from minutes_local.jobs.context import AppContext
+from minutes_local.storage.files import build_wav, sha256_hex
 from tests.conftest import BASE, TOKEN, create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
@@ -45,13 +49,26 @@ async def test_put_chunk_idempotent_and_conflict(client: httpx.AsyncClient, ctx:
 
 
 async def test_put_chunk_rejects_invalid_wav_and_bad_hash(client: httpx.AsyncClient) -> None:
+    """壊れた WAV と、本文と違う sha256 をそれぞれ断る。ほかのヘッダは正しくし、理由も見る（ヘッダの欠落でも 422 になるので、それでは通さない）。"""
+    # Arrange: 1 秒の正しい Chunk のメタデータ
     await create_meeting(client)
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=b"RIFFxxxx", headers={"Content-Type": "audio/wav"})
-    assert r.status_code == 422
-    from minutes_local.storage.files import build_wav
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=build_wav(sine_pcm(1)),
-                         headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": "0" * 64})
-    assert r.status_code == 422
+    meta = base64.urlsafe_b64encode(json.dumps({
+        "meetingId": "m-1", "source": "mic", "sequenceNo": 0, "sampleCount": 16000,
+        "startOffsetMs": 0, "endOffsetMs": 1000, "vadScore": 0.5, "hasVoice": True}).encode()).decode().rstrip("=")
+
+    async def put(content: bytes, sha256: str) -> httpx.Response:
+        return await client.put("/v1/meetings/m-1/chunks/mic/0", content=content,
+                                headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": sha256, "X-Chunk-Meta": meta})
+    wav = build_wav(sine_pcm(1))
+    # Act
+    broken = await put(b"RIFFxxxx", sha256_hex(b"RIFFxxxx"))
+    mismatched = await put(wav, "0" * 64)
+    # Assert
+    assert broken.status_code == 422
+    assert (broken.json()["code"], broken.json()["error"]) == ("VALIDATION", "invalid wav")
+    assert mismatched.status_code == 422
+    assert (mismatched.json()["code"], mismatched.json()["error"]) == ("VALIDATION", "sha256 header mismatch")
+    assert (await put(wav, sha256_hex(wav))).status_code == 201          # 同じメタデータで、正しい本文と sha256 なら通る
 
 
 async def test_list_and_finalize(client: httpx.AsyncClient, ctx: AppContext) -> None:
