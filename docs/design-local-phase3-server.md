@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 347 個。うち Phase 2 から引き継ぐ 12 ファイルに 217 個、本書で足す 6 ファイルに 130 個。pytest が展開して集めるのは 462 件）が Fake Provider による pytest で全件通過することを確認している（2026-12-12、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は `scripts/verify-design-docs.sh server`。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 386 個。うち Phase 2 から引き継ぐ 12 ファイルに 252 個、本書で足す 6 ファイルに 134 個。pytest が展開して集めるのは 557 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-23、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -21,7 +21,7 @@
 
 ## 1.1 依存の追加 `pyproject.toml`（変更）
 
-Phase 3 の機能はどれも任意の依存（extras）で有効になる。入っていなければその機能だけが無効になり、サーバーは Phase 2 と同じに動く。
+Phase 3 の機能はどれも任意の依存（extras）で有効になる。入っていなければその機能だけが無効になり、サーバーは Phase 2 と同じに動く。実行時・開発用の依存と `flac`・`lan` は、検証した版の次のメジャー版の手前を上限にする（確認項目書 DP-04。2026-12-23 に確かめた版は cryptography 51.0.1・soundfile 0.14.0・numpy 2.4.6（Python 3.11）と 2.5.5（3.12・3.14））。ML の `stt`・`cuda`・`diarization` は DP-06 で決める。
 
 ```toml
 # pyproject.toml
@@ -42,10 +42,10 @@ dependencies = [
 [project.optional-dependencies]
 stt = ["faster-whisper>=1.0", "onnxruntime>=1.17"]
 cuda = ["faster-whisper>=1.0", "onnxruntime-gpu>=1.17"]
-flac = ["soundfile>=0.12", "numpy>=1.26"]
-lan = ["cryptography>=42"]
+flac = ["soundfile>=0.12,<1", "numpy>=1.26,<3"]
+lan = ["cryptography>=42,<52"]
 diarization = ["pyannote.audio>=3.1,<4.1"]   # 4.1 以降はテレメトリ（§12 の表「通信」）の止め方を確かめていない
-dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "anyio>=4,<5", "cryptography>=42", "soundfile>=0.12", "numpy>=1.26"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "anyio>=4,<5", "cryptography>=42,<52", "soundfile>=0.12,<1", "numpy>=1.26,<3"]
 
 [project.scripts]
 minutes-local = "minutes_local.__main__:main"
@@ -119,7 +119,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * `settings.language == "auto"` のとき Chunk ごとに判定。確信度 < 0.6（設定値）なら会議の主言語（`meetings.language_ratio_json` の最大）にフォールバック、主言語未確定なら `ja`。主言語は音声の読み取り・判定を待った後に比率を読み直して決める（読む前の会議の行は、その間に完了した Chunk の比率を見ない）
 * `meetings.language_ratio_json`：セグメントの `language` 列の時間加重比率 `{"ja": 0.7, "en": 0.3}`。STT 完了ごと（やり直しの STT に失敗して `failed` にしたとき、その Chunk を再試行で `queued` に戻したときも）に更新。数えるのは次の merge が公開する行で、merge が除いた行（`dup_of`・`echo_of`）は数えず、撮り直し・STT の再実行の入れ替え待ちは `staged_segments` の行で数え、再実行でやり直しを待つ Chunk の前の行（merge 済み）は数えない（公開中の行は消さずに残す。§8 `request_rerun_stt`。やり直しの STT に失敗した Chunk は、除外すると前の行のまま merge するので数える）。再実行は比率を空に戻し、確信度の低い Chunk は、やり直しの結果の主言語にフォールバックする（前の実行の主言語に戻らない）
 * 要約の言語：主言語比率 ≥ 0.6 なら主言語で system prompt を選ぶ。混在（< 0.6）なら `settings.summary_language`（既定 `ja`）に従い、プロンプトに「他言語の発言は原文のまま引用する」注記を加える
-* Merger の類似度は既に言語別（文字 / 単語）。エコー検出も同じ関数を使う
+* Merger の類似度は既に言語別（文字 / 単語）。エコー検出も同じ関数を使う（英語の単語は、空白の無い `normalized_text` ではなく `text` から取る。Phase 2 §18.2）
 * 実測項目：短い Chunk（部分 Chunk）での判定精度、混在 Chunk の認識品質
 
 ## 2.4 FLAC 事後圧縮と高度な復旧
@@ -1354,6 +1354,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -1639,8 +1640,13 @@ class JobRunner:
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-                async with self.ctx.db.write() as conn:
-                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                try:
+                    async with self.ctx.db.write() as conn:
+                        repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+                except sqlite3.Error:
+                    # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
+                    # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
+                    log.exception("lease renewal for job %s failed; retrying", job_id)
         except asyncio.CancelledError:
             return
 
@@ -2173,11 +2179,11 @@ from __future__ import annotations
 
 from ..db.models import Segment
 from .dedupe import Candidate, similarity, time_overlap_ratio
-from .normalize import normalize
+from .normalize import normalize, normalize_words
 
 
 def _cand(s: Segment) -> Candidate:
-    return Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), s.confidence or 0.0)
+    return Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0)
 
 
 def detect_echo(mic: list[Segment], system: list[Segment], *, overlap_ratio: float, text_similarity: float) -> dict[str, str]:
@@ -2194,7 +2200,7 @@ def detect_echo(mic: list[Segment], system: list[Segment], *, overlap_ratio: flo
                 continue
             if time_overlap_ratio(mc, sc) < overlap_ratio:
                 continue
-            sim = similarity(mc.norm, sc.norm)
+            sim = similarity(mc, sc)
             if sim >= text_similarity and (best is None or sim > best[0]):
                 best = (sim, sc.id)
         if best is not None:
@@ -2215,7 +2221,7 @@ from ..db import repo, repo_phase3
 from ..db.models import Segment
 from .dedupe import Candidate, decide_pair
 from .echo import detect_echo
-from .normalize import normalize
+from .normalize import normalize, normalize_words, segment_refs
 
 
 @dataclass(frozen=True)
@@ -2228,7 +2234,7 @@ class MergeReport:
 
 def _candidates(segments: list[Segment]) -> list[Candidate]:
     return [
-        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), s.confidence or 0.0)
+        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0)
         for s in segments
     ]
 
@@ -2326,14 +2332,15 @@ def render_lines(conn: sqlite3.Connection, meeting_id: str, version: int) -> tup
     return lines, gaps
 
 
-def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap], id_len: int = 8) -> str:
+def format_for_llm(lines: list[TranscriptLine], gaps: list[Gap]) -> str:
     """[mm:ss] [source] [S1:名前] [seg:id] text。話者は割当済みのときだけ付ける（Invariant 9）。"""
+    refs = segment_refs(ln.segment_id for ln in lines)
     rows: list[tuple[int, str]] = []
     for ln in lines:
         speaker = ""
         if ln.speaker_id:
             speaker = f" [{ln.speaker_id}:{ln.speaker_name}]" if ln.speaker_name else f" [{ln.speaker_id}]"
-        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}]{speaker} [seg:{ln.segment_id[:id_len]}] {ln.text}"))
+        rows.append((ln.start_ms, f"[{_mmss(ln.start_ms)}] [{ln.source}]{speaker} [seg:{refs[ln.segment_id]}] {ln.text}"))
     for g in gaps:
         rows.append((g.start_ms, f"[{_mmss(g.start_ms)}] [{g.source}] [seg:—] （この区間は文字起こしに失敗しました）"))
     rows.sort(key=lambda r: r[0])
@@ -3439,6 +3446,7 @@ def certificate_hostnames(cert_path: Path) -> list[str]:
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 from collections.abc import Awaitable, Callable
 
@@ -3452,6 +3460,8 @@ from ..auth.users import LOCAL_USER_ID, find_user_by_token
 from ..db import repo_phase3
 from ..jobs.context import AppContext
 from .common import error_body
+
+log = logging.getLogger(__name__)
 
 CSP = (
     "default-src 'self'; connect-src 'self' http://127.0.0.1:43117 http://localhost:43117; "
@@ -3493,7 +3503,9 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
         try:
             response = await call_next(request)
         except Exception:
-            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない
+            # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない。
+            # 原因はサーバーのログにだけ残す。書くのはメソッドとパスまで（クエリ・ヘッダは書かない。パスは %r で改行を無害にする）
+            log.exception("unhandled error: %s %r", request.method, path)
             return JSONResponse(error_body("INTERNAL", "internal server error"), status_code=500)
         response.headers["Content-Security-Policy"] = CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -3559,6 +3571,8 @@ def _ownership_denied(path: str, user_id: str, ctx: AppContext) -> bool:
 ## 20.2 Phase 1 互換ルート `api/routes_phase1.py`（変更）
 
 変更点：(1) `POST /meetings` が `local_user_id` と `live_stt_enabled` を設定、(2) `PUT chunk` の保存先に利用者階層、登録後に Live フック、(3) `GET /chunks` が `missing` を `registered=false` で返す、(4) `finalize` が `meeting.json` を書く。レスポンス形状は不変。
+
+新しい Chunk の PUT は、書き込みロックの中で確かめ直すとき（Phase 2 §21.2「同じ番号の PUT の重なり」）に会議の所有者も照合する。§20.1 の所有者の照合はロックを待つ前に済んでいるので、待つ間に会議が削除され、別の利用者が同じ ID で作り直すと、照合していない会議に録音を書いてしまう。所有者が変わっていれば `404` を返す。確定は Phase 2 と同じく会議の行（`created_at`）と Chunk の行の集合で確かめ直すので、作り直された会議を確定しない。照合の結果（`missing` / `verified`）は、Phase 2 と違い件数の 409 より前の別のトランザクションで書く（§2.4 逆同期）。行の `id` で書くので、作り直された会議の Chunk には触れない。
 
 ```python
 # minutes_local/api/routes_phase1.py
@@ -3763,8 +3777,8 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         if not intact:
             # 修復・逆同期（§2.4）：登録済みだがファイルが失われた・壊れた。内容は同じ（sha256 一致）なので WAV として書き戻す。
             # 圧縮済みだった Chunk も WAV に戻る。確定後の会議でも受け付ける。
-            # 照合の間に会議・Chunk が削除されていれば書き戻さない。削除は DB のコミット後に rmtree するので、
-            # 書き込みロック下で確かめ直し、書き戻しもロックの中で行う（消えた録音を作り直さない。Phase 2 server §21.2 と同じ）
+            # 照合の間に会議・Chunk が削除されていれば書き戻さない。削除は録音も行も書き込みロックの中で消すので、
+            # 同じロックの下で確かめ直し、書き戻しもロックの中で行う（消えた録音を作り直さない。Phase 2 server §21.2 と同じ）
             rel = chunk_relative_path(meeting_id, source, sequence_no, meeting.local_user_id)
             repaired = {"local_path": rel, "codec": "wav", "sha256_flac": None, "size_bytes": len(data), "save_status": "registered"}
             async with ctx.db.write() as conn:
@@ -3790,12 +3804,6 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
 
     rel = chunk_relative_path(meeting_id, source, sequence_no, meeting.local_user_id)
-    try:
-        write_atomic(ctx.settings.data_dir, rel, data)
-    except OSError as e:
-        if e.errno == errno.ENOSPC:
-            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-        raise
     duration_ms = round(header.sample_count / 16)
     chunk = AudioChunk(
         id=repo.new_id(), meeting_id=meeting_id, source=source, sequence_no=sequence_no,  # type: ignore[arg-type]
@@ -3812,16 +3820,31 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
 
     live_job: str | None = None
     async with ctx.db.write() as conn:
-        # 読み取り後に finalize が確定させた場合に備え、書き込みロック下で状態を確かめ直す
-        current = repo.get_meeting(conn, meeting_id)
-        if current is None or current.status not in OPEN_STATUSES:
-            return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
+        # 読み取った後に会議が削除・確定された場合と、同じ番号の PUT が先に登録した場合に備え、書き込みロック下で確かめ直す
+        latest = repo.get_meeting(conn, meeting_id)
+        if latest is None or latest.local_user_id != meeting.local_user_id:
+            # 所有者の照合（app.py の _ownership_denied）はロックを待つ前に済んでいる。削除された後に別の利用者が同じ ID で作り直した
+            # 会議には書かない（rel も前の所有者のパス）
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        registered = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
+        if registered is not None and registered.sha256 != sha:
+            return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "chunk exists with different content"), status_code=409)
+        if registered is None:
+            if latest.status not in OPEN_STATUSES:
+                return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
+            # ファイルも同じロックの中で書く。外で書くと、内容の違う PUT が重なったとき、先に登録した行のファイルを後の PUT が上書きする
+            try:
+                write_atomic(ctx.settings.data_dir, rel, data)
+            except OSError as e:
+                if e.errno == errno.ENOSPC:
+                    return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+                raise
         stored = repo.upsert_chunk(conn, chunk)
         if isinstance(drift, (int, float)) and not isinstance(drift, bool) and math.isfinite(drift):
             # 冪等再送で重複しないよう INSERT OR IGNORE（UNIQUE (meeting_id, source, sequence_no)）
             repo.insert_sync_sample(conn, meeting_id, source, sequence_no, sampled_at, float(drift))
         if stored.id == chunk.id:
-            live_job = live.on_chunk_registered(conn, ctx, meeting, stored)
+            live_job = live.on_chunk_registered(conn, ctx, latest, stored)     # ロックの下で読み直した会議で決める
     if live_job is not None:
         ctx.events.publish(meeting_id, {"type": "progress", "jobType": "live_transcribe_chunk", "done": 0, "total": 1})
     return JSONResponse(_chunk_response(stored), status_code=201 if stored.id == chunk.id else 200)
@@ -3884,14 +3907,17 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "missing or corrupted chunks", ", ".join(missing)), status_code=409)
     transitioned = False
     async with ctx.db.write() as conn:
-        # 先に確定した値を正とする。書き込みロック下で状態と件数を確かめ直し、2 回目以降は更新しない
+        # 先に確定した値を正とする。書き込みロック下で確かめ直し、2 回目以降は更新しない
         current = repo.get_meeting(conn, meeting_id)
-        # 照合の間に削除された会議を「確定した」と返さない（Phase 2 §21.2 と同じ）
-        if current is None:
+        # 照合の間に削除された会議を「確定した」と返さない。同じ ID で作り直された会議（作成時刻が違う）も、照合した会議ではない。
+        # Chunk 0 件の会議は下の Chunk の比較では見分けられないので、会議の行でも確かめる（Phase 2 §21.2 と同じ）
+        if current is None or current.created_at != meeting.created_at:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        # 確定するのは照合した Chunk の行だけ。件数で比べると、入れ替わった行を照合せずに確定する
+        if (current.status in OPEN_STATUSES
+                and {(c.id, c.sha256) for c in repo.list_chunks(conn, meeting_id)} != {(c.id, c.sha256) for c in chunks}):
+            return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
         if current.status in OPEN_STATUSES:
-            if len(repo.list_chunks(conn, meeting_id)) != len(chunks):
-                return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
             repo.update_meeting(conn, meeting_id, status="finalized", ended_at=req.endedAtEpochMs, total_audio_frames=req.totalAudioFrames,
                                 stop_reason=req.stopReason, stop_detected_at=req.stopDetectedAtEpochMs)
             pipeline.on_finalized(conn, meeting_id, ctx.diarization_active)
@@ -3917,7 +3943,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 ## 20.3 会議ルート `api/routes_meetings.py`（変更）
 
-変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。
+変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま。確定前の会議は 422）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。削除（録音を消してから会議の行を消す。消せなければ 500 で会議が残る）とノートの `If-Match`（必須。無ければ 428）は Phase 2 §21.3 と同じで、消すディレクトリだけが利用者階層（`recordings/{userId}/{meetingId}`）になる。
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -3925,7 +3951,10 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
@@ -3940,6 +3969,9 @@ from ..storage.files import meeting_dir
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
+
+# If-Match に載せるノートの revision（0 以上の 10 進数）。str.isdigit() は「²」も通し、int() は 4300 桁を超えると例外になる
+REVISION = re.compile(r"[0-9]{1,18}")
 
 
 class RerunRequest(BaseModel):
@@ -3998,6 +4030,15 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
+def _remove_recordings(path: Path) -> None:
+    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(path)
+
+
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request) -> Response:
     ctx = get_ctx(request)
@@ -4005,8 +4046,11 @@ async def delete_meeting(meeting_id: str, request: Request) -> Response:
         m = repo.get_meeting(conn, meeting_id)
         if m is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
+        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
+        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
+        _remove_recordings(ctx.settings.data_dir / meeting_dir(meeting_id, m.local_user_id))
         repo.delete_meeting(conn, meeting_id)
-    shutil.rmtree(ctx.settings.data_dir / meeting_dir(meeting_id, m.local_user_id), ignore_errors=True)
     return Response(status_code=204)
 
 
@@ -4097,11 +4141,15 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
 async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
                     if_match: str | None = Header(default=None)) -> Any:
     ctx = get_ctx(request)
-    expected = int(if_match) if if_match and if_match.isdigit() else None
+    # If-Match は必須（基本設計 §14）。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消す
+    if if_match is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
+    if REVISION.fullmatch(if_match) is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match must be a revision number"), status_code=422)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), expected, req.lastAppliedSummaryVersion)
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion)
     if n is None:
         return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
@@ -4285,7 +4333,7 @@ from fastapi.responses import JSONResponse
 
 from ..db import repo, repo_phase3
 from ..jobs import pipeline
-from .common import error_body, get_ctx
+from .common import POST_FINALIZE_STATUSES, error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
 
@@ -4337,9 +4385,14 @@ async def retry(job_id: str, request: Request) -> Any:
 async def exclude_failed(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
-        if repo.get_meeting(conn, meeting_id) is None:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None:
             # 確かめないと、merge ジョブの挿入が外部キー違反になり 500 を返す
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        if m.status not in POST_FINALIZE_STATUSES:
+            # 確定前（録音中）に通すと、Chunk がまだ 1 件も無い会議に merge が作られて transcribed に進み、以後の Chunk の PUT が
+            # 「確定済み」の 409 になる。0 件で確定した会議の merge は on_finalized が作る
+            return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
         n = pipeline.exclude_failed(conn, meeting_id)
     return {"meetingId": meeting_id, "excluded": n}
 ```
@@ -4755,7 +4808,6 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     with ctx.db.read() as conn:
         chunk = pipeline.job_of_chunk(conn, job)
         existing = repo_phase3.segments_of_chunk(conn, chunk.id)
-        meeting = repo.get_meeting(conn, job.meeting_id)
     # 再利用するのは Live の結果だけ。Chunk が既に completed なら、既存の segments は前の attempt の確定結果
     # （コミット後に lease 切れで回収されたジョブの再試行）なので、Phase 2 と同じく撮り直して置き換える（Phase 2 詳細設計 §14）。
     # merge を通った行（merge_reason が付く）は、STT の再実行（request_rerun_stt）が残した前の結果で、Live の結果ではない。
@@ -4812,7 +4864,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge が先に終わっていると、
         # 残した行が一意制約で作り直しを止める（Phase 2 §12 handle_transcribe）
         repo.delete_finished_job(conn, chunk.meeting_id, "merge_transcript")
-        if meeting is not None and meeting.stt_model_used is None:
+        # 会議のモデルが未記録のときだけ記録する。STT の前に読んだ meeting では決めない（その間に別のジョブの OOM で落としたモデルを
+        # 元に戻し、残りの Chunk がまた OOM になる。Runner の _downgrade_stt。Phase 2 §20 と同じ）
+        latest = repo.get_meeting(conn, chunk.meeting_id)
+        if latest is not None and latest.stt_model_used is None:
             repo.update_meeting(conn, chunk.meeting_id, stt_model_used=model_name)
         repo.record_metric(conn, "stt_seconds", chunk.duration_ms / 1000, model_name=model_name, meeting_id=chunk.meeting_id)
         if result.model_load_ms:
@@ -5416,7 +5471,9 @@ def rotate_token(path: Path) -> str:
             os.fchmod(fd, 0o600)
         else:
             os.chmod(path, 0o600)
-        os.write(fd, token.encode("ascii"))
+        rest = token.encode("ascii")
+        while rest:      # os.write は途中までしか書かないことがある。全部書けるまで続け、失敗（ディスク満杯など）は送出する
+            rest = rest[os.write(fd, rest):]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -5937,6 +5994,18 @@ if __name__ == "__main__":
 
 Phase 2 §23.1 の `tests/conftest.py` を、Phase 3 の Fake（話者分離・言語判定・コーデック）を注入できる `ctx3` / `client3` / `runner3` 付きに差し替える。既定の `ctx` は Phase 2 と同じ構成（Phase 3 の Provider なし）にし、Phase 2 のテスト（§23）がそのまま通ることを回帰条件とする。物理パスを見るテストは `conftest.py` の `recording_dir()`（Phase 3 は利用者階層を挟む）を通すので変更不要。唯一の例外は `test_phase1_contract.py` の「ファイルの物理パス」の期待値で、§2.5 の利用者階層に合わせて更新する（API 契約は不変）。
 
+**ほかの Python の版で確かめる。** `scripts/verify-design-docs.sh` は、作業ディレクトリに仮想環境（`venv`）が無ければ Python 3.12 で作り、あればそれを使う。別の版では、その版の仮想環境を先に置いた作業ディレクトリを `VERIFY_DIR` で渡す。依存の導入・コードブロックの展開・pyflakes・pytest はスクリプトが同じように行い、Phase 2 の設計書に続けて本書を重ねて検証する（Phase 2 server §23.1 と同じ手順）。確かめる版は、`requires-python` の下限の系列（3.11.17）とリポジトリの `.venv` の版（3.14.7）。
+
+```bash
+for v in 3.11.17 3.14.7; do
+  d=$(mktemp -d)
+  uv venv --python "$v" "$d/venv"          # 入っていない版は uv が取得する
+  "$d/venv/bin/python" --version           # Python 3.11.17 / Python 3.14.7
+  VERIFY_DIR="$d" scripts/verify-design-docs.sh server || break   # 失敗したら $d を調べる（VERIFY_DIR は消されない）
+  rm -rf "$d"
+done
+```
+
 ```python
 # tests/conftest.py
 from __future__ import annotations
@@ -6143,10 +6212,14 @@ ChunkFactory = Callable[[float], bytes]
 """Phase 2 §23.3 と同一。Phase 3 の利用者階層に合わせ物理パスの期待値だけ更新（API 契約は不変）。"""
 from __future__ import annotations
 
+import base64
+import json
+
 import httpx
 
 from minutes_local.db import repo
 from minutes_local.jobs.context import AppContext
+from minutes_local.storage.files import build_wav, sha256_hex
 from tests.conftest import BASE, TOKEN, create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
@@ -6188,13 +6261,26 @@ async def test_put_chunk_idempotent_and_conflict(client: httpx.AsyncClient, ctx:
 
 
 async def test_put_chunk_rejects_invalid_wav_and_bad_hash(client: httpx.AsyncClient) -> None:
+    """壊れた WAV と、本文と違う sha256 をそれぞれ断る。ほかのヘッダは正しくし、理由も見る（ヘッダの欠落でも 422 になるので、それでは通さない）。"""
+    # Arrange: 1 秒の正しい Chunk のメタデータ
     await create_meeting(client)
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=b"RIFFxxxx", headers={"Content-Type": "audio/wav"})
-    assert r.status_code == 422
-    from minutes_local.storage.files import build_wav
-    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=build_wav(sine_pcm(1)),
-                         headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": "0" * 64})
-    assert r.status_code == 422
+    meta = base64.urlsafe_b64encode(json.dumps({
+        "meetingId": "m-1", "source": "mic", "sequenceNo": 0, "sampleCount": 16000,
+        "startOffsetMs": 0, "endOffsetMs": 1000, "vadScore": 0.5, "hasVoice": True}).encode()).decode().rstrip("=")
+
+    async def put(content: bytes, sha256: str) -> httpx.Response:
+        return await client.put("/v1/meetings/m-1/chunks/mic/0", content=content,
+                                headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": sha256, "X-Chunk-Meta": meta})
+    wav = build_wav(sine_pcm(1))
+    # Act
+    broken = await put(b"RIFFxxxx", sha256_hex(b"RIFFxxxx"))
+    mismatched = await put(wav, "0" * 64)
+    # Assert
+    assert broken.status_code == 422
+    assert (broken.json()["code"], broken.json()["error"]) == ("VALIDATION", "invalid wav")
+    assert mismatched.status_code == 422
+    assert (mismatched.json()["code"], mismatched.json()["error"]) == ("VALIDATION", "sha256 header mismatch")
+    assert (await put(wav, sha256_hex(wav))).status_code == 201          # 同じメタデータで、正しい本文と sha256 なら通る
 
 
 async def test_list_and_finalize(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -6603,6 +6689,7 @@ from minutes_local.jobs.pipeline import on_diarize_finished, request_rerun_stt
 from minutes_local.jobs.retry import InvalidAudioError, JobTimeoutError, ModelMissingError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import sweep_once
+from minutes_local.merge.echo import detect_echo
 from minutes_local.merge.merger import format_for_llm, render_lines, run_merge
 from minutes_local.merge.normalize import normalize
 from minutes_local.stt.fake_provider import FakeSTTProvider
@@ -6909,6 +6996,15 @@ async def test_echo_from_system_is_dropped_on_mic(ctx3: AppContext) -> None:
         rows = {r["id"]: (r["merged_version"], r["merge_reason"]) for r in conn.execute("SELECT id, merged_version, merge_reason FROM transcript_segments").fetchall()}
     assert report.echo == 1 and report.kept == 2
     assert rows["m1"] == (None, "echo_of:s1") and rows["m2"] == (1, "kept") and rows["s1"] == (1, "kept")
+
+
+def test_english_echo_is_compared_by_words() -> None:
+    """英語のエコーも単語単位の類似度で見つける（Phase 2 §18.2 `similarity`）。空白の無い normalized_text では 1 語になり、1 語違うだけで 0 になる。"""
+    # Arrange: 8 語のうち 1 語だけ聞き違えたエコー
+    system = [_seg("s1", "system", "c-sys", 1000, 4000, "We should ship the new release on Friday.")]
+    mic = [_seg("m1", "mic", "c-mic", 1200, 4100, "We should ship this new release on Friday")]
+    # Act / Assert
+    assert detect_echo(mic, system, overlap_ratio=0.5, text_similarity=0.8) == {"m1": "s1"}
 
 
 # ---- 実 Provider の時刻の組み立て（pyannote 本体なしで確かめる。§12） ----
@@ -9412,6 +9508,7 @@ async def test_rebuild_tolerates_snapshot_that_is_not_an_object(client3: httpx.A
 # tests/test_users_lan.py
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 import sys
@@ -9423,10 +9520,10 @@ import pytest
 
 from minutes_local.auth.tls import certificate_hostnames, generate_self_signed
 from minutes_local.auth.users import create_user
-from minutes_local.db import repo_phase3
+from minutes_local.db import repo, repo_phase3
 from minutes_local.db.connection import now_ms
 from minutes_local.jobs.context import AppContext
-from tests.conftest import BASE, _client_for, create_meeting, put_chunk, sine_pcm
+from tests.conftest import BASE, _client_for, create_meeting, put_chunk, recording_dir, sine_pcm
 
 
 async def _two_users(ctx3: AppContext) -> tuple[tuple[str, str], tuple[str, str]]:
@@ -9484,6 +9581,37 @@ async def test_users_are_isolated(ctx3: AppContext) -> None:
     finally:
         await ca.aclose()
         await cb.aclose()
+
+
+async def test_put_waiting_for_the_lock_does_not_write_into_a_meeting_recreated_by_another_user(ctx3: AppContext,
+                                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """所有者の照合はロックを待つ前に済む。待つ間に会議が削除され、別の利用者が同じ ID で作り直したら、その会議に録音を書かずに 404 を返す。"""
+    # Arrange: alice の PUT が書き込みロックを待つ間に、同じ ID の会議が bob のものになる
+    (aid, ta), (bid, _) = await _two_users(ctx3)
+    ca = await _client_for(ctx3, ta)
+    read, real_get = asyncio.Event(), repo.get_chunk_by_key
+
+    def reading(*args: Any) -> Any:
+        read.set()
+        return real_get(*args)
+    try:
+        await create_meeting(ca, "m-a")
+        monkeypatch.setattr(repo, "get_chunk_by_key", reading)
+        async with ctx3.db.write() as conn:
+            putting = asyncio.create_task(put_chunk(ca, "m-a", 0, sine_pcm(1)))
+            await asyncio.wait_for(read.wait(), timeout=5)
+            meeting = repo.get_meeting(conn, "m-a")
+            repo.delete_meeting(conn, "m-a")
+            assert repo.insert_meeting(conn, meeting.model_copy(update={"local_user_id": bid}))
+        # Act
+        r = await putting
+    finally:
+        await ca.aclose()
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    with ctx3.db.read() as conn:
+        assert repo.list_chunks(conn, "m-a") == []
+    assert not (recording_dir(ctx3, "m-a", aid) / "mic").exists()
 
 
 async def test_fair_lease_prefers_user_with_fewer_running_jobs(ctx3: AppContext) -> None:
@@ -9773,7 +9901,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§8 `rerun_merge_for_staged`。Phase 2 のテストを Phase 3 の pipeline で実行） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`（Phase 2 §23） |
 | 分離失敗 / モデル未配置 / プロセスごと落ち続けても merge へ | `test_diarize_failure_does_not_block_merge`、`test_diarize_model_missing_does_not_wait`、`test_diarize_that_keeps_crashing_does_not_block_merge` |
 | 実 Provider：無音 Chunk を挟んでも話者区間の時刻がずれない、上限は `max_speakers`、一時ファイルはデータディレクトリの中 | `test_assemble_timeline_pads_gaps_with_silence`、`test_pyannote_provider_keeps_absolute_time_across_skipped_chunk`、`test_speaker_after_silent_chunk_is_not_shifted` |
-| エコー除去 | `test_echo_from_system_is_dropped_on_mic` |
+| エコー除去（英語は単語単位で比べる） | `test_echo_from_system_is_dropped_on_mic`、`test_english_echo_is_compared_by_words` |
 | Chunk 単位言語判定・比率・混在時の要約言語 | `test_auto_detects_per_chunk_and_mixed_summary_language`、`test_dominant_language_selects_prompt`、`test_resolve_chunk_language_rules` |
 | STT の再実行中の言語比率はやり直しの結果（staged）で数え、公開中の前の行は残す。確信度の低い Chunk はやり直しの主言語にフォールバックする（§2.3・`repo_phase3.language_ratio`） | `test_rerun_language_ratio_counts_staged_results` |
 | やり直しの STT に失敗して failed にした Chunk は前の行を数え直し、その比率を保存する（§8 `on_transcribe_failed`） | `test_failed_rerun_chunk_counts_its_previous_rows_in_saved_ratio` |
@@ -9797,6 +9925,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 復旧の控えは警告を出してから消す。警告の前に止まっても次の起動がもう一度知らせる（§2.4・§22 `_warn_recovery`） | `test_recovery_warning_survives_exit_before_it_is_printed` |
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
+| PUT がロックを待つ間に別の利用者が同じ ID で作り直した会議には書かない（§20.2） | `test_put_waiting_for_the_lock_does_not_write_into_a_meeting_recreated_by_another_user` |
 | CLI：同名の利用者の拒否と削除、serve の動作中は `doctor --rebuild` を断る | `test_user_cli_rejects_duplicate_name_and_removes_user`、`test_doctor_rebuild_refuses_while_server_is_running` |
 | CLI：serve より先の `doctor --init-tls`・`user add` も、データディレクトリを作成の瞬間から 0700 にし、既にあれば鍵を作る・DB を開く前に締める。鍵は新しいファイルに作成の時点から 0600 で書いてから置き換える（その場で書き直すと、書き込みの失敗で前の鍵を失い、緩かった間に開かれた記述子から新しい鍵が読める。§19 `generate_self_signed`・§22 `_cmd_doctor`・`_cmd_user`） | `test_generate_self_signed_creates_key_owner_only_from_creation`、`test_generate_self_signed_keeps_old_key_when_writing_new_key_fails`、`test_cli_before_serve_creates_data_dir_owner_only`、`test_cli_before_serve_tightens_existing_data_dir_first` |
 | マイグレーション 009〜012 | `test_apply_phase3_moves_files_and_extends_job_types`、`test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id` |
