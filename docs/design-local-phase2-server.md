@@ -5,7 +5,8 @@
 **対となる文書:** Phase 2 詳細設計書 ── ブラウザ側（`docs/design-local-phase2-client.md`）。
 **配置:** `docs/design-local-phase2-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。
-**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 13 ファイル 131 件が Python 3.12 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-11-13、§23）。再現は `scripts/verify-design-docs.sh server`。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
+**実装状態:** 2026-12-23 に `__main__.py` 以外を `minutes_local/`・`tests/` へ並置した（§1.2 の 1・2）。動いているサーバーは今も Phase 1 の `phase1.py`。本書のコードブロックを変えたらリポジトリのファイルにも同じ変更を当てる（照合は `design-doc-sync` スキルのスクリプトに本書を渡す）。
+**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 320 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-23、§23）。再現は `scripts/verify-design-docs.sh server`。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
 
 ---
 
@@ -35,13 +36,19 @@
 
 リポジトリには Phase 1 の実機確認用サーバーが既にある（`minutes_local/phase1.py` 1 ファイル、`minutes_local/__main__.py`、`server_tests/test_phase1_api.py` 12 件、`pyproject.toml` の名前は `minutes-local-phase1`）。本書の実装はこれを**置き換える**。Step 2-a（§25）で次の順に行う。
 
+**進み具合（2026-12-23）：** 1・2 は済み。3 以降は既定の起動方法とデータの場所が変わるので、利用者の承認を得てから行う。
+
 | # | 作業 | 完了の確かめ方 |
 | --- | --- | --- |
 | 1 | 本書のパッケージ構成（`minutes_local/api/` ほか）を `phase1.py` と並べて追加する。この時点では `phase1.py` と `__main__.py` を変えない | 既存の `server_tests` 12 件が通ったまま |
-| 2 | `tests/`（本書 §23）を追加し、`pyproject.toml` を §2 の内容にする（`testpaths = ["tests"]`、依存に `httpx`・`psutil`、dev に `pytest-asyncio`） | `tests/test_phase1_contract.py` と `tests/test_phase1_server_compat.py`（§23.3.1）が通る |
-| 3 | `__main__.py` を §22 の CLI に差し替え、`phase1.py` と `server_tests/` を削除する | `server_tests` の 12 件の内容は `tests/test_phase1_server_compat.py` に移してある（§23.3.1 の対応表）。削除後に `pytest` が全件通る |
-| 4 | 実データでの確認。**データディレクトリの既定値が変わる**：Phase 1 は `private/phase1-data/`（リポジトリ内）、本書は OS の利用者データディレクトリ（§5）。既存の録音を引き継ぐには `MINUTES_DATA_DIR=private/phase1-data` を付けて起動する | 既存会議が `GET /v1/meetings` に出る。`doctor` が `sqlite` の場所を表示する。既存 DB は §7 の列補完で上がり、行は保たれる |
-| 5 | 起動コマンドの変更を README に反映する：`python -m minutes_local` → `python -m minutes_local serve`（または `minutes-local serve`） | README の手順どおりに起動してブラウザから PUT が届く |
+| 2 | `tests/`（本書 §23）を追加し、`pyproject.toml` を §2 の内容にする（依存に `httpx`・`psutil`、dev に `pytest-asyncio`）。3 までの間は `testpaths = ["server_tests", "tests"]` とし、3 を前提にする 5 件（下の注）を `addopts` の `--deselect` で除く | 除いた 5 件（12 ケース）のほかは `tests/` が全件通る。`server_tests` 12 件も通ったまま |
+| 3 | `__main__.py` を §22 の CLI に差し替え、`phase1.py` と `server_tests/` を削除し、`minutes_local/__init__.py` を空にする。`pyproject.toml` の `testpaths` を `["tests"]` にして `addopts` を消す | `server_tests` の 12 件の内容は `tests/test_phase1_server_compat.py` に移してある（§23.3.1 の対応表）。削除後に `pytest` が全件通る |
+| 4 | 実データでの確認。**データディレクトリの既定値が変わる**：Phase 1 は `private/phase1-data/`（リポジトリ内）、本書は OS の利用者データディレクトリ（§5）。既存の録音を引き継ぐには `MINUTES_DATA_DIR=private/phase1-data` を付けて起動する。**先に控えを取る**：初回の `serve` は DB を移行し、`resume_finalized`（§14）が確定済みの会議をすべて `transcribing` に進めるので、起動しただけで状態が変わる | 既存会議が `GET /v1/meetings` に出る。`doctor` が `sqlite` の場所を表示する。既存 DB は §7 の列補完で上がり、行は保たれる |
+| 5 | 起動コマンドの変更を README に反映する：`python -m minutes_local` → `python -m minutes_local serve`。`minutes-local serve` は使えない：uv は `[build-system]` の無いプロジェクトの `[project.scripts]` を入れない（`uv sync` が警告を出す。2026-12-23 に uv 0.13.4 で確認）。コマンドとして入れるなら `[build-system]` を足す（ビルド用の依存が増えるので利用者の確認が要る） | README の手順どおりに起動してブラウザから PUT が届く |
+
+**注：3 までの間は通らないテスト（5 件・12 ケース）。** `test_imports.py` の `test_begin_only_in_connection`（`phase1.py` が `BEGIN IMMEDIATE` を持つ）と、`test_phase1_server_compat.py` の、新しい CLI の `main([...])` を呼ぶ 4 件（`test_serve_refuses_non_loopback_bind_before_touching_anything`・`test_serve_accepts_loopback_bind`・`test_serve_refuses_network_data_dir_before_touching_anything`・`test_cli_refuses_windows_python_without_mkdir_acl_before_touching_data_dir`）。テストは弱めず、`addopts` で除いて 3 で戻す。
+
+**4 の事前確認（2026-12-23）：** `private/phase1-data` の複製で、移行・録音の照合・`resume_finalized` を実行した。会議 11 件・Chunk 85 件の行と元の列の値は保たれ、`meetings` に `stop_reason`・`stop_detected_at` が増えた。11 件とも録音の照合が通り、VAD ジョブ 85 件ができて全会議が `transcribing` に進んだ。原本では実行していない。
 
 ブラウザ側から見た挙動は変えない：CORS の許可元（`http://127.0.0.1:5173`）、起動のたびのトークン再生成、各エンドポイントの検証規則（§21.1・§21.2）。ここが緩むと Phase 1 の実機確認（T4）の前提が崩れるので、§23.3.1 のテストで固定する。
 
@@ -56,24 +63,26 @@ name = "minutes-local"
 version = "0.2.0"
 description = "議事録アプリ ローカル常駐サーバー（Phase 2）"
 requires-python = ">=3.11"
+# FastAPI は pydantic v1 も許すが、model_validator と Field(strict=) を使うので v2 を明示する。版そのものは uv.lock で固定する
 dependencies = [
-  "fastapi>=0.115",
-  "uvicorn[standard]>=0.30",
-  "httpx>=0.27",
-  "pydantic>=2.7",
-  "psutil>=5.9",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "psutil>=5.9,<8",
 ]
 
 [project.optional-dependencies]
 stt = ["faster-whisper>=1.0", "onnxruntime>=1.17"]
 cuda = ["faster-whisper>=1.0", "onnxruntime-gpu>=1.17"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "anyio>=4"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "anyio>=4,<5"]
 
 [project.scripts]
 minutes-local = "minutes_local.__main__:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 ```
 
@@ -85,6 +94,8 @@ testpaths = ["tests"]
 | psutil | メモリ・CPU 検出 | なし |
 | faster-whisper | STT（extras。テストでは import しない） | なし（モデルは事前配置） |
 | onnxruntime | Silero VAD（extras） | なし |
+
+`uvicorn` に `[standard]` は付けない。連れてくる uvloop は使われず（`_cmd_serve` は `asyncio.run` で自前のループを作る、§22）、WebSocket（§23.2 の検査で import を禁じている）・`.env` の読み込み・自動リロードも使わない。上限は Phase 1 の `pyproject.toml` から引き継いだ（確認項目書 DP-04）。版そのものは `uv.lock` で固定する。
 
 ---
 
@@ -5131,13 +5142,16 @@ CORS_HEADERS = ["Authorization", "Content-Type", "X-Chunk-SHA256", "X-Chunk-Meta
 def create_app(ctx: AppContext, token: str) -> FastAPI:
     from . import routes_jobs, routes_meetings, routes_models, routes_phase1, sse
 
-    app = FastAPI(title="minutes-local", version=ctx.server_version, docs_url=None, redoc_url=None)
+    # API の仕様書は配らない（確認項目書 LG-09）。/v1/ の外なので認証が掛からず、openapi_url を残すと未認証で読める
+    app = FastAPI(title="minutes-local", version=ctx.server_version, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
     app.state.token = token
 
     @app.middleware("http")
     async def auth_and_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        path = request.url.path
+        # 認証が要るかは、ルータと同じ値で決める。request.url は Host ヘッダから組み立てるので、Host を検証しない版の Starlette では、
+        # 細工した Host（「127.0.0.1/x?」）で /v1/ の外に見せられ、トークンなしで通る
+        path: str = request.scope["path"]
         request.state.authenticated = _check_token(request, token)
         # OPTIONS（preflight）はトークンを運べないので認証しない（Phase 1 §12）
         if path.startswith("/v1/") and path != "/v1/health" and request.method != "OPTIONS" and not request.state.authenticated:
@@ -5189,8 +5203,10 @@ def _check_token(request: Request, token: str) -> bool:
 | CORS | `http://127.0.0.1:5173`（Vite の開発サーバー、Phase 1 §31.1）だけを許可する。`CORSMiddleware` を認証ミドルウェアより**後に**足して最も外側に置く | 開発時のブラウザアプリは API と別オリジン。401・422・500・507 にも CORS ヘッダが付かないと、ブラウザは応答を読めず `NETWORK` と区別できない（Phase 1 のクライアントは `UNAUTHORIZED` を見てトークン再入力へ誘導する） |
 | preflight | `OPTIONS` は認証しない | preflight は `Authorization` を運べない |
 | 許可ヘッダ | `Authorization` / `Content-Type` / `X-Chunk-SHA256` / `X-Chunk-Meta` / `If-Match` | `If-Match` はノートの楽観ロック（§21.3）。足し忘れるとノート保存だけが preflight で落ちる |
+| 認証の判定に使うパス | `request.scope["path"]`（ルータと同じ値）。`request.url` は使わない | `request.url` は Host ヘッダから組み立てる。Host を検証しない版の Starlette では、細工した Host で `/v1/` の外に見せられる |
 | 検証エラー | `RequestValidationError` は `422 {"error": "invalid request", "code": "VALIDATION"}` | FastAPI 既定の `{"detail": [...]}` はブラウザ側の `isApiErrorBody` を通らない |
 | 想定外の例外 | `500 {"error": "internal server error", "code": "INTERNAL"}`。詳細は本文に載せない | スタックトレースにパスや SQL が出る |
+| API の仕様書 | `/openapi.json`・`/docs`・`/redoc` は配らない（404）。Phase 1 の実装と同じ | 認証は `/v1/` だけに掛かるので、配ると未認証で読める（確認項目書 LG-09） |
 | アプリの配信 | `Settings.web_dir`（環境変数 `MINUTES_WEB_DIR`）に `index.html` があれば `/` で配信する。認証は `/v1/` だけ | 基本設計 §15。Phase 3 の LAN モードは同一オリジン配信を前提にする |
 
 **配信元を切り替えるときの注意：** IndexedDB はオリジンごとに別なので、`http://127.0.0.1:5173`（開発サーバー）で録音した未確定の会議は `http://127.0.0.1:43117/`（サーバー配信）からは見えない。確定待ちの会議が残っている間は配信元を切り替えない。
@@ -7070,6 +7086,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import Request
+from starlette.datastructures import URL
 
 from minutes_local.api.app import DEV_ORIGIN, create_app
 from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
@@ -7132,6 +7150,30 @@ async def test_error_responses_carry_cors_headers_and_api_error_body(ctx: AppCon
     # FastAPI 既定の {"detail": [...]} ではなく ApiErrorBody で返る
     assert invalid.status_code == 422 and invalid.json() == {"error": "invalid request", "code": "VALIDATION"}
     assert invalid.headers["access-control-allow-origin"] == DEV_ORIGIN
+
+
+async def test_auth_decision_uses_routed_path_not_request_url(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """認証が要るかは、ルータと同じ scope["path"] で決める。request.url は Host ヘッダから組み立てるので、Host を検証しない版の Starlette
+    （0.38.6 で確認）では、Host に「/x?」を混ぜると /v1/ の外のパスに見え、トークンなしで通る。"""
+    # Arrange: Host を検証する版（1.7.0 で確認）でも同じ状況になるよう、細工した Host で組み立てた request.url を再現する
+    monkeypatch.setattr(Request, "url", property(lambda _self: URL("http://127.0.0.1:43117/x?/v1/meetings")))
+    app = create_app(ctx, TOKEN)
+    # Act: トークンなし
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:
+        r = await c.get("/v1/meetings", headers={"Host": "127.0.0.1:43117/x?"})
+    # Assert
+    assert r.status_code == 401 and r.json()["code"] == "UNAUTHORIZED"
+
+
+async def test_api_schema_and_docs_are_not_served(ctx: AppContext) -> None:
+    """API の仕様書（/openapi.json・/docs・/redoc）を配らない（Phase 1 の実装と同じ。確認項目書 LG-09）。認証は /v1/ だけに掛かるので、配ると未認証で読める。"""
+    # Arrange
+    app = create_app(ctx, TOKEN)
+    # Act: トークンなし
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:
+        codes = {path: (await c.get(path)).status_code for path in ("/openapi.json", "/docs", "/redoc")}
+    # Assert
+    assert codes == {"/openapi.json": 404, "/docs": 404, "/redoc": 404}
 
 
 async def test_unhandled_exception_becomes_internal_error_body(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -11610,6 +11652,8 @@ async def test_exclude_failed_on_unknown_meeting_is_404(client: httpx.AsyncClien
 # 25. 実装順序
 
 基本設計 §29 の Step 2-a〜2-i に本書のセクションを対応付ける。
+
+`tests/conftest.py` は `jobs/handlers.py` と全 Fake Provider を読み込むので、2-a のテストを動かすには `__main__.py` 以外の 46 ファイルが要る（§1.2 の 1 で全部を並べる）。2-b 以降の自動テストも 2-a の時点で通る。2-b 以降に残るのは、各行の実機の確認と基本設計 §29 の完了判定である。
 
 | Step | 本書のセクション | 通過すべきテスト |
 | --- | --- | --- |
