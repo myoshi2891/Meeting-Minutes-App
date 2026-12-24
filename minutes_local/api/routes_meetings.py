@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
@@ -17,6 +17,7 @@ from ..db import repo
 from ..jobs import pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
+from .routes_jobs import job_events, jobs_event
 
 router = APIRouter(prefix="/v1")
 
@@ -80,7 +81,7 @@ def _remove_recordings(path: Path) -> None:
 
 
 @router.delete("/meetings/{meeting_id}", status_code=204)
-async def delete_meeting(meeting_id: str, request: Request, if_match: str | None = Header(default=None)) -> Response:
+async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[str | None, Header()] = None) -> Response:
     ctx = get_ctx(request)
     # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
     if if_match is None:
@@ -155,6 +156,10 @@ async def regenerate(meeting_id: str, request: Request) -> Any:
             return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
         pipeline.request_regenerate_summary(conn, meeting_id)
         jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
+        events = job_events(conn, [j.id for j in jobs])
+    # コミットの後に流す（retry と同じ。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま）
+    for target, event in events:
+        ctx.events.publish(target, event)
     return {"jobId": jobs[0].id if jobs else None}
 
 
@@ -173,6 +178,9 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
         restarted = repo.get_meeting(conn, meeting_id)
+        replaced = jobs_event(conn, meeting_id)
+    # ジョブは行ごと作り直した（前の id はもう無い）。今の全件を 1 つのイベントで流し、画面のジョブを置き換えさせる（job イベントでは消えた id を伝えられない）
+    ctx.events.publish(meeting_id, replaced)
     # 会議は transcribing に戻った。finalize と同じくコミットの後に流す（流さないと、開いている画面は最初のジョブが始まるまで前の状態のまま）
     if restarted is not None:
         ctx.events.publish(meeting_id, {"type": "meeting_status", "status": restarted.status})
@@ -194,7 +202,7 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
 
 @router.put("/meetings/{meeting_id}/notes")
 async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
-                    if_match: str | None = Header(default=None)) -> Any:
+                    if_match: Annotated[str | None, Header()] = None) -> Any:
     ctx = get_ctx(request)
     # If-Match は必須（基本設計 §14）。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消す
     if if_match is None:
@@ -235,6 +243,10 @@ async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int
         # 要約は自動では作り直さない（会議は transcribed に戻る。利用者が再生成を選ぶ）
         repo.delete_finished_job(conn, meeting_id, "merge_transcript")
         repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
+        events = job_events(conn, [job_id])
+    # コミットの後に流す（retry と同じ。流さないと、ジョブは lease されるまでイベントに出ない）
+    for target, event in events:
+        ctx.events.publish(target, event)
     return {"jobId": job_id}
 
 

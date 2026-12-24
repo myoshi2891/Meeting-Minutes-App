@@ -28,12 +28,21 @@ def job_events(conn: sqlite3.Connection, job_ids: list[str]) -> list[tuple[str, 
     return [(j.meeting_id, {"type": "job", "job": j.model_dump()}) for j in jobs if j is not None]
 
 
+def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
+    """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
+
+    1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
+    先に入れた「消した」が落ちる
+    """
+    return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
+
+
 @router.get("/meetings/{meeting_id}/jobs")
 async def list_jobs(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
         jobs = repo.list_jobs(conn, meeting_id)
-    counts = {s: 0 for s in STATUSES}
+    counts = dict.fromkeys(STATUSES, 0)
     for j in jobs:
         counts[j.status] += 1
     return {"meetingId": meeting_id, "jobs": [job_view(j) for j in jobs], "counts": counts}

@@ -10,7 +10,7 @@ import math
 import re
 import shutil
 import sqlite3
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
@@ -21,7 +21,7 @@ from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from ..jobs import pipeline
 from ..jobs.context import AppContext
-from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, write_atomic
+from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, sync_directories, write_atomic
 from .common import error_body, get_ctx, same_directory
 
 router = APIRouter(prefix="/v1")
@@ -143,8 +143,29 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
             if e.errno == errno.ENOSPC:
                 return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             raise
+    else:
+        failed = await _sync_stored(ctx, rel)
+        if failed is not None:
+            return failed
     body = {"meetingId": current.id, "status": current.status, "dataPath": f"recordings/{current.id}"}
     return JSONResponse(body, status_code=201 if created else 200)
+
+
+async def _sync_stored(ctx: AppContext, relative_path: str) -> JSONResponse | None:
+    """既にあるファイルを書き直さずに成功を返す前に、そのファイルのディレクトリを data_dir まで同期する。
+
+    前の書き込みが rename の後の同期に失敗していると（write_atomic が例外を上げ、500 を返した）、ファイルは見えていても電源断で失われうる。
+    あることだけを見て成功を返すと、ブラウザは保存できたものとして手元の録音を消しうる。内容は rename の前に同期してある。
+    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None
+    """
+    data_dir = ctx.settings.data_dir
+    try:
+        await asyncio.to_thread(sync_directories, (data_dir / relative_path).parent, data_dir)
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+        raise
+    return None
 
 
 def _is_int(value: Any) -> bool:
@@ -180,8 +201,8 @@ def _validate_meta(header: str, meeting_id: str, source: str, sequence_no: int, 
     return meta
 
 
-def _sync_sample(meta: dict[str, Any], duration_ms: int) -> tuple[int, float] | None:
-    """同期誤差サンプル（基本設計 §16.3.1）の (記録時刻, ずれ)。記録しないなら None。
+def _sync_sample(meta: dict[str, Any], duration_ms: int, received_at: int) -> tuple[int, float] | None:
+    """同期誤差サンプル（基本設計 §16.3.1）の (記録時刻, ずれ)。記録しないなら None。received_at は受け取った時刻（Chunk の created_at と同じ値）。
 
     frameClockDriftMs は Phase 1 の ChunkTimingMetadata に後から足した optional フィールドなので、欠落や非数値は 422 にせず無視する
     （Phase 1 クライアントがそのまま Phase 2 サーバーに繋がる、§2 の後方互換）。計測値のために録音の保存を止めないので、
@@ -198,14 +219,14 @@ def _sync_sample(meta: dict[str, Any], duration_ms: int) -> tuple[int, float] | 
         return None
     wall_start = meta.get("wallClockStartEpochMs")
     if not _is_int(wall_start) or not -2**63 <= wall_start + duration_ms <= 2**63 - 1:
-        wall_start = now_ms()      # 時刻が無い・使えない。受け取った時刻で記録する
+        return received_at, drift_ms      # 時刻が無い・使えない。受け取った時刻は録音の終わりより後なので、長さは足さない（足すと未来になる）
     return wall_start + duration_ms, drift_ms
 
 
 @router.put("/meetings/{meeting_id}/chunks/{source}/{sequence_no}")
 async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Request,
-                    x_chunk_sha256: str | None = Header(default=None),
-                    x_chunk_meta: str | None = Header(default=None)) -> JSONResponse:
+                    x_chunk_sha256: Annotated[str | None, Header()] = None,
+                    x_chunk_meta: Annotated[str | None, Header()] = None) -> JSONResponse:
     ctx = get_ctx(request)
     if not SAFE_ID.fullmatch(meeting_id) or source not in ("mic", "system") or sequence_no < 0:
         return JSONResponse(error_body("VALIDATION", "invalid chunk key"), status_code=422)
@@ -251,9 +272,13 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 failed = _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
                     return failed
-            elif current.save_status == "missing":
-                # ファイルは無事（VAD・STT が読めなかったのは一時的だった・手動で戻された）。印だけ直す
-                repo.update_chunk(conn, current.id, save_status="registered")
+            else:
+                failed = await _sync_stored(ctx, current.local_path)
+                if failed is not None:
+                    return failed
+                if current.save_status == "missing":
+                    # ファイルは無事（VAD・STT が読めなかったのは一時的だった・手動で戻された）。印だけ直す
+                    repo.update_chunk(conn, current.id, save_status="registered")
         return JSONResponse(_chunk_response(current), status_code=200)   # 冪等再送（基本設計 §11）
     if meeting.status not in OPEN_STATUSES:
         # 確定後の会議には新しい Chunk を足さない（登録済み Chunk の再送・修復は上で受け付け済み）
@@ -267,7 +292,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         duration_ms=duration_ms, sample_count=header.sample_count, local_path=rel, size_bytes=len(data), sha256=sha,
         vad_score=float(meta["vadScore"]), has_voice=meta["hasVoice"], created_at=now_ms(),
     )
-    sample = _sync_sample(meta, duration_ms)
+    sample = _sync_sample(meta, duration_ms, chunk.created_at)
 
     async with ctx.db.write() as conn:
         # 読み取った後に会議が削除・確定された場合と、同じ番号の PUT が先に登録した場合に備え、書き込みロック下で確かめ直す
@@ -292,8 +317,13 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             failed = _restore_chunk_file(ctx, conn, registered, data)
             if failed is not None:
                 return failed
-        elif registered.save_status == "missing":
-            repo.update_chunk(conn, registered.id, save_status="registered")      # 上の再送と同じく、無事なら印だけ直す
+        else:
+            # 上の再送と同じく、無事なら同期してから、印だけ直す
+            failed = await _sync_stored(ctx, registered.local_path)
+            if failed is not None:
+                return failed
+            if registered.save_status == "missing":
+                repo.update_chunk(conn, registered.id, save_status="registered")
         stored = repo.upsert_chunk(conn, chunk)
         if sample is not None:
             # 冪等再送で重複しないよう INSERT OR IGNORE（UNIQUE (meeting_id, source, sequence_no)）
@@ -330,8 +360,12 @@ async def list_chunks(meeting_id: str, request: Request) -> Any:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         chunks = repo.list_chunks(conn, meeting_id)
+    # 録音が無い Chunk（途中で失敗した削除は行を残す。§21.3）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
+    # この一覧で送り直す Chunk を決める。行があるだけで true にすると、送り直さないまま手元の録音を消し、直せなくなる
+    gone = {c.id for c in await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, chunks)}
     return {"meetingId": meeting_id, "chunks": [
-        {"source": c.source, "sequenceNo": c.sequence_no, "sha256": c.sha256, "sizeBytes": c.size_bytes, "registered": True}
+        {"source": c.source, "sequenceNo": c.sequence_no, "sha256": c.sha256, "sizeBytes": c.size_bytes,
+         "registered": c.id not in gone and c.save_status != "missing"}
         for c in chunks]}
 
 

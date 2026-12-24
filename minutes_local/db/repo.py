@@ -147,7 +147,7 @@ def count_chunks_by_stt(conn: sqlite3.Connection, meeting_id: str) -> dict[str, 
     rows = conn.execute(
         "SELECT stt_status, COUNT(*) AS n FROM audio_chunks WHERE meeting_id = ? GROUP BY stt_status", (meeting_id,)
     ).fetchall()
-    counts = {k: 0 for k in ("pending", "queued", "processing", "completed", "skipped", "failed")}
+    counts = dict.fromkeys(("pending", "queued", "processing", "completed", "skipped", "failed"), 0)
     for r in rows:
         counts[r["stt_status"]] = int(r["n"])
     return counts

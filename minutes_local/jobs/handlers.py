@@ -367,6 +367,9 @@ async def handle_summary(ctx: AppContext, job: Job) -> str | None:
     if llm_model is None:
         if not ctx.models.ollama_reachable:
             raise ProviderUnreachableError("ollama not reachable")
+        if ctx.models.available_llm and ctx.settings.llm_model is None:
+            # モデルはあるが、どれも目安が予算を超えるので自動では選ばない（§9 select_llm）。利用者が設定で指定すれば使う
+            raise ModelMissingError("no installed LLM model fits the memory budget; select one in settings to use it anyway")
         raise ModelMissingError("no LLM model available")
     with ctx.db.read() as conn:
         meeting = repo.get_meeting(conn, job.meeting_id)

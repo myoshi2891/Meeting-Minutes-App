@@ -41,9 +41,8 @@ def whisper_files(name: str) -> tuple[str, ...]:
     配置済みの判定は model.bin の有無（installed_whisper_models）なので、model.bin を最後に取れば、
     途中で失敗したモデルが配置済みに見えることがない。
     """
-    if name == "large-v3":
-        return ("config.json", "tokenizer.json", "vocabulary.json", "preprocessor_config.json", "model.bin")
-    return ("config.json", "tokenizer.json", "vocabulary.txt", "model.bin")
+    vocabulary = ["vocabulary.json", "preprocessor_config.json"] if name == "large-v3" else ["vocabulary.txt"]
+    return ("config.json", "tokenizer.json", *vocabulary, "model.bin")
 
 
 def installed_whisper_models(models_dir: Path) -> set[str]:
@@ -78,7 +77,8 @@ def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
 
     リダイレクトは httpx に任せず 1 段ずつたどり、**要求を出す前に**行き先を allowlist で確かめる。
     任せると、許可外のホストへ要求を出した後でしか行き先を検査できない（外向き通信の例外を allowlist の外へ広げる）。
-    失敗したら .part を消す。
+    失敗したら .part を消す。置き換えの後のディレクトリの同期に失敗したときは、新しく置いたファイルも消す（残すと、失敗と知らせた取得の
+    model.bin が配置済みに見える）。前からあったファイルを置き換えたときは消さない（配置済みだったモデルまで使えなくなる）。
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
@@ -106,8 +106,14 @@ def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
                             progress(done, total)
                     f.flush()
                     os.fsync(f.fileno())
+            existed = dest.exists()
             part.replace(dest)
-            sync_directories(dest.parent, root if root is not None else dest.parent)
+            try:
+                sync_directories(dest.parent, root if root is not None else dest.parent)
+            except OSError:
+                if not existed:
+                    dest.unlink(missing_ok=True)
+                raise
             return dest
         raise RuntimeError(f"too many redirects (> {MAX_REDIRECTS})")
     except BaseException:

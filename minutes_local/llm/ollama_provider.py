@@ -38,7 +38,9 @@ class OllamaProvider(SummaryProvider):
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0), trust_env=False) as c:
                 r = await c.get(f"{self.base_url}/api/tags")
                 r.raise_for_status()
-                models = r.json().get("models", [])
+                models = r.json().get("models")
+                if not isinstance(models, list):
+                    return None     # 一覧の形でない。空の一覧にすると「届くがモデルがない」になり、待たずに MODEL_MISSING と案内する
                 return [m["name"] for m in models if isinstance(m, dict) and isinstance(m.get("name"), str)]
         except (httpx.HTTPError, ValueError, AttributeError, TypeError):
             return None

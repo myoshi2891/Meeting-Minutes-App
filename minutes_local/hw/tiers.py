@@ -57,8 +57,8 @@ LLM_CANDIDATES: dict[Tier, tuple[LlmCandidate, ...]] = {
     "cpu_only": (LlmCandidate(3, 2 * GIB), LlmCandidate(1.5, int(1.2 * GIB))),
 }
 # モデル名の大きさの表記（「7b」「1.5b」）。前後に英数字や「.」が続けば別の表記の一部なので当てない
-# （「13b」の「3b」、「3.8b」の「8b」、MoE の「8x7b」の「7b」・「30b-a3b」の「3b」）
-_LLM_SIZE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)b(?![a-z0-9])")
+# （「13b」の「3b」、「3.8b」の「8b」、MoE の「8x7b」の「7b」・「30b-a3b」の「3b」）。桁数を限るのは、長い数字の列で照合の時間が延びないようにするため
+_LLM_SIZE = re.compile(r"(?<![a-z0-9.])(\d{1,4}(?:\.\d{1,4})?)b(?![a-z0-9])")
 
 # 同一区分内でのダウングレード順（§13）。
 STT_DOWNGRADE_ORDER: tuple[str, ...] = ("large-v3", "medium", "small", "base", "tiny")
@@ -143,14 +143,28 @@ def llm_size_b(name: str) -> float | None:
     return float(m.group(1)) if m is not None else None
 
 
-def select_llm(tier: Tier, available: list[str], forced: str | None) -> str | None:
+def select_llm(tier: Tier, available: list[str], budget_bytes: int | None, forced: str | None) -> str | None:
+    """区分の候補の順に、予算内で配置済みの最初のモデル。候補に無い大きさしか無ければ、予算内の先頭。予算内に無ければ None（select_stt と同じ）。
+    forced は予算を無視して採用する。"""
     if forced is not None:
         return forced if forced in available else None
+    fitting = [name for name in available if budget_bytes is None or not _llm_exceeds(name, budget_bytes)]
     for cand in LLM_CANDIDATES[tier]:
-        for name in available:
+        for name in fitting:
             if llm_size_b(name) == cand.size_b:
                 return name
-    return available[0] if available else None
+    return fitting[0] if fitting else None
+
+
+def _llm_exceeds(name: str, budget_bytes: int) -> bool:
+    """目安メモリが予算を超えるか。大きさを読めない名前（「mistral:latest」）は、超えるとは言えないので False。
+    表の最大より大きいモデル（70B など。estimate_llm_bytes は None）は、少なくとも表の最大の値より多く使うものとして比べる。"""
+    if llm_size_b(name) is None:
+        return False
+    estimated = estimate_llm_bytes(name)
+    if estimated is not None:
+        return estimated > budget_bytes
+    return max(c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands) >= budget_bytes
 
 
 def estimate_llm_bytes(name: str | None) -> int | None:

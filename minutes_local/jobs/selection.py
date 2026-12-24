@@ -11,9 +11,17 @@ from ..storage.models_dir import installed_whisper_models
 from .context import AppContext, ModelSelection
 
 
+def _memory_budget(hw: Hardware) -> int | None:
+    """自動選定がモデル 1 つに使ってよいメモリ：GPU があれば VRAM（検出できなければ None で、上限なし）、無ければ物理メモリの半分。STT と LLM で共有する。"""
+    return hw.gpu.vram_bytes if hw.gpu.available else hw.total_memory_bytes // 2
+
+
 def _select_stt(settings: Settings, hw: Hardware, tier: tiers.Tier, installed: set[str]) -> tiers.SttCandidate | None:
-    budget = hw.gpu.vram_bytes if hw.gpu.available else hw.total_memory_bytes // 2
-    return tiers.select_stt(tier, installed, budget, settings.stt_model, hw.gpu.backend)
+    return tiers.select_stt(tier, installed, _memory_budget(hw), settings.stt_model, hw.gpu.backend)
+
+
+def _select_llm(settings: Settings, hw: Hardware, tier: tiers.Tier, available: list[str]) -> str | None:
+    return tiers.select_llm(tier, available, _memory_budget(hw), settings.llm_model)
 
 
 def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None) -> bool:
@@ -39,7 +47,7 @@ def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ol
     tier = tiers.classify(hw)
     installed = installed_whisper_models(settings.models_dir)
     stt = _select_stt(settings, hw, tier, installed)
-    llm = tiers.select_llm(tier, available_llm, settings.llm_model)
+    llm = _select_llm(settings, hw, tier, available_llm)
     return ModelSelection(
         tier=tier, stt=stt, llm=llm, installed_stt=installed, available_llm=available_llm,
         ollama_reachable=ollama_reachable,
@@ -62,5 +70,5 @@ async def refresh_llm(ctx: AppContext) -> None:
     m = ctx.models
     m.ollama_reachable = listed is not None
     m.available_llm = listed or []
-    m.llm = tiers.select_llm(m.tier, m.available_llm, ctx.settings.llm_model)
+    m.llm = _select_llm(ctx.settings, ctx.hardware, m.tier, m.available_llm)
     m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)

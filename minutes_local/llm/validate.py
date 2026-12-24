@@ -192,8 +192,9 @@ _AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
 
-# 数字と数字の間の区切り（空白・「の」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる
-_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s*の\s*|\s+)(?=[0-9])")
+# 数字と数字の間の区切り（空白・「の」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる。
+# 切り出した表現の中の空白は続かない（_hint_text・_spaced が 1 つにそろえてある）ので、空白は 1 つだけ見る
+_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s?の\s?|\s)(?=[0-9])")
 
 
 def _hint_key(hint: str) -> str:
@@ -379,19 +380,27 @@ _DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【
 # 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。
 _SENTENCE_END = re.compile(r"[。!?]+")
 # 「.」（「．」も NFKC で「.」になる）は、後ろが空白・文末（閉じる引用符・括弧は挟んでよい）か、英字の後ろの数字（「Friday.5pm」）のときだけ
-# 文の終わりの候補にする。数字の間（「2026.12.1」）と語の中（「p.m」）は含めない。前の語（1 つ目の組）が略記なら文の終わりではない（_sentences）
-_PERIOD = re.compile(r"(?<![a-z])([a-z]*)\.(?=[\"'”’)\]」』]*(?:\s|$)|(?<=[a-z]\.)[0-9])")
+# 文の終わりの候補にする。数字の間（「2026.12.1」）と語の中（「p.m」）は含めない。前の語（1 つ目の組）が略記なら文の終わりではない（_sentences）。
+# 前の語は末尾の 6 文字まで取る。略記は長くて 5 文字（「thurs」）なので、6 文字取れた語は略記ではない。長さを限らないと、長い英字の列で照合の時間が延びる
+_PERIOD = re.compile(r"([a-z]{0,6})\.(?=[\"'”’)\]」』]{0,8}(?:\s|$)|(?<=[a-z]\.)[0-9])")
+# 数字の後ろの「a.m.」「p.m.」（「5 p.m.」「5:30 P.M.」。NFKC・小文字の後）。「.」を取って「am」「pm」にそろえる（_sentences）
+_DOTTED_AM_PM = re.compile(r"(?<=\d)(\s{0,3})([ap])\.\s{0,3}m(?:\.|(?![a-z0-9]))")
 # 「.」を付けて書く略記：月名と曜日。1 文字の語（「p.m.」の「m」）も略記として扱う。「may」は略記ではなく月名そのものなので除く
 _ABBREVIATIONS_EN = (frozenset(_MONTHS_EN) - frozenset(_MONTHS_EN.values())) | frozenset(
     ("sept", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"))
 
 
 def _sentences(text: str) -> list[str]:
-    """NFKC・小文字にして文に分ける。別の文の曜日と時刻（「Friday. 5pm is the call」）を寄せ集めて 1 つの期限にしないために使う。"""
+    """NFKC・小文字にして文に分ける。別の文の曜日と時刻（「Friday. 5pm is the call」）を寄せ集めて 1 つの期限にしないために使う。
+
+    時刻の「5 p.m.」は、ここで「5 pm」にそろえる。期限の表現を切り出す文字列（_hint_text・_spaced）はどちらもここを通る。そろえないと、
+    区切りを空白に置き換える _spaced では「5 p m」になって時刻と読めず、quote をそのまま写した期限まで落とす
+    """
     def end(m: re.Match[str]) -> str:
         word = m.group(1)
         return m.group(0) if len(word) == 1 or word in _ABBREVIATIONS_EN else word + "。"
-    return _SENTENCE_END.split(_PERIOD.sub(end, unicodedata.normalize("NFKC", text).lower()))
+    lowered = _DOTTED_AM_PM.sub(r"\1\2m", unicodedata.normalize("NFKC", text).lower())
+    return _SENTENCE_END.split(_PERIOD.sub(end, lowered))
 
 
 def _hint_text(text: str) -> str:

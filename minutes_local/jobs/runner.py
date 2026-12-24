@@ -13,6 +13,7 @@ from typing import Any
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import Job
+from ..hw.tiers import downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import AppContext
 from .retry import JobError, decide, normalize_exception
@@ -28,6 +29,7 @@ JobEvent = tuple[str, dict[str, Any]]
 
 HEARTBEAT_INTERVAL_S = 60.0
 LEASE_MS = 300_000
+STT_JOB_TYPES = ("transcribe_chunk",)
 
 
 class JobRunner:
@@ -61,6 +63,8 @@ class JobRunner:
         now = now_ms()
         async with self.ctx.db.write() as conn:
             job = repo.lease_job(conn, self.owner, self.allowed_types(), now, LEASE_MS)
+            if job is not None:
+                job = self._follow_downgrade(conn, job)
         if job is None:
             return False
         await self._execute(job)
@@ -215,7 +219,6 @@ class JobRunner:
         ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
-        from ..hw.tiers import downgrade_stt, is_smaller_stt
         meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
         current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
@@ -237,19 +240,33 @@ class JobRunner:
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 
+    @staticmethod
+    def _follow_downgrade(conn, job: Job) -> Job:  # type: ignore[no-untyped-def]
+        """会議のモデルが落とされていれば、lease した STT のジョブもそのモデルに合わせる（基本設計 §7.3）。run_once が lease と同じトランザクションで呼ぶ。
+
+        落としたときの一括更新（_downgrade_stt）は待機中の行だけを変える。そのとき実行中・failed だったジョブは、lease 切れの回収（Sweeper）・
+        OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使うここで合わせる。
+        会議のモデルの方が大きければ合わせない（_downgrade_stt と同じ）。model_name の無いジョブ（手動 STT）は、ハンドラが会議のモデルで走らせる
+        """
+        if job.job_type not in STT_JOB_TYPES or job.model_name is None:
+            return job
+        meeting = repo.get_meeting(conn, job.meeting_id)
+        if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, job.model_name):
+            return job
+        conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (meeting.stt_model_used, job.id))
+        return job.model_copy(update={"model_name": meeting.stt_model_used})
+
     async def _heartbeat(self, job_id: str) -> None:
-        try:
-            while True:
-                await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-                try:
-                    async with self.ctx.db.write() as conn:
-                        repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
-                except sqlite3.Error:
-                    # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
-                    # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
-                    log.exception("lease renewal for job %s failed; retrying", job_id)
-        except asyncio.CancelledError:
-            return
+        """lease を延長し続ける。終わらせるのは取り消し（_execute）だけで、CancelledError は捕まえずにそのまま通す。"""
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+            try:
+                async with self.ctx.db.write() as conn:
+                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+            except sqlite3.Error:
+                # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
+                # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
+                log.exception("lease renewal for job %s failed; retrying", job_id)
 
     @staticmethod
     def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
