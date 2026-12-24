@@ -4,7 +4,7 @@
 **上位文書:** Phase 3 詳細設計書 ── サーバー側（`docs/design-local-phase3-server.md`）§2 の設計判断と §20 の API。
 **配置:** `docs/design-local-phase3-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** Phase 1・2 と同じ（ブラウザ標準 API と TypeScript のみ、UI フレームワーク非依存の状態モデル）。
-**検証状態:** 本書の全 `typescript` コードブロック（13 ファイル。うち 2 は Phase 1・2 ファイルの全文差し替え）は Phase 1 → Phase 2 → Phase 3 の順に同じツリーへ抽出され、`tsc --noEmit`（strict）を通過し、Vitest 35 ファイル 592 件（Phase 1・2 の 31 ファイル 557 件を含む）が全件通過することを確認している（2026-11-13、§9）。再現は `scripts/verify-design-docs.sh client`。全文差し替えの 2 ファイル（`src/api/events.ts`・`src/api/local-saver.ts`）は「Phase 2 / Phase 1 の現行ファイルに Phase 3 の差分を当てたもの」で、元のファイルを直したら本書のブロックにも同じ変更を当てる。Phase 2 と同じく、**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**。組み込みは Phase 2 ブラウザ側 §15 と同じ進め方（配線表 → テスト → 実装）で行い、画面の描画方式は同 §15.2 の決定に従う。
+**検証状態:** 本書の全 `typescript` コードブロック（13 ファイル。うち 2 は Phase 1・2 ファイルの全文差し替え）は Phase 1 → Phase 2 → Phase 3 の順に同じツリーへ抽出され、`tsc --noEmit`（strict）を通過し、Vitest 36 ファイル 734 件（Phase 1・2 の 32 ファイル 699 件を含む）が全件通過することを確認している（2026-12-25、§9）。再現は `scripts/verify-design-docs.sh client`。全文差し替えの 2 ファイル（`src/api/events.ts`・`src/api/local-saver.ts`）は「Phase 2 / Phase 1 の現行ファイルに Phase 3 の差分を当てたもの」で、元のファイルを直したら本書のブロックにも同じ変更を当てる。Phase 2 と同じく、**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**。組み込みは Phase 2 ブラウザ側 §15 と同じ進め方（配線表 → テスト → 実装）で行い、画面の描画方式は同 §15.2 の決定に従う。
 
 ---
 
@@ -338,7 +338,7 @@ export class Phase3Client {
 ```typescript
 // src/api/events.ts
 import { assertLocalHost } from "./local-saver";
-import { isMeetingEvent, jobFromServerRow, type JobListResponse, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
+import { isMeetingEvent, jobFromServerRow, type JobListResponse, type JobSummary, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
 import { isLiveSegmentEvent, type LiveSegmentEvent } from "./contracts-phase3";
 
 /** EventSource のうち使う面だけ。テストで Fake に差し替える。 */
@@ -366,7 +366,7 @@ export interface EventsClientDeps {
   readonly onError: (error: Error) => void;
 }
 
-const EVENT_TYPES = ["job", "meeting_status", "transcript_version", "summary_version", "progress", "live_segment"] as const;
+const EVENT_TYPES = ["job", "jobs", "meeting_status", "transcript_version", "summary_version", "progress", "live_segment"] as const;
 
 /** 保留をすり抜けさせてよい Live セグメントか。壊れた JSON は false（保留に入り、handle() が onError に渡す） */
 function isLiveSegmentPayload(data: string): boolean {
@@ -476,7 +476,8 @@ export class MeetingEventsClient {
       }
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
-      for (const job of list.jobs) this.deps.onEvent({ type: "job", job });
+      // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
+      this.deps.onEvent({ type: "jobs", jobs: list.jobs });
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
@@ -522,13 +523,23 @@ export class MeetingEventsClient {
   }
 }
 
-/** サーバーの job イベントは snake_case 行なので camelCase に変換する（§3）。 */
+/** サーバーの job・jobs イベントは snake_case 行なので camelCase に変換する（§3）。 */
 export function normalizeEvent(value: unknown): MeetingEvent | null {
   if (typeof value !== "object" || value === null) return null;
   const v = value as Record<string, unknown>;
   if (v.type === "job" && typeof v.job === "object" && v.job !== null) {
     const job = jobFromServerRow(v.job as Record<string, unknown>);
     return job === null ? null : { type: "job", job };
+  }
+  if (v.type === "jobs" && Array.isArray(v.jobs)) {
+    // 一覧に無い id は「消えた」と読まれる。読めない行だけを除いて通すと、実在するジョブを画面から消すので、全体を捨てる
+    const jobs: JobSummary[] = [];
+    for (const row of v.jobs as unknown[]) {
+      const job = typeof row === "object" && row !== null ? jobFromServerRow(row as Record<string, unknown>) : null;
+      if (job === null) return null;
+      jobs.push(job);
+    }
+    return { type: "jobs", jobs };
   }
   return isMeetingEvent(value) ? value : null;
 }
@@ -1872,9 +1883,9 @@ describe("SSE live_segment の振り分け", () => {
     // 前の接続で保留した status は、再接続後の補完を始める前に流れている（捨てない）
     expect(events).toEqual([{ type: "meeting_status", status: "transcribing" }]);
     for (const resolve of resolvers) resolve(meetingDetail);
-    await vi.waitFor(() => expect(events).toHaveLength(3));
-    // 再接続後の補完（接続時点の status と版）が最後に残る
-    expect(events.at(-2)).toEqual({ type: "meeting_status", status: "recording" });
+    await vi.waitFor(() => expect(events).toHaveLength(4));
+    // 再接続後の補完（接続時点の status・版・ジョブの全件）が最後に残る
+    expect(events.at(-3)).toEqual({ type: "meeting_status", status: "recording" });
     expect(live.map((e) => e.segment.id)).toEqual(["s1", "s2"]);
   });
 });

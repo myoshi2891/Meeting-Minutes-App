@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 433 個。うち Phase 2 から引き継ぐ 12 ファイルに 295 個、本書で足す 6 ファイルに 138 個。pytest が展開して集めるのは 690 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-24、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 450 個。うち Phase 2 から引き継ぐ 12 ファイルに 311 個、本書で足す 6 ファイルに 139 個。pytest が展開して集めるのは 746 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-25、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -1379,6 +1379,7 @@ from typing import Any
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import Job
+from ..hw.tiers import downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import MAX_CONCURRENT_DIARIZE, STT_TYPES, AppContext, count_running_stt
 from .retry import JobError, RetryDecision, decide, normalize_exception
@@ -1466,6 +1467,8 @@ class JobRunner:
             # 排他の判定（allowed_types）は書き込みロック（db.write() の asyncio.Lock と SQLite の書き込みロック）を取った後に評価し、lease の UPDATE との間に
             # await を挟まない。判定の後に別の Runner が STT・分離を lease して判定を古くすることはない
             job = repo_phase3.lease_job_fair(conn, self.owner, self.allowed_types(), now, LEASE_MS)
+            if job is not None:
+                job = self._follow_downgrade(conn, job)
         if job is None:
             return False
         await self._execute(job)
@@ -1641,7 +1644,6 @@ class JobRunner:
         ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
-        from ..hw.tiers import downgrade_stt, is_smaller_stt
         meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
         current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
@@ -1663,19 +1665,33 @@ class JobRunner:
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 
+    @staticmethod
+    def _follow_downgrade(conn, job: Job) -> Job:  # type: ignore[no-untyped-def]
+        """会議のモデルが落とされていれば、lease した STT のジョブもそのモデルに合わせる（基本設計 §7.3）。run_once が lease と同じトランザクションで呼ぶ。
+
+        落としたときの一括更新（_downgrade_stt）は待機中の行だけを変える。そのとき実行中・failed だったジョブは、lease 切れの回収（Sweeper）・
+        OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使うここで合わせる。
+        会議のモデルの方が大きければ合わせない（_downgrade_stt と同じ）。model_name の無いジョブ（手動 STT）は、ハンドラが会議のモデルで走らせる
+        """
+        if job.job_type not in STT_TYPES or job.model_name is None:
+            return job
+        meeting = repo.get_meeting(conn, job.meeting_id)
+        if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, job.model_name):
+            return job
+        conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ?", (meeting.stt_model_used, job.id))
+        return job.model_copy(update={"model_name": meeting.stt_model_used})
+
     async def _heartbeat(self, job_id: str) -> None:
-        try:
-            while True:
-                await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-                try:
-                    async with self.ctx.db.write() as conn:
-                        repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
-                except sqlite3.Error:
-                    # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
-                    # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
-                    log.exception("lease renewal for job %s failed; retrying", job_id)
-        except asyncio.CancelledError:
-            return
+        """lease を延長し続ける。終わらせるのは取り消し（_execute）だけで、CancelledError は捕まえずにそのまま通す。"""
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+            try:
+                async with self.ctx.db.write() as conn:
+                    repo.heartbeat_job(conn, job_id, self.owner, now_ms(), LEASE_MS)
+            except sqlite3.Error:
+                # DB のロック・ディスク満杯。1 回の失敗でやめると、走っているジョブの lease が切れて Sweeper が戻し、二重に実行される。
+                # lease は延長の間隔より長い（LEASE_MS）ので、次の周の延長で間に合う
+                log.exception("lease renewal for job %s failed; retrying", job_id)
 
     @staticmethod
     def _job_events(conn, job_id: str, *, removed: Job | None = None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
@@ -1710,6 +1726,8 @@ class JobRunner:
 `diarize_meeting` が `MODEL_MISSING` / `PROVIDER_UNREACHABLE` で無期限 retry になる場合、Phase 2 の規則では 5 分ごとに待ち続け、その間 merge も summary も進まない。話者分離はプレビュー性の機能なので、`_on_failure` の冒頭で `RetryDecision("failed")` に置き換え、merge へ進める（§2.2「分離失敗は merge を止めない」の具体化）。時間切れ（`TIMEOUT`。§21 `handle_diarize` が固まった分離を見放したとき）も同じく再試行せず `failed` にする。見放したスレッドが枠を持ったままなので、再試行しても分離は始められない。その間に待っている別の会議の分離も、lease してその場で同じ `TIMEOUT` の `failed` にする（GPU を使わないので STT の実行中でも lease する。新しい STT を待たせるのはその 1 件の間だけ。lease の直後に枠が空き、STT が走っていれば `pending` に戻す）。入れ替え待ちを公開する merge を作り直しても回数切れになったときの扱い（自動では作り直さず、merge の再試行か後の merge まで待つ）は Phase 2 §14 と同じ。
 
 流す `job` / `meeting_status` を書き込みトランザクションの中で確定し、コミットの後に読み直さない扱い（`_job_events`・`_publish`）は Phase 2 §13 と同じ。分離の完了で作った merge（`on_diarize_finished`）も、後続のジョブとして同じトランザクションの中で読む。
+
+lease した STT のジョブを落とした後のモデルに合わせる `_follow_downgrade`（Phase 2 §13）は、ライブ STT（`live_transcribe_chunk`）にも掛ける（`STT_TYPES`）。
 
 ---
 
@@ -3633,13 +3651,13 @@ def _ownership_denied(path: str, user_id: str, ctx: AppContext) -> bool:
 
 ## 20.2 Phase 1 互換ルート `api/routes_phase1.py`（変更）
 
-変更点：(1) `POST /meetings` が `local_user_id` と `live_stt_enabled` を設定、(2) `PUT chunk` の保存先に利用者階層、登録後に Live フック、(3) `GET /chunks` が `missing` を `registered=false` で返す、(4) `finalize` が `meeting.json` を書く。レスポンス形状は不変。
+変更点：(1) `POST /meetings` が `local_user_id` と `live_stt_enabled` を設定、(2) `PUT chunk` の保存先に利用者階層、登録後に Live フック、(3) `GET /chunks` が `missing` を `registered=false` で返す（録音のファイルが無い Chunk は Phase 2 から `registered=false`）、(4) `finalize` が `meeting.json` を書く。レスポンス形状は不変。
 
 新しい Chunk の PUT は、書き込みロックの中で確かめ直すとき（Phase 2 §21.2「同じ番号の PUT の重なり」）に会議の所有者も照合する。§20.1 の所有者の照合はロックを待つ前に済んでいるので、待つ間に会議が削除され、別の利用者が同じ ID で作り直すと、照合していない会議に録音を書いてしまう。確かめるのは会議の世代（`generation`。Phase 2 §8）で、作り直した会議は所有者が誰でも世代が違うので `404` を返す。確定は Phase 2 と同じく会議の行（世代）と Chunk の行の集合で確かめ直すので、作り直された会議を確定しない。照合の結果（`missing` / `verified`）は、Phase 2 と違い件数の 409 より前の別のトランザクションで書く（§2.4 逆同期）。行の `id` で書くので、作り直された会議の Chunk には触れない。
 
 Phase 2 と同じく、作成は、大文字小文字だけが違う ID の会議と録音のディレクトリが同じ実体になるときに断り（比べるのは利用者の階層なので、別の利用者の会議とは重ならない）、PUT は本文を受け取る前に見た会議の行（世代）のままかを確かめ、確定は照合の後もファイルが残っているかを確かめる（Phase 2 §21.2）。確定の直前に欠けていた Chunk は `missing` にしてから 409 を返し、`GET /chunks` が `registered=false` を返してブラウザに再送させる（§2.4 逆同期）。作成と削除で比べる録音のディレクトリは、どちらも所有者の階層（`recordings/{userId}/{meetingId}/`）で作る。
 
-登録済み Chunk の再送も Phase 2 と同じく、照合（スレッド）の後に書き込みロックの中で会議の世代・Chunk の行・録音の有無を確かめ直してから `200` を返す（`_settle_registered_chunk`。待つ間に同じ内容が登録された PUT も同じ関数を通る）。Phase 3 に固有なのは圧縮で、照合の間に圧縮が WAV を別のファイルへ切り替えることがある。ロックの前に照合できなかった・照合したファイルが今の行と違うときは、今の行のファイルをもう一度照合し、無事なら書き戻さない（圧縮済みの Chunk を WAV に戻さない）。書き戻すときは WAV のパスへ書いて行を `codec='wav'` に戻し、圧縮済みのパスへ WAV を書かない。
+登録済み Chunk の再送も Phase 2 と同じく、照合（スレッド）の後に書き込みロックの中で会議の世代・Chunk の行・録音の有無を確かめ直してから `200` を返す（`_settle_registered_chunk`。待つ間に同じ内容が登録された PUT も同じ関数を通る。録音が無事なら、ディレクトリを同期してから返すのも Phase 2 と同じ）。Phase 3 に固有なのは圧縮で、照合の間に圧縮が WAV を別のファイルへ切り替えることがある。ロックの前に照合できなかった・照合したファイルが今の行と違うときは、今の行のファイルをもう一度照合し、無事なら書き戻さない（圧縮済みの Chunk を WAV に戻さない）。書き戻すときは WAV のパスへ書いて行を `codec='wav'` に戻し、圧縮済みのパスへ WAV を書かない。
 
 ```python
 # minutes_local/api/routes_phase1.py
@@ -3654,7 +3672,7 @@ import math
 import re
 import shutil
 import sqlite3
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
@@ -3666,7 +3684,7 @@ from ..db.models import AudioChunk, Meeting
 from ..jobs import live, pipeline
 from ..jobs.context import AppContext
 from ..storage.files import (InvalidWavError, chunk_relative_path, meeting_dir, parse_wav_header, read_pcm, sha256_hex,
-                             write_atomic)
+                             sync_directories, write_atomic)
 from ..storage.rebuild import write_meeting_json
 from .common import error_body, get_ctx, same_directory
 
@@ -3785,8 +3803,29 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
             if e.errno == errno.ENOSPC:
                 return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             raise
+    else:
+        failed = await _sync_stored(ctx, rel)
+        if failed is not None:
+            return failed
     body = {"meetingId": current.id, "status": current.status, "dataPath": meeting_dir(current.id, current.local_user_id)}
     return JSONResponse(body, status_code=201 if created else 200)
+
+
+async def _sync_stored(ctx: AppContext, relative_path: str) -> JSONResponse | None:
+    """既にあるファイルを書き直さずに成功を返す前に、そのファイルのディレクトリを data_dir まで同期する。
+
+    前の書き込みが rename の後の同期に失敗していると（write_atomic が例外を上げ、500 を返した）、ファイルは見えていても電源断で失われうる。
+    あることだけを見て成功を返すと、ブラウザは保存できたものとして手元の録音を消しうる。内容は rename の前に同期してある。
+    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None
+    """
+    data_dir = ctx.settings.data_dir
+    try:
+        await asyncio.to_thread(sync_directories, (data_dir / relative_path).parent, data_dir)
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+        raise
+    return None
 
 
 def _is_int(value: Any) -> bool:
@@ -3833,8 +3872,8 @@ def _stored_chunk_intact(ctx: AppContext, chunk: AudioChunk) -> bool:
     return True
 
 
-def _sync_sample(meta: dict[str, Any], duration_ms: int) -> tuple[int, float] | None:
-    """同期誤差サンプル（基本設計 §16.3.1）の (記録時刻, ずれ)。記録しないなら None。
+def _sync_sample(meta: dict[str, Any], duration_ms: int, received_at: int) -> tuple[int, float] | None:
+    """同期誤差サンプル（基本設計 §16.3.1）の (記録時刻, ずれ)。記録しないなら None。received_at は受け取った時刻（Chunk の created_at と同じ値）。
 
     frameClockDriftMs は Phase 1 の ChunkTimingMetadata に後から足した optional フィールドなので、欠落や非数値は 422 にせず無視する
     （Phase 1 クライアントがそのまま Phase 2 サーバーに繋がる、§2 の後方互換）。計測値のために録音の保存を止めないので、
@@ -3851,14 +3890,14 @@ def _sync_sample(meta: dict[str, Any], duration_ms: int) -> tuple[int, float] | 
         return None
     wall_start = meta.get("wallClockStartEpochMs")
     if not _is_int(wall_start) or not -2**63 <= wall_start + duration_ms <= 2**63 - 1:
-        wall_start = now_ms()      # 時刻が無い・使えない。受け取った時刻で記録する
+        return received_at, drift_ms      # 時刻が無い・使えない。受け取った時刻は録音の終わりより後なので、長さは足さない（足すと未来になる）
     return wall_start + duration_ms, drift_ms
 
 
 @router.put("/meetings/{meeting_id}/chunks/{source}/{sequence_no}")
 async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Request,
-                    x_chunk_sha256: str | None = Header(default=None),
-                    x_chunk_meta: str | None = Header(default=None)) -> JSONResponse:
+                    x_chunk_sha256: Annotated[str | None, Header()] = None,
+                    x_chunk_meta: Annotated[str | None, Header()] = None) -> JSONResponse:
     ctx = get_ctx(request)
     if not SAFE_ID.fullmatch(meeting_id) or source not in ("mic", "system") or sequence_no < 0:
         return JSONResponse(error_body("VALIDATION", "invalid chunk key"), status_code=422)
@@ -3914,7 +3953,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         duration_ms=duration_ms, sample_count=header.sample_count, local_path=rel, size_bytes=len(data), sha256=sha,
         vad_score=float(meta["vadScore"]), has_voice=meta["hasVoice"], created_at=now_ms(),
     )
-    sample = _sync_sample(meta, duration_ms)
+    sample = _sync_sample(meta, duration_ms, chunk.created_at)
 
     live_job: str | None = None
     async with ctx.db.write() as conn:
@@ -3965,8 +4004,12 @@ async def _settle_registered_chunk(ctx: AppContext, conn: sqlite3.Connection, me
         present = not await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [chunk])
     else:
         present = await asyncio.to_thread(_stored_chunk_intact, ctx, chunk)
-    if present and chunk.save_status != "missing":
-        return chunk
+    if present:
+        failed = await _sync_stored(ctx, chunk.local_path)       # 書き直さずに成功を返す前に同期する（Phase 2 §21.2）
+        if failed is not None:
+            return failed
+        if chunk.save_status != "missing":
+            return chunk
     repaired: dict[str, Any] = {"save_status": "registered"}     # ファイルは無事（手動で戻された等）なのに missing のままなら、印だけ直す
     if not present:
         rel = chunk_relative_path(meeting.id, chunk.source, chunk.sequence_no, meeting.local_user_id)
@@ -3995,9 +4038,12 @@ async def list_chunks(meeting_id: str, request: Request) -> Any:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         chunks = repo.list_chunks(conn, meeting_id)
+    # 録音が無い Chunk（途中で失敗した削除は行を残す。§21.3）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
+    # この一覧で送り直す Chunk を決める。行があるだけで true にすると、送り直さないまま手元の録音を消し、直せなくなる
+    gone = {c.id for c in await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, chunks)}
     return {"meetingId": meeting_id, "chunks": [
         {"source": c.source, "sequenceNo": c.sequence_no, "sha256": c.sha256, "sizeBytes": c.size_bytes,
-         "registered": c.save_status != "missing"}      # §2.4 逆同期：missing は registered=false
+         "registered": c.id not in gone and c.save_status != "missing"}      # §2.4 逆同期：missing は registered=false
         for c in chunks]}
 
 
@@ -4094,7 +4140,7 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
@@ -4106,6 +4152,7 @@ from ..jobs import live, pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage.files import meeting_dir
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
+from .routes_jobs import job_events, jobs_event
 
 router = APIRouter(prefix="/v1")
 
@@ -4180,7 +4227,7 @@ def _remove_recordings(path: Path) -> None:
 
 
 @router.delete("/meetings/{meeting_id}", status_code=204)
-async def delete_meeting(meeting_id: str, request: Request, if_match: str | None = Header(default=None)) -> Response:
+async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[str | None, Header()] = None) -> Response:
     ctx = get_ctx(request)
     # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
     if if_match is None:
@@ -4256,6 +4303,10 @@ async def regenerate(meeting_id: str, request: Request) -> Any:
             return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
         pipeline.request_regenerate_summary(conn, meeting_id)
         jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
+        events = job_events(conn, [j.id for j in jobs])
+    # コミットの後に流す（retry と同じ。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま）
+    for target, event in events:
+        ctx.events.publish(target, event)
     return {"jobId": jobs[0].id if jobs else None}
 
 
@@ -4274,7 +4325,9 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
         restarted = repo.get_meeting(conn, meeting_id)
-    # 会議は transcribing に戻った。finalize と同じくコミットの後に流す（Phase 2 §21.3 と同じ）
+        replaced = jobs_event(conn, meeting_id)
+    # 作り直したジョブの全件（画面のジョブを置き換えさせる）と、transcribing に戻った会議を、コミットの後に流す（Phase 2 §21.3 と同じ）
+    ctx.events.publish(meeting_id, replaced)
     if restarted is not None:
         ctx.events.publish(meeting_id, {"type": "meeting_status", "status": restarted.status})
     return {"jobsCreated": n}
@@ -4295,7 +4348,7 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
 
 @router.put("/meetings/{meeting_id}/notes")
 async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
-                    if_match: str | None = Header(default=None)) -> Any:
+                    if_match: Annotated[str | None, Header()] = None) -> Any:
     ctx = get_ctx(request)
     # If-Match は必須（基本設計 §14）。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消す
     if if_match is None:
@@ -4343,6 +4396,9 @@ async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int
         # 分離が先に終わっても、on_diarize_finished はこの Chunk が終端になるまで merge を作らない
         repo.delete_finished_job(conn, meeting_id, "diarize_meeting")
         repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
+        events = job_events(conn, [job_id])
+    for target, event in events:        # コミットの後に流す（Phase 2 §21.3 と同じ）
+        ctx.events.publish(target, event)
     return {"jobId": job_id}
 
 
@@ -4509,12 +4565,21 @@ def job_events(conn: sqlite3.Connection, job_ids: list[str]) -> list[tuple[str, 
     return [(j.meeting_id, {"type": "job", "job": j.model_dump()}) for j in jobs if j is not None]
 
 
+def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
+    """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
+
+    1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
+    先に入れた「消した」が落ちる
+    """
+    return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
+
+
 @router.get("/meetings/{meeting_id}/jobs")
 async def list_jobs(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
         jobs = repo.list_jobs(conn, meeting_id)
-    counts = {s: 0 for s in STATUSES}
+    counts = dict.fromkeys(STATUSES, 0)
     for j in jobs:
         counts[j.status] += 1
     return {"meetingId": meeting_id, "jobs": [job_view(j) for j in jobs], "counts": counts}
@@ -5434,6 +5499,9 @@ async def handle_summary(ctx: AppContext, job: Job) -> str | None:
     if llm_model is None:
         if not ctx.models.ollama_reachable:
             raise ProviderUnreachableError("ollama not reachable")
+        if ctx.models.available_llm and ctx.settings.llm_model is None:
+            # モデルはあるが、どれも目安が予算を超えるので自動では選ばない（§9 select_llm）。利用者が設定で指定すれば使う
+            raise ModelMissingError("no installed LLM model fits the memory budget; select one in settings to use it anyway")
         raise ModelMissingError("no LLM model available")
     with ctx.db.read() as conn:
         meeting = repo.get_meeting(conn, job.meeting_id)
@@ -6728,6 +6796,7 @@ import httpx
 
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
+from minutes_local.db.models import Job
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs import live
 from minutes_local.jobs.context import AppContext
@@ -6772,6 +6841,26 @@ async def test_live_stt_overlap_follows_the_model_it_will_load(ctx3: AppContext,
     async with ctx3.db.write() as conn:
         repo.update_meeting(conn, "m-live", stt_model_used="small")
     assert "live_transcribe_chunk" in runner3.allowed_types()
+
+
+async def test_live_job_follows_a_downgrade_made_while_it_ran(ctx3: AppContext) -> None:
+    """ライブ STT のジョブも、実行中に会議のモデルが落とされたら、次の実行は落とした後のモデルで走る（§9 `_follow_downgrade`。Phase 2 §13）。"""
+    # Arrange: small で作られたライブのジョブが lease 切れで待機に戻った。その間に会議のモデルは base に落ちている
+    async with ctx3.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,stt_model_used,created_at,updated_at) "
+                     "VALUES ('m-live','t','recording',0,16000,1,'base',1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,model_name,created_at,updated_at) "
+                     "VALUES ('live','m-live','live_transcribe_chunk','pending','small',1,1)")
+    seen: list[str | None] = []
+
+    async def record(_ctx: AppContext, job: Job) -> str | None:
+        seen.append(job.model_name)
+        return None
+    # Act
+    assert await JobRunner(ctx3, {"live_transcribe_chunk": record}).run_once()
+    # Assert
+    with ctx3.db.read() as conn:
+        assert seen == ["base"] and repo.get_job(conn, "live").model_name == "base"
 
 
 async def test_live_job_created_on_put_and_reused_after_finalize(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
