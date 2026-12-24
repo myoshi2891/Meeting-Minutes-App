@@ -2346,6 +2346,10 @@ function enc(s: string): string {
 
 基本設計 §19。debounce 1〜2 秒で `PUT /notes`、同時に IndexedDB `settings` ストアへ一時保存し、サーバー未起動時の編集を失わない。`409` は上書きせず差分 UI に委ねる。IndexedDB への書き込み（編集の下書き・保存後の控え）は発行順に 1 本ずつ流す。`DraftStore` は完了順を保証しないので、並行に書くと、後から終わった保存後の控え（古い内容）がその間の編集の下書きを上書きし、作り直したインスタンスの `load()` が編集を黙って失う。
 
+エディタは、渡された内容（`state.json`）のオブジェクトをその場で書き換えることがある。`NotesStore` は受け付けた内容の控え（`accepted`）を別に持ち、下書き・`PUT`・保存後の控え・`dispose()` の戻り値はどれもそこから作る。エディタへ渡したオブジェクトから作ると、まだ返していない（取り消すかもしれない）編集が、鎖に並んだ下書きや、`IdbDraftStore` が読んで判定してから書くまでの下書きに入り、IndexedDB かサーバーに残る。
+
+保存に付ける `revision` は、ノートがまだ無いときもサーバーの `GET` の値を使う。ふつうは 0 だが、同じ ID の会議を前に削除していれば 0 ではない（サーバー §21.3）。「`revision` が 0 より大きければノートがある」とは限らないが、`NotesStore` が `revision > 0` を見る箇所はどれも、空にした編集を未送信と扱う側（置き換える前に確かめる側）に倒れるので、ノートが無くても失うものは無い。
+
 ```typescript
 // src/notes/notes-store.ts
 import type { ApiResult } from "../api/phase2-client";
@@ -2695,6 +2699,13 @@ export class NotesStore {
    * オブジェクトそのもので、エディタがその場で書き換えると this.state.json も書き換わり、書き換えた後の内容を返す編集をエコーと取り違える
    */
   private shownContent: string | undefined;
+  /**
+   * 受け付けた最新の内容の控え。state.json と同じ内容の別のオブジェクトで、エディタにも UI にも渡さない（shownContent と同じところで置き換える）。
+   * 下書き・控え・PUT・dispose() の戻り値の内容は、state.json ではなくここから取る。state.json から取ると、エディタがその場で書き換えて
+   * まだ返していない（取り消すかもしれない）内容が、鎖に並んだ下書き・書き込み中の下書き・送信に入り、IndexedDB かサーバーに残る。
+   * この値は書き換えずに置き換えるだけなので、書き込みごとに写し取る必要はない
+   */
+  private accepted: unknown = null;
   private timer: unknown = null;
   private inflight: Promise<void> | null = null;
   /**
@@ -3029,6 +3040,8 @@ export class NotesStore {
     }
     const server = res.value;
     // サーバーにノートがある（revision > 0）。作成の PUT が届いたかは revision で分かるので、以後は creatingNotes で見分けない。
+    // 前に削除した ID で作り直した会議は、ノートがまだ無くても revision > 0 で始まる（サーバー §21.3）。そのときも下ろしてよい：以後の保存は
+    // revision 0 で送らず、空にした編集は hasUnsentEdits() が revision > 0 だけで未送信と扱う（断る側に倒れる）。
     // revision 0 では下ろさない：届いたか分からない作成の PUT がこの読み込みの後に確定しうる（下ろすと、空にした編集を確かめずに置き換える）。
     // 立てたままなら、未送信の編集の PUT（revision 0）は先に印を書いてから送り、成功で下ろす。作成の PUT が先に確定していれば 409 で差分 UI になる。
     // 読んだ下書き（carry を含む）が revision 0 のまま（下の差分 UI になる）なら、revision > 0 でも下ろさない。その下書きを空にした編集は
@@ -3068,7 +3081,7 @@ export class NotesStore {
   private applyDraft(json: unknown, lastAppliedSummaryVersion: number | null): Promise<boolean> {
     // 呼んだ時点の内容に固定する。エディタが同じオブジェクトを後から書き換えても、並んだ書き込みと doSave の snapshot は変わらない。
     // オブジェクトは呼び出しごとに別のものになるので、doSave の stillSame（参照の比較）も編集の有無を見分けられる。
-    // null などの値はクローンしても同じなので、doSave は要約の版も比べる
+    // null などの値はクローンしても同じなので、doSave は要約の版も比べる。content は accepted に置き、state.json にはその写しを渡す
     const content = structuredClone(json);
     if (this.handedOff) {
       // onError の中で呼ばれた setDraft は知らせ直さない（知らせると onError → setDraft → reportError の再帰が止まらない）。
@@ -3096,18 +3109,15 @@ export class NotesStore {
     // 同じで、書かずに false を返すので、取り込みは "kept" になり項目は残る（失うものは無い。内容の違う編集・resume() の後に取り込み直せる）
     if (echo && this.markWriteFailures >= MARK_WRITE_ATTEMPTS) {
       // エディタが渡された state.json をその場で書き換えてから取り消し、作り直したオブジェクトで返すと、内容はエコーと同じでも this.state.json には
-      // 取り消した編集が残っている。残すと、後の resume() がそれを送る。知らせずに、返された内容へ戻す（知らせないので再帰は起きない）。
-      // 書けずに持っている下書き（unwrittenDraft）も同じオブジェクトを指すことがあり、書き直しと dispose() の引き継ぎに残るので、合わせて戻す
-      const shared = this.state.json;
-      if (contentKey(shared) !== key) {
-        this.state = { ...this.state, json: content };
-        if (this.unwrittenDraft !== null && this.unwrittenDraft.json === shared) this.unwrittenDraft = { ...this.unwrittenDraft, json: content };
-      }
+      // 取り消した編集が残っている。知らせずに、返された内容へ戻す（知らせないので再帰は起きない）。並んだ・書き込み中の下書き、書けずに
+      // 持っている下書き（unwrittenDraft）、後の保存は accepted から作るので、取り消した編集は入っていない
+      if (contentKey(this.state.json) !== key) this.state = { ...this.state, json: content };
       return Promise.resolve(false);
     }
     // 状態の更新 → 書き込みを鎖に並べる → onChange の順にする。set() で先に知らせると、onChange の中で呼ばれた setDraft の
     // 書き込み（後の編集）が先に並び、戻ってから並べるこの編集（前の編集）が下書きを上書きする
-    this.state = { ...this.state, json: content, lastAppliedSummaryVersion, sync: this.state.sync === "conflict" ? "conflict" : "dirty" };
+    this.state = { ...this.state, json: structuredClone(content), lastAppliedSummaryVersion, sync: this.state.sync === "conflict" ? "conflict" : "dirty" };
+    this.accepted = content;
     this.shownContent = key;
     if (this.disposed) {
       // dispose() の待機中（handedOff の前）。dispose() が最新の状態を戻り値で引き継ぐ。
@@ -3318,9 +3328,10 @@ export class NotesStore {
     // - onChange は最後に呼ぶ：その中の setDraft の書き込みを採用した版の後ろに並べ、待機中なら editedWhileDisposing を立て直させる。
     //   知らせるのはその時点の this.state（入れ子の setDraft が進めていれば、その編集を含む）
     this.state = { ...this.state, json: s.blocknoteJson, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, sync: "saved", serverNotes: null };
+    this.accepted = structuredClone(s.blocknoteJson);
     this.shownContent = contentKey(s.blocknoteJson);
     this.editedWhileDisposing = false;
-    void this.writeDraft({ json: s.blocknoteJson, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: true });
+    void this.writeDraft({ json: this.accepted, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: true });
     this.deps.onChange(this.state);
   }
 
@@ -3380,7 +3391,7 @@ export class NotesStore {
       await (this.heldSettling.size > 0 ? Promise.all(this.heldSettling) : this.draftWrites);
     }
     const carry: Draft | null = this.editedWhileDisposing
-      ? { json: this.state.json, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() }
+      ? { json: this.accepted, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() }
       : this.unwrittenDraft;
     this.handedOff = true;
     if (carry !== null && this.pendingRestore !== null) return { ...carry, pendingRestore: this.pendingRestore };
@@ -3388,7 +3399,8 @@ export class NotesStore {
   }
 
   /**
-   * 下書き・控えを書く。内容は呼んだ時点で確定させ、書き込みは発行順に 1 本ずつ流す。
+   * 下書き・控えを書く。内容は呼んだ時点で確定させ、書き込みは発行順に 1 本ずつ流す。呼び出し側は accepted（書き換えない控え）から作った
+   * 内容を渡す。鎖に並ぶ間も、DraftStore が読んで判定してから書くまでの間も、エディタの書き換えは入らない。
    * 前の書き込みがなければ、この呼び出しの中で書き始める（IndexedDB のトランザクションを直後の load() より先に作る。
    * then で 1 回遅らせると、待たずに作り直したインスタンスの load() が書き込み前の下書きを読む）
    * mode の "hold" は IndexedDB に書かず、鎖の順番が来たら unwrittenDraft に持つだけにする（書き込みの失敗が続くときの onError の中の編集。
@@ -3633,6 +3645,8 @@ export class NotesStore {
 
   private async doSave(): Promise<void> {
     const snapshot = this.state;
+    // 送る内容。snapshot.json はエディタが持つオブジェクトで、印の書き込みを待つ間に書き換わりうる（snapshot.json は編集の有無を参照で比べるのに使う）
+    const content = this.accepted;
     // set() の onChange の中の編集（空に戻す編集を含む）より前に立てる
     // 前の作成の PUT が届いたか分からないままなら、空に戻した内容を送るときも立てたままにする（この PUT も届かなければ、まだ分からない）
     this.creatingNotes = this.creatingNotes || (snapshot.revision === 0 && snapshot.json !== null);
@@ -3651,7 +3665,7 @@ export class NotesStore {
     // 始めたときの世代を控える。待つ間に数え直した編集（・resume()）があれば、この書き込みの失敗はその編集の回数に数えない
     const markGeneration = this.markWriteGeneration;
     const marked = this.creatingNotes && snapshot.revision === 0
-      ? this.writeDraft({ json: snapshot.json, revision: snapshot.revision, lastAppliedSummaryVersion: snapshot.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() })
+      ? this.writeDraft({ json: content, revision: snapshot.revision, lastAppliedSummaryVersion: snapshot.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() })
       : null;
     // drafts.set が同期的に投げると、印の書き込みの失敗を知らせる onError の中の setDraft が、ここまでに状態を変えている
     // （内容は後の編集、sync は dirty）。saving で上書きすると、下の "unwritten" の判定が dirty を見られずに offline にし、
@@ -3679,7 +3693,7 @@ export class NotesStore {
     }
     // 印を書けた（または要らない）。続けた失敗の数を戻す
     this.markWriteFailures = 0;
-    const res = await this.deps.putNotes(snapshot.meetingId, snapshot.json, snapshot.revision, snapshot.lastAppliedSummaryVersion);
+    const res = await this.deps.putNotes(snapshot.meetingId, content, snapshot.revision, snapshot.lastAppliedSummaryVersion);
     // 成功したら、サーバーの状態は revision で分かる。以後は creatingNotes で見分けない。
     // それ以外（NETWORK・TIMEOUT（status 0）・5xx・4xx）は立てたまま。4xx（409 を含む）はこの PUT を断っただけで、前の作成の PUT が
     // 届いてノートができたかは教えない（空にした編集を未送信として扱い続ける。409 の差分 UI で採用しても、後の保存の成功か load() まで立てたまま）
@@ -3698,7 +3712,7 @@ export class NotesStore {
       // saved は stillSame を使い回さず比べ直す。上の set() の onChange の中で setDraft が呼ばれると this.state.json は
       // 未送信の内容に変わっており、stillSame（true）のまま書くと送っていない編集を saved: true で控えてしまう
       const current = this.state;
-      await this.writeDraft({ json: current.json, revision: res.value.revision, lastAppliedSummaryVersion: current.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: unchangedSince(current) });
+      await this.writeDraft({ json: this.accepted, revision: res.value.revision, lastAppliedSummaryVersion: current.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: unchangedSince(current) });
       return;
     }
     if (res.status === 409) {
@@ -3712,8 +3726,13 @@ export class NotesStore {
 
   private set(patch: Partial<NotesState>): void {
     this.state = { ...this.state, ...patch };
-    // 控え直すのは内容を置き換えたときだけ。sync だけの更新で控え直すと、エディタがその場で書き換えた後の内容を控えてしまう
-    if ("json" in patch) this.shownContent = contentKey(patch.json);
+    // 控え直すのは内容を置き換えたときだけ。sync だけの更新で控え直すと、エディタがその場で書き換えた後の内容を控えてしまう。
+    // エディタには写しを渡す（渡された値は accepted に置く。carry は unwrittenDraft も同じオブジェクトを指すので、そのまま渡すと書き換わる）
+    if ("json" in patch) {
+      this.accepted = patch.json;
+      this.state = { ...this.state, json: structuredClone(patch.json) };
+      this.shownContent = contentKey(patch.json);
+    }
     this.deps.onChange(this.state);
   }
 }
@@ -5380,6 +5399,26 @@ describe("NotesStore", () => {
     expect(reentered).toBe(true);
     expect(store.current.json).toEqual(["ab"]);
     expect(b.drafts.get("notes:m")).toMatchObject({ json: ["ab"], saved: false });
+  });
+
+  it("ノートがまだ無くても、サーバーが返した revision で最初の保存を送る（削除した ID で作り直した会議は 0 から始まらない）", async () => {
+    // Arrange: ノートの無い会議が revision 4 で始まる
+    const b = build({ serverRevision: 4 });
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      getNotes: async () => ({ ok: true, status: 200, value: { meetingId: "m", blocknoteJson: null, revision: 4, lastAppliedSummaryVersion: null } }),
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    // Assert: 開いただけでは未送信の編集は無い
+    expect(store.current).toMatchObject({ json: null, revision: 4, sync: "saved" });
+    expect(store.hasUnsentEdits()).toBe(false);
+    // Act
+    store.setDraft(["first"]);
+    while (b.timers.length > 0) await b.fire();
+    // Assert
+    expect(b.puts).toEqual([{ json: ["first"], revision: 4 }]);
+    expect(store.current).toMatchObject({ revision: 5, sync: "saved" });
   });
 
   it("dispose で保留中の保存を止め、作り直したインスタンスが load で未送信の編集を引き継いで 1 回だけ送る", async () => {
@@ -7903,6 +7942,163 @@ describe("NotesStore", () => {
     for (const json of written) expect(json).toEqual(["first"]);
     expect(store.current).toMatchObject({ json: ["first"], revision: 1, sync: "saved" });
     await store.dispose();
+  });
+
+  /** エディタの代わり：onChange で渡された内容（state.json）のオブジェクトを持ち、その場で書き換える */
+  function inPlaceEditor() {
+    const held: { doc: unknown } = { doc: null };
+    return {
+      held,
+      type(text: string): void {
+        if (!Array.isArray(held.doc)) throw new Error("the editor holds no array");
+        const blocks: unknown[] = held.doc;
+        blocks.push(text);
+      },
+    };
+  }
+
+  /** drafts.set を、止めている間は書き込まずに待たせる（本番の IdbDraftStore も、読んで判定してから後のコールバックで書く） */
+  function gatedDrafts(b: ReturnType<typeof build>) {
+    const written: unknown[] = [];
+    let gate: Promise<void> | null = null;
+    let release: () => void = () => undefined;
+    const drafts: NotesStoreDeps["drafts"] = {
+      ...b.deps.drafts,
+      set: async (k, v, guard) => {
+        if (gate !== null) await gate;
+        written.push(structuredClone(typeof v === "object" && v !== null && "json" in v ? v.json : v));
+        return b.deps.drafts.set(k, structuredClone(v), guard);
+      },
+    };
+    return {
+      drafts,
+      written,
+      hold: () => { gate = new Promise<void>((r) => (release = r)); },
+      release: () => { gate = null; release(); },
+    };
+  }
+
+  it("鎖に並んだ下書きと書き込み中の下書きは、エディタが渡された内容をその場で書き換えても変わらない", async () => {
+    // Arrange: 1 件目の書き込みを止め、2 件目を後ろに並べる
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const store = new NotesStore({ ...b.deps, drafts: gated.drafts, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await store.load();
+    gated.hold();
+    store.setDraft(["a"]);
+    editor.type("typing-1");                               // 書き込み中
+    store.setDraft(["ab"]);
+    editor.type("typing-2");                               // 並んでいる間
+    // Act
+    gated.release();
+    await store.dispose();
+    // Assert: 書くのは受け付けた編集の内容だけ
+    expect(gated.written).toEqual([["a"], ["ab"]]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["ab"], saved: false });
+  });
+
+  it("offline で止まった後の書き直しの書き込み中に、その場で書き換えてから取り消した編集は、下書きにもサーバーにも残らない", async () => {
+    // Arrange: 印の書き込みが失敗し続けて offline で止まる（書き直しの予約が残る）
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    let failMark = true;
+    let store: NotesStore | null = null;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...gated.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && typeof v === "object" && v !== null && "creatingNotes" in v) throw new Error("idb down");
+          return gated.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        editor.held.doc = s.json;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    for (let i = 0; i < 50 && store.current.sync !== "offline"; i++) await b.fire();
+    failMark = false;
+    gated.written.length = 0;
+    // Act: 書き直しの書き込みが終わる前に、書き換えて取り消す（取り消した内容は作り直したオブジェクトで返す）
+    gated.hold();
+    await b.fire();
+    editor.type("undone");
+    store.setDraft(["first"]);
+    gated.release();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert
+    expect(gated.written.length).toBeGreaterThan(0);
+    for (const json of gated.written) expect(json).toEqual(["first"]);
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(store.current).toMatchObject({ json: ["first"], sync: "saved" });
+    await store.dispose();
+  });
+
+  it("保存は受け付けた編集の内容を送り、送っていない書き換えを保存済みとして控えない", async () => {
+    // Arrange: 送る前の印の書き込みを止める
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const puts: unknown[] = [];
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: gated.drafts,
+      onChange: (s) => { editor.held.doc = s.json; },
+      putNotes: async (m, json, rev, applied) => {
+        puts.push(structuredClone(json));
+        editor.type("typing-2");                           // 送信中
+        return b.deps.putNotes(m, json, rev, applied);
+      },
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["a"]);
+    for (let i = 0; i < 3; i++) await Promise.resolve();
+    gated.hold();
+    b.timers.shift()?.fn();
+    editor.type("typing-1");                               // 印の書き込み中
+    // Act
+    gated.release();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    // Assert: エディタがまだ返していない書き換えは、送らず、控えにも入れない
+    expect(puts).toEqual([["a"]]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["a"], revision: 1, saved: true });
+    await store.dispose();
+  });
+
+  it("引き継ぐ内容（dispose() の戻り値と load(carry)）は、エディタが渡された内容をその場で書き換えても変わらない", async () => {
+    // Arrange: 下書きの書き込みを待つ dispose() の間に編集が入る
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const first = new NotesStore({ ...b.deps, drafts: gated.drafts, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await first.load();
+    gated.hold();
+    first.setDraft(["a"]);
+    const disposing = first.dispose();
+    first.setDraft(["ab"]);
+    editor.type("typing-1");
+    gated.release();
+    // Act
+    const carry = await disposing;
+    // Assert
+    expect(carry).toMatchObject({ json: ["ab"], saved: false });
+    // Arrange: 引き継いだ内容を書けないまま開く
+    const failing: NotesStoreDeps["drafts"] = { ...b.deps.drafts, set: async () => { throw new Error("idb down"); } };
+    const second = new NotesStore({ ...b.deps, drafts: failing, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await second.load(carry);
+    expect(second.current.json).toEqual(["ab"]);
+    // Act
+    editor.type("typing-2");
+    // Assert: まだ書けていない引き継ぎの内容も変わらない
+    expect(await second.dispose()).toMatchObject({ json: ["ab"], saved: false });
   });
 
   it("印の書き込みを待つ間に入った内容の違う編集は、その前に始めた書き込みの失敗を数えず、エコーが予約し直す保存を自分の分として MARK_WRITE_ATTEMPTS 回試す", async () => {

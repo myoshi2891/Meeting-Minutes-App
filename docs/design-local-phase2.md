@@ -160,7 +160,7 @@ GPU（CUDA / Metal）を握るのは STT ワーカープロセスだけとし、
 
 | 規則 | 内容 |
 | --- | --- |
-| 同時実行の排他 | `synthesize_minutes` ジョブは、実行中（`leased` / `processing`）の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約）。逆も同じで、要約の実行中は新しい `transcribe_chunk` を lease しない（要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る）。どちらも、下の VRAM 予算で重ねてよいと判定したときは掛けない |
+| 同時実行の排他 | `synthesize_minutes` ジョブは、実行中（`leased` / `processing`）の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約）。逆も同じで、要約の実行中は新しい `transcribe_chunk` を lease しない（要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る）。どちらも、下の VRAM 予算で重ねてよいと判定したときは掛けない。判定に使う STT の必要量は、選定中のモデルではなく、実行中・これから lease するジョブが実際に読むモデルのもの（再実行で指定したモデル・前のモデルのままの会議を含む。詳細設計 server §13 `allowed_types`） |
 | VRAM 予算 | HW Detector が `vramBytes` から STT モデルの必要量（§7.2 の表）を引いた残りを Ollama 用として見積もり、残りが LLM モデルの必要量を下回る場合は「STT 完了後に要約」を強制する。必要量は選んだ LLM の目安（§7.2 の表。表に無い大きさは、それ以上で最小の表の値）で、見積もれないモデル（表の最大を超える・名前から大きさを読めない）でも強制する。区分の候補に無い STT モデルを利用者が指定したときの必要量は、§7.2 の表のそのモデルの最大の値とする（0 とみなさない）。STT・LLM のどちらを選び直しても計算し直す（詳細設計 server §9・§13.1） |
 | OOM 時 | STT の OOM は retryable。1 段小さいモデルに落として再試行（§9.4）。LLM の OOM（Ollama が 5xx を返す）も retryable で、`num_ctx` を縮めるか 1 段小さい LLM に落とす |
 
@@ -278,7 +278,7 @@ Apple Silicon は統合メモリのため `tier` は物理メモリで判定す�
 
 ## 7.3 ダウングレード
 
-GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
+GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も含む。会議のモデルをもう 1 段落とすことはしない）。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
 
 ## 7.4 モデルファイルの配置と取得 ── Zero External Data Egress の唯一の例外
 
@@ -390,7 +390,9 @@ CREATE TABLE IF NOT EXISTS meetings (
   stt_model_used         TEXT,                             -- §7.3 会議単位で固定
   llm_model_used         TEXT,
   created_at             INTEGER NOT NULL,
-  updated_at             INTEGER NOT NULL
+  updated_at             INTEGER NOT NULL,
+  -- 会議の行を作るたびに振る乱数。同じ ID で作り直した会議を見分ける（作成時刻は同じ値になりうる）。DELETE の If-Match に使う
+  generation             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);
 ```
@@ -570,8 +572,9 @@ CREATE TABLE IF NOT EXISTS meeting_notes (
   updated_at            INTEGER NOT NULL
 );
 
--- 削除した会議のノートが使った最後の revision（会議の ID と番号だけ。内容は残さない）。同じ ID で作り直した会議のノートは
--- この続きから始める。1 から始めると、消した会議で待っていた保存の If-Match が一致し、新しいノートを上書きする
+-- 同じ ID で作り直した会議のノートの最初の revision（会議の ID と番号だけ。内容は残さない）。会議を削除するたびに、その会議の画面が
+-- 使いうるどの番号よりも大きい番号を控える（ノートを一度も保存していなくても）。0 から始めると、消した会議で待っていた保存の
+-- If-Match が一致し、新しいノートを上書きするか、まだ空のノートに前の内容を入れる
 CREATE TABLE IF NOT EXISTS retired_note_revisions (
   meeting_id            TEXT PRIMARY KEY,
   revision              INTEGER NOT NULL
@@ -687,7 +690,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
 | `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない。詳細設計 server §11 `ReadSlotBusyError`）。例外は STT が Overlap に使う前の Chunk の読み取りで、打ち切り・枠が無いときとも待たず、再試行にもせず、Overlap なしで続ける（§10.3。詳細設計 server §20 `handle_transcribe`） |
-| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致 | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
+| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致、ファイルを読めない（権限・I/O エラー。読み取りの打ち切りは `TIMEOUT`） | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
 | `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | **no**（再生成は要約の合成の中で 1 回だけ） | 再生成時は temperature を下げる。2 回目失敗で `failed`。ジョブとしては再試行しない（再試行すると、もう一度 2 回生成する。詳細設計 server §11 `SchemaValidationError`） |
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
 | `INTERNAL` | その他例外 | yes | backoff |
@@ -819,7 +822,7 @@ Phase 1 §3.10 で先送りした重複排除アルゴリズムを確定する�
 
 ## 11.3 Overlap 重複排除（同一 source 内）
 
-隣接 Chunk 境界（`chunk N-1` の末尾 3 秒と `chunk N` の先頭 3 秒に相当する時間窓）にあるセグメント対だけを比較対象にする。会議全体で総当たりはしない。
+隣接 Chunk 境界（`chunk N-1` の末尾 3 秒と `chunk N` の先頭 3 秒に相当する時間窓）にあるセグメント対だけを比較対象にする。会議全体で総当たりはしない。連番が隣り合わない Chunk の行は、時刻と文面が重なっても比べない（Overlap は直前の Chunk からしか付けないので、同じ音声ではない）。
 
 ```mermaid
 flowchart TB
@@ -905,7 +908,7 @@ COMMIT;
 
 1. transcript を `num_ctx` の 60% 以内に収まる時間窓に分割（発話境界で切る）
 2. 各窓で「窓内の要約 + 決定事項 + アクションアイテム」を `MeetingSummary` と同じスキーマで生成（Map）
-3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds` は Map 段階の値を保持させる
+3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds`・`quote`・`evidenceSpan` は Map 段階の値を保持させる。Reduce の入力も指示文を含めて予算に収め、全部が入らなければ、収まる組ごとに段階を分けて統合する。どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ（超えて送ると Ollama が入力を黙って切り、前の区間の決定事項が消える。詳細設計 server §19.5）
 4. Reduce の出力に対して §12.5 の検証を行う
 
 窓が 1 つで済む会議は Map = 最終出力とし Reduce を省く。分割数は `meeting_summary_versions.validation_json` に記録する。
@@ -1003,7 +1006,7 @@ v4.0 §65〜§66 の Schema Validation + Business Validation を次の順で実�
 | 3 | 各項目の `sourceSegmentIds` が非空で、全 ID が `transcript_segments`（`merged_version = 現在版`）に実在（行に出した短縮 ID か完全 ID とちょうど一致。長い ID を切り詰めて合わせない。§11.5） | **該当項目を `rejected` へ移す**（`SEGMENT_ID_NOT_FOUND` / `SEGMENT_ID_EMPTY`）。再生成しない |
 | 3a | `decisions` / `actionItems` の逐語引用（v4.0 §66.2 段階2。詳細設計 server §19.4 `_check_evidence`・`_supported_by`）。上から順に見て、最初に落ちた検査の理由を付ける：(1) `evidenceSpan.segmentId` が `sourceSegmentIds`（解決後）のどれかで、`[start, end)` がそのセグメント本文の範囲内 → (2) `quote` が空でなく、そのセグメント本文に逐語で出現 → (3) 本文の `[start, end)` が `quote` と一致 → (4) (1)〜(3) を通ったときだけ、決定内容（`text`）・タスク（`task`）の正規化後の文字バイグラムの 50% 以上が `quote` に出現。(4) が測るのは語彙の重なりで、含意ではない：`quote` を否定・反転した主張（「据え置きで決定しました」に対する「据え置きで決定しなかった」）も文字が重なれば通る。否定・極性の検査は入れず、既知の制限として受け入れる（日本語の否定は語尾・助詞・言い換えで表れ、決定的な規則では誤検出と見逃しが多い。逐語の `quote` と根拠の位置は (1)〜(3) で保証され、UI は採用した項目ごとに根拠リンク（`sourceSegmentIds` から Transcript の該当行へスクロール。§18）を出すので、利用者が元発言と照らして矛盾に気づける） | 該当項目を `rejected`。(1)・(3) は `EVIDENCE_SPAN_MISMATCH`、(2) は `QUOTE_NOT_VERBATIM`、(4) は `CLAIM_NOT_SUPPORTED`。再生成しない |
 | 4 | `assignee` が非 null なら、その文字列（正規化後）が `quote`（正規化後）に出現。参照セグメント全体ではなく引用の中を見る（同じセグメントに出る別人の名前を担当者にさせない）。確かめるのは名前が `quote` にあることで、その人がこの項目のタスクに掛かることではない：1 つの `quote` に複数の人とタスクがある（「田中さんが資料を作り、鈴木さんが会場を予約」）と、別のタスクの人も通る。どの人がどのタスクに掛かるかは係り受けの解析が要り、決定的な規則では誤検出と見逃しが多いので、既知の制限として受け入れる（段 3a (4) の否定と同じ扱い。UI の根拠リンクで利用者が元発言と照らす） | 該当項目を `rejected`（`ASSIGNEE_NOT_IN_TRANSCRIPT`）。v4.0 §63「AI に話者名を推定させない」の実装 |
-| 5 | `deadline` が非 null なら、`deadline` の期限表現（日付・曜日・相対表現。「来週」「月末」等）のすべてが `quote` にも出現する。期限表現を含まない `deadline`（「次回の定例まで」）は、正規化後の文字列がそのまま `quote` に出現する。`quote` に期限表現があるだけでは通さない（`quote` の「来週」は `deadline` の「月末」を裏付けない）。月・週と時期の組（「来月上旬」「今週末」）は 1 つの表現として比べ、`quote` の別の日付の部品を寄せ集めて通さない（「今月上旬に確認し、来月下旬に提出」は「来月上旬」を裏付けない）。週と曜日の組（「来週金曜」「next week friday」）も 1 つの表現として比べ、`quote` の「今週金曜」と別の「来週」を寄せ集めて通さない（「next friday」「this friday」も週の修飾まで 1 つの表現として比べ、`quote` の「this friday」で `deadline` の「next friday」を通さない。「の」の有無と英語の語順「friday next week」は同じ表現とみなす。英語の組は正規化で空白が落ちた形でも切り出す。空白を必須にすると「next week friday」が「friday」だけに縮んで「this week friday」に通る。組でない英語の「next week」「end of」は部品として切り出さず、文字列そのものが `quote` に現れることを求める。部品にすると「end of month」が「end of the week」に、「next weekend」が「next week」に通る。組でない週の修飾と時刻を併せ持つ `deadline`（「next week 5pm」）は、時刻に加えて `deadline` 全体が句として `quote` に現れることを求め、`quote` の「this week 5pm」で通さない（時刻だけで比べると週の修飾が落ちる）。期限表現として切り出さない日付が残る `deadline`（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、曜日に添えた日「来週金曜(20日)」）も同じく全体を句として求め、曜日だけが同じ `quote` の「Friday, November 27」で通さない（月名の略記「Nov」・序数「20th」・時刻の前の「at」の違いは問わない。日と月の順序の違いは別の書き方として通さない。年は `deadline` にあれば `quote` にも求めるが、年の無い英語の月名の日付は、日本語・数字の日付と違い、年の付いた `quote` でも通る）。「day after tomorrow」は「明後日」と同じく 1 つの表現として比べ、その中の「tomorrow」で `deadline` の「tomorrow」を通さない。`quote` の英語の期限表現は、正規化前の `quote` で語として現れるもの（前後が英数字でない）だけを数える。正規化で空白が落ちると「Simon day」が「monday」に、「meow」が「eow」に当たる）。「再来月」「再来週」は組（「再来月末」「再来週末」）も単独も 1 つの表現として比べ、その中の「来月末」「再来週」で `deadline` の「来月末」「再来週末」を通さない。年の付いた日付（「2026年11月20日」「26年11月20日」「2026/11/20」「26/11/20」）も年まで 1 つの表現として比べ、年の違う同じ月日を通さない（年と月日の間の「の」の有無は問わない。「2026年の11月20日」）。元号の付いた年（「令和8年」「令和元年」）は元号まで比べ、元号の違う同じ年・月日を通さない。相対の年（「再来年」「来年」「今年」「去年」。「の」の有無は問わない）も月日と 1 つの表現として比べ、`quote` の「再来年11月20日」で `deadline` の「来年11月20日」を通さない。月日の付かない相対の年（「来年」「来年11月」「来年度末」「来年春」）も、後ろの月・年度・時期と 1 つの表現として比べ、`quote` の「再来年」で `deadline` の「来年」を、「来年3月」で「来年11月」を通さない（部分文字列で比べると「来年」が「再来年」の中に当たる）。年の無い月日の `deadline` は、年の付いた `quote` では裏付けない。日付に付いた時刻（「11月20日午後5時」「11/21 17:00」。「の」の有無は問わない）も日付と 1 つの表現として比べ、同じ日付の別の時刻（`quote` の「11月20日午前9時」）を通さない。時刻の無い日付・時刻だけの `deadline` も、時刻の付いた `quote` では裏付けない（年と同じ扱い。英語の時刻も同じで、`quote` の「11/20 5pm」は `deadline` の「5pm」を裏付けない）。日本語の曜日に付いた時刻（「来週金曜9時」「月曜日の17時」。「金曜日」と「金曜」は同じ表現とみなす）も曜日と 1 つの表現として比べ、`quote` の「来週金曜9時、月曜17時」の別の句の曜日と時刻を寄せ集めて `deadline` の「来週金曜17時」を通さない。日付・曜日などに付いた日本語の時間帯（「来週金曜午後」「11月20日の午後」。時刻の付かない「午前」「午後」に限り、「午前中」は「午前」と同じとみなす）も時刻と同じく 1 つの表現として比べ、`quote` の「来週金曜午前」や、別の句の「午後」との寄せ集め（「来週金曜に確認し、午後に提出」）で通さない（時間帯の無い `deadline` も、時間帯の付いた `quote` では裏付けない。「朝」「昼」「夜」は「朝会」「昼休み」「今夜」のように語の中に現れるので比べない）。相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現として比べ、`quote` の「来月21日」の「来月」で `deadline` の「来月20日」を通さない（日の付いた `quote` は日の無い「来月」を裏付けない）。英語の時刻（「5pm」「9 am」「5:30pm」）も、日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」。「at」の有無は問わない）と 1 つの表現として比べ、`quote` の「next Friday 9am」で `deadline` の「next Friday 5pm」を通さない（別の句の曜日と時刻も寄せ集めない）。英語の曜日の後ろの 24 時間制の時刻（「friday 17:00」）も曜日と 1 つの表現とし、`quote` の「friday 9:00 … monday 17:00」の寄せ集めで通さない。日本語・数字の期限表現は文の終わり（「。」「！」「？」）をまたいで 1 つの表現にしない：`quote` の「来年11月末。金曜に提出」「11/20。17:00」は別の文の部品の寄せ集めで、`deadline` の「来年11月末金曜」「11/20 17:00」を通さない（読点「、」と「の」は区切りの違いとして問わない。「.」は「p.m.」や数字の間にも現れるので文の終わりとみなさない）。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず別の表現とする。相対表現を日付に換算した `deadline`（`quote` は「来週」、`deadline` は「11月20日」）も通さない：換算の基準（会議の日付・タイムゾーン）を検証は持たず、換算の正しさを確かめられない。期限表現を含まない `deadline` が英数字で始まる・終わるときは、`quote` の中でも英数字に挟まれない句全体として現れることを求める（「next week」は「next weekend」に、「end of month」は「end of monthly」に通らない）。日本語は語の境目を文字から決められないので部分文字列で比べる。確かめるのは期限表現が `quote` にあることで、その期限がこの項目のタスクに掛かることではない：1 つの `quote` に複数のタスクと期限がある（「今月上旬に確認し、来月下旬に提出」）と、別のタスクの期限も通る。段 4 と同じ理由で既知の制限とする。期限表現の前後の向き・範囲の語（「まで」「以降」「から」「以前」「by」「after」）も比べない：`deadline` の「11月20日まで」は `quote` の「11月20日以降」でも通る。向きは期限表現の外の助詞・語で表れ、言い換え（「以後」「より後」）も多く、決定的な規則では誤検出と見逃しが多いので、段 3a (4) の否定・極性と同じく既知の制限とする（UI の根拠リンクで利用者が元発言と照らす）。詳細設計 server §19.4 `_deadline_supported` | 該当項目を `rejected`（`DEADLINE_NOT_IN_TRANSCRIPT`） |
+| 5 | `deadline` が非 null なら、`deadline` の期限表現（日付・曜日・相対表現。「来週」「月末」等）のすべてが `quote` にも出現する。期限表現を含まない `deadline`（「次回の定例まで」）は、正規化後の文字列がそのまま `quote` に出現する。`quote` に期限表現があるだけでは通さない（`quote` の「来週」は `deadline` の「月末」を裏付けない）。月・週と時期の組（「来月上旬」「今週末」）は 1 つの表現として比べ、`quote` の別の日付の部品を寄せ集めて通さない（「今月上旬に確認し、来月下旬に提出」は「来月上旬」を裏付けない）。週と曜日の組（「来週金曜」「next week friday」）も 1 つの表現として比べ、`quote` の「今週金曜」と別の「来週」を寄せ集めて通さない（「next friday」「this friday」も週の修飾まで 1 つの表現として比べ、`quote` の「this friday」で `deadline` の「next friday」を通さない。「の」の有無と英語の語順「friday next week」は同じ表現とみなす。英語の組は正規化で空白が落ちた形でも切り出す。空白を必須にすると「next week friday」が「friday」だけに縮んで「this week friday」に通る。組でない英語の「next week」「end of」は部品として切り出さず、文字列そのものが `quote` に現れることを求める。部品にすると「end of month」が「end of the week」に、「next weekend」が「next week」に通る。組でない週の修飾と時刻を併せ持つ `deadline`（「next week 5pm」）は、時刻に加えて `deadline` 全体が句として `quote` に現れることを求め、`quote` の「this week 5pm」で通さない（時刻だけで比べると週の修飾が落ちる）。期限表現として切り出さない日付が残る `deadline`（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、曜日に添えた日「来週金曜(20日)」）も同じく全体を句として求め、曜日だけが同じ `quote` の「Friday, November 27」で通さない（月名の略記「Nov」・序数「20th」・時刻の前の「at」の違いは問わない。日と月の順序の違いは別の書き方として通さない。年は `deadline` にあれば `quote` にも求めるが、年の無い英語の月名の日付は、日本語・数字の日付と違い、年の付いた `quote` でも通る）。「day after tomorrow」は「明後日」と同じく 1 つの表現として比べ、その中の「tomorrow」で `deadline` の「tomorrow」を通さない。`quote` の英語の期限表現は、正規化前の `quote` で語として現れるもの（前後が英数字でない）だけを数える。正規化で空白が落ちると「Simon day」が「monday」に、「meow」が「eow」に当たる）。「再来月」「再来週」は組（「再来月末」「再来週末」）も単独も 1 つの表現として比べ、その中の「来月末」「再来週」で `deadline` の「来月末」「再来週末」を通さない。年の付いた日付（「2026年11月20日」「26年11月20日」「2026/11/20」「26/11/20」）も年まで 1 つの表現として比べ、年の違う同じ月日を通さない（年と月日の間の「の」の有無は問わない。「2026年の11月20日」）。元号の付いた年（「令和8年」「令和元年」）は元号まで比べ、元号の違う同じ年・月日を通さない。相対の年（「再来年」「来年」「今年」「去年」。「の」の有無は問わない）も月日と 1 つの表現として比べ、`quote` の「再来年11月20日」で `deadline` の「来年11月20日」を通さない。月日の付かない相対の年（「来年」「来年11月」「来年度末」「来年春」）も、後ろの月・年度・時期と 1 つの表現として比べ、`quote` の「再来年」で `deadline` の「来年」を、「来年3月」で「来年11月」を通さない（部分文字列で比べると「来年」が「再来年」の中に当たる）。年の無い月日の `deadline` は、年の付いた `quote` では裏付けない。日付に付いた時刻（「11月20日午後5時」「11/21 17:00」。「の」の有無は問わない）も日付と 1 つの表現として比べ、同じ日付の別の時刻（`quote` の「11月20日午前9時」）を通さない。時刻の無い日付・時刻だけの `deadline` も、時刻の付いた `quote` では裏付けない（年と同じ扱い。英語の時刻も同じで、`quote` の「11/20 5pm」は `deadline` の「5pm」を裏付けない）。日本語の曜日に付いた時刻（「来週金曜9時」「月曜日の17時」。「金曜日」と「金曜」は同じ表現とみなす）も曜日と 1 つの表現として比べ、`quote` の「来週金曜9時、月曜17時」の別の句の曜日と時刻を寄せ集めて `deadline` の「来週金曜17時」を通さない。日付・曜日などに付いた日本語の時間帯（「来週金曜午後」「11月20日の午後」。時刻の付かない「午前」「午後」に限り、「午前中」は「午前」と同じとみなす）も時刻と同じく 1 つの表現として比べ、`quote` の「来週金曜午前」や、別の句の「午後」との寄せ集め（「来週金曜に確認し、午後に提出」）で通さない（時間帯の無い `deadline` も、時間帯の付いた `quote` では裏付けない。「朝」「昼」「夜」は「朝会」「昼休み」「今夜」のように語の中に現れるので比べない）。相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現として比べ、`quote` の「来月21日」の「来月」で `deadline` の「来月20日」を通さない（日の付いた `quote` は日の無い「来月」を裏付けない）。英語の時刻（「5pm」「9 am」「5:30pm」）も、日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」。「at」の有無は問わない）と 1 つの表現として比べ、`quote` の「next Friday 9am」で `deadline` の「next Friday 5pm」を通さない（別の句の曜日と時刻も寄せ集めない）。英語の曜日の後ろの 24 時間制の時刻（「friday 17:00」）も曜日と 1 つの表現とし、`quote` の「friday 9:00 … monday 17:00」の寄せ集めで通さない。期限表現は、日本語・数字・英語のどれも、文の終わり（「。」「！」「？」と英語の「.」）をまたいで 1 つの表現にしない：`quote` の「来年11月末。金曜に提出」「11/20。17:00」は別の文の部品の寄せ集めで、`deadline` の「来年11月末金曜」「11/20 17:00」を通さない。英語も同じで、`quote` の「Friday. 5pm is the call」「November 20. 5pm is the call」は `deadline` の「Friday 5pm」「November 20 5pm」を通さず、1 つの文の「Friday at 5pm」は通す（読点「、」と「の」は区切りの違いとして問わない。「.」は、後ろが空白・文末か、英字の後ろの数字のときだけ文の終わりとみなし、月・曜日の略記「Nov.」「Fri.」と「p.m.」、数字の間の「.」は除く）。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず別の表現とする。相対表現を日付に換算した `deadline`（`quote` は「来週」、`deadline` は「11月20日」）も通さない：換算の基準（会議の日付・タイムゾーン）を検証は持たず、換算の正しさを確かめられない。期限表現を含まない `deadline` が英数字で始まる・終わるときは、`quote` の中でも英数字に挟まれない句全体として現れることを求める（「next week」は「next weekend」に、「end of month」は「end of monthly」に通らない）。日本語は語の境目を文字から決められないので部分文字列で比べる。確かめるのは期限表現が `quote` にあることで、その期限がこの項目のタスクに掛かることではない：1 つの `quote` に複数のタスクと期限がある（「今月上旬に確認し、来月下旬に提出」）と、別のタスクの期限も通る。段 4 と同じ理由で既知の制限とする。期限表現の前後の向き・範囲の語（「まで」「以降」「から」「以前」「by」「after」）も比べない：`deadline` の「11月20日まで」は `quote` の「11月20日以降」でも通る。向きは期限表現の外の助詞・語で表れ、言い換え（「以後」「より後」）も多く、決定的な規則では誤検出と見逃しが多いので、段 3a (4) の否定・極性と同じく既知の制限とする（UI の根拠リンクで利用者が元発言と照らす）。詳細設計 server §19.4 `_deadline_supported` | 該当項目を `rejected`（`DEADLINE_NOT_IN_TRANSCRIPT`） |
 | 6 | `topics` / `decisions` / `actionItems` 内で、既に採用した項目と正規化テキストが重複 | 後続を `rejected`（`DUPLICATE`）。段 3〜5 で落ちた項目は重複の基準にしない（根拠の無い項目が先に来ても、同じ内容の正しい項目を採用する） |
 | 7 | `summary` が空でない | `BUSINESS_VALIDATION`（non-retryable）。ただし 3〜6（3a を含む）で全項目が除外されても `summary` があれば成功扱い |
 
@@ -1079,9 +1082,9 @@ Phase 1 §12 のエンドポイントは変更しない。以下を追加する�
 | `GET` | `/v1/models` | STT / LLM の候補一覧と選択状態 | `200 ModelsResponse` |
 | `POST` | `/v1/models/download` | §7.4 の明示ダウンロード。`{ kind: "stt", name }` | `202` |
 | `PUT` | `/v1/settings` | 言語、モデル選択、しきい値等 | `200` |
-| `GET` | `/v1/meetings` | 一覧（status、作成日時） | `200` |
+| `GET` | `/v1/meetings` | 一覧（status、作成日時、世代 `generation`） | `200` |
 | `GET` | `/v1/meetings/{id}` | 詳細（status、chunk 数、ジョブ集計、モデル） | `200 MeetingDetailResponse` |
-| `DELETE` | `/v1/meetings/{id}` | 会議と録音ファイルの削除（確認付き）。録音を消せなければ `500` で会議を残し、もう一度の削除でやり直せる。大文字小文字だけが違う ID の会議と録音のディレクトリを共有していれば `422` で断る（詳細設計 server §21.3） | `204` |
+| `DELETE` | `/v1/meetings/{id}` | 会議と録音ファイルの削除（確認付き）。`If-Match: <generation>` 必須（`GET` で読んだ世代。無ければ `428`、違えば `404`。応答が失われて送り直した削除が、同じ ID で作り直した会議を消さない）。録音を消せなければ `500` で会議を残し、もう一度の削除でやり直せる。大文字小文字だけが違う ID の会議と録音のディレクトリを共有していれば `422` で断る（詳細設計 server §21.3） | `204` |
 | `GET` | `/v1/meetings/{id}/transcript?version=` | 確定 transcript（既定は最新版） | `200 TranscriptResponse` |
 | `GET` | `/v1/meetings/{id}/segments?includeRejected=` | Merger 前の全セグメント（デバッグ・重複確認用） | `200` |
 | `GET` | `/v1/meetings/{id}/summary?version=` | AI 議事録 | `200 SummaryResponse` |
@@ -1091,7 +1094,7 @@ Phase 1 §12 のエンドポイントは変更しない。以下を追加する�
 | `POST` | `/v1/jobs/{jobId}/retry` | `failed` → `pending` | `200` |
 | `POST` | `/v1/meetings/{id}/jobs/exclude-failed` | 失敗 Chunk を除外して続行（§9.5）。確定前の会議は `422` | `200` |
 | `GET` | `/v1/meetings/{id}/notes` | BlockNote JSON | `200 NotesResponse` |
-| `PUT` | `/v1/meetings/{id}/notes` | 保存。`If-Match: <revision>` 必須（無ければ `428`、revision として読めなければ `422`。無条件の上書きにしない）。最初の保存の revision は 1 とは限らない（同じ ID の会議を前に削除していれば、その続きの番号） | `200` / `409` |
+| `PUT` | `/v1/meetings/{id}/notes` | 保存。`If-Match: <revision>` 必須（無ければ `428`、revision として読めなければ `422`。無条件の上書きにしない）。ノートがまだ無いときも `GET` の `revision` を付ける（ふつうは 0。同じ ID の会議を前に削除していれば 0 ではない） | `200` / `409` |
 | `POST` | `/v1/meetings/{id}/chunks/{source}/{seq}/transcribe` | `has_voice=0` の Chunk を手動で STT（§13.2） | `202` |
 | `GET` | `/v1/meetings/{id}/events` | SSE。ジョブ状態変化・進捗 | `text/event-stream` |
 
@@ -1140,6 +1143,8 @@ export interface MeetingDetailResponse {
   readonly llmModelUsed: string | null;
   /** §16.3 で実測した mic/system 同期誤差（system なしなら null） */
   readonly syncDriftMs: { readonly p95: number; readonly p99: number } | null;
+  /** 会議の行ごとの乱数。DELETE の If-Match に使う（ブラウザ側の型には、削除の画面を作るときに足す） */
+  readonly generation: string;
 }
 
 export interface TranscriptSegmentView {
