@@ -211,7 +211,7 @@ Minutes で確認が必要だと現時点で分かっているセキュリティ
 
 | ID | 確認項目 | 確認方法と合格基準 | 対象 | 事前評価 | 結果 |
 | --- | --- | --- | --- | --- | --- |
-| DL-01 | 会議を削除すると録音が確実に消える | `DELETE /v1/meetings/{id}` の後、DB の行（Chunk・transcript・要約・ノート・ジョブ）と `recordings/{id}/` が無い。消せなかったファイルを検出して知らせる | P2 | 設計（2026-12-23 に直した。録音を消してから会議の行を消し、消せなければ 500 で会議を残す。もう一度の削除でやり直せ、消せなかったファイルはサーバーのログに出る。P2 server §21.3 と `test_delete_keeps_the_meeting_until_its_recordings_are_removed`・`test_delete_interrupted_after_removing_recordings_can_be_retried`）。実装時に、開いているファイル（Windows）と権限で確かめる | |
+| DL-01 | 会議を削除すると録音が確実に消える | `DELETE /v1/meetings/{id}` の後、DB の行（Chunk・transcript・要約・ノート・ジョブ）と `recordings/{id}/` が無い。消せなかったファイルを検出して知らせる | P2 | 設計（2026-12-23 に直した。録音を消してから会議の行を消し、消せなければ 500 で会議を残す。もう一度の削除でやり直せ、消せなかったファイルはサーバーのログに出る。P2 server §21.3 と `test_delete_keeps_the_meeting_until_its_recordings_are_removed`・`test_delete_interrupted_after_removing_recordings_can_be_retried`。2026-12-24 に、大文字小文字だけが違う ID の会議と録音のディレクトリを共有していれば断り（片方の削除でもう片方の録音を消さない）、ノートの最後の revision（会議の ID と番号だけ。内容は残さない）を `retired_note_revisions` に控えるようにした。この表の行は会議を削除しても残る）。実装時に、開いているファイル（Windows）と権限で確かめる | |
 | DL-02 | 削除した会議がバックアップに残ることを扱う | 削除の後も `backups/`（最大 7 世代）に transcript とノートが残る。明示するか、世代からも消すかを決める | P3 | 未規定 | |
 | DL-03 | SQLite の削除済みの領域に本文が残る | `secure_delete` か `VACUUM` を使うか決める。WAL も対象 | P2 | 未規定 | |
 | DL-04 | ブラウザ側のデータも消える | 会議の削除で IndexedDB の Chunk・下書き・退避分が消える | P2 | 未確認 | |
