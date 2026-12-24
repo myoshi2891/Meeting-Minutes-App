@@ -3089,12 +3089,22 @@ export class NotesStore {
     const key = contentKey(content);
     const echo = key === this.shownContent && lastAppliedSummaryVersion === this.state.lastAppliedSummaryVersion;
     // 印の書き込みの回数が尽きて止まった後のエコー（doSave が offline を知らせた onChange の中でエディタが今の内容を返すなど）は何もしない
-    // （状態も下書きも変えず、知らせず、保存も予約しない。戻り値は書いていないので false）。dirty にして予約すると、doSave の入口で止める →
+    // （下書きを書かず、知らせず、保存も予約しない。状態も、エディタがその場で書き換えた内容を戻すほかは変えない。戻り値は書いていないので false）。dirty にして予約すると、doSave の入口で止める →
     // offline を知らせる → エコー → … が止まらない。offline のまま知らせても、その通知の中のエコーがまた呼ばれて再帰が止まらない。
     // エコーは新しい内容を持ち込まず、今の内容の下書きは前の編集が書いた（書けなければ書き直し（scheduleHeldRetry）と dispose() の引き継ぎに任せてある）。
     // もう一度試すのは内容の違う編集と resume() に任せる（どちらも markWriteFailures を戻す）。importHeldDraft が今と同じ内容と版を取り込んだときも
     // 同じで、書かずに false を返すので、取り込みは "kept" になり項目は残る（失うものは無い。内容の違う編集・resume() の後に取り込み直せる）
-    if (echo && this.markWriteFailures >= MARK_WRITE_ATTEMPTS) return Promise.resolve(false);
+    if (echo && this.markWriteFailures >= MARK_WRITE_ATTEMPTS) {
+      // エディタが渡された state.json をその場で書き換えてから取り消し、作り直したオブジェクトで返すと、内容はエコーと同じでも this.state.json には
+      // 取り消した編集が残っている。残すと、後の resume() がそれを送る。知らせずに、返された内容へ戻す（知らせないので再帰は起きない）。
+      // 書けずに持っている下書き（unwrittenDraft）も同じオブジェクトを指すことがあり、書き直しと dispose() の引き継ぎに残るので、合わせて戻す
+      const shared = this.state.json;
+      if (contentKey(shared) !== key) {
+        this.state = { ...this.state, json: content };
+        if (this.unwrittenDraft !== null && this.unwrittenDraft.json === shared) this.unwrittenDraft = { ...this.unwrittenDraft, json: content };
+      }
+      return Promise.resolve(false);
+    }
     // 状態の更新 → 書き込みを鎖に並べる → onChange の順にする。set() で先に知らせると、onChange の中で呼ばれた setDraft の
     // 書き込み（後の編集）が先に並び、戻ってから並べるこの編集（前の編集）が下書きを上書きする
     this.state = { ...this.state, json: content, lastAppliedSummaryVersion, sync: this.state.sync === "conflict" ? "conflict" : "dirty" };
@@ -7827,6 +7837,71 @@ describe("NotesStore", () => {
     // Assert: 内容の違う編集として数え直し、印を書いてから送る
     expect(b.puts).toEqual([{ json: ["first", "typed"], revision: 0 }]);
     expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it.each([
+    ["resume() の保存", "resume"],
+    ["下書きの書き直しと、その成功で再開した保存", "retry"],
+    ["dispose() の戻り値", "dispose"],
+  ] as const)("offline で止まった後に、エディタがその場で書き換えてから取り消した編集は、エコーとして何も知らせず、%sにも残らない", async (_name, via) => {
+    // Arrange: 印の書き込みが失敗し続けて offline で止まる。エディタは onChange で渡された内容（state.json）のオブジェクトを持ち続ける
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    const editor: { doc: unknown } = { doc: null };
+    let store: NotesStore | null = null;
+    let notified = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        notified++;
+        editor.doc = s.json;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    // 保存が止まるまで。下書きの書き直しの予約（scheduleHeldRetry）は残す
+    for (let i = 0; i < 50 && store.current.sync !== "offline"; i++) await b.fire();
+    expect(store.current.sync).toBe("offline");
+    // Act: 持っている内容をその場で書き換え、取り消した内容は作り直したオブジェクトで返す（渡した時点と同じ内容）
+    const doc = editor.doc;
+    if (!Array.isArray(doc)) throw new Error("the editor holds no array");
+    const blocks: unknown[] = doc;
+    blocks.push("undone");
+    const before = notified;
+    store.setDraft(["first"]);
+    // Assert: 知らせず、予約も増やさない（エコーの再帰を止める契約はそのまま）。今の内容は取り消した後のもの
+    expect(notified).toBe(before);
+    expect(store.current).toMatchObject({ json: ["first"], sync: "offline" });
+    // Act / Assert: 取り消した編集は、後の保存・書き直し・引き継ぎのどれにも出ない
+    if (via === "dispose") {
+      expect(await store.dispose()).toMatchObject({ json: ["first"], saved: false, creatingNotes: true });
+      return;
+    }
+    failMark = false;
+    const written: unknown[] = [];
+    const set = b.drafts.set.bind(b.drafts);
+    b.drafts.set = (k, v) => {
+      if (k === "notes:m") written.push(typeof v === "object" && v !== null && "json" in v ? v.json : v);
+      return set(k, v);
+    };
+    if (via === "resume") store.resume();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(written.length).toBeGreaterThan(0);
+    for (const json of written) expect(json).toEqual(["first"]);
+    expect(store.current).toMatchObject({ json: ["first"], revision: 1, sync: "saved" });
     await store.dispose();
   });
 
