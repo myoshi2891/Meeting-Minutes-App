@@ -41,6 +41,7 @@ class Meeting(BaseModel):
     llm_model_used: str | None = None
     created_at: int
     updated_at: int
+    generation: str = ""     # 行ごとの乱数（repo.insert_meeting が振る）。同じ ID で作り直した会議を見分ける
 
 
 class AudioChunk(BaseModel):

@@ -2,6 +2,8 @@
 """モデルの選定（起動時）と選び直し（起動後）。基本設計 §5.3・§7.2。"""
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from ..config import Settings
 from ..hw import tiers
 from ..hw.detect import Hardware
@@ -17,6 +19,20 @@ def _select_stt(settings: Settings, hw: Hardware, tier: tiers.Tier, installed: s
 def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None) -> bool:
     """STT と LLM を重ねてよいか。どちらかを選び直したら計算し直す（起動時のままだと、後から選んだ LLM の大きさを見ない）。"""
     return tiers.allow_concurrent_stt_and_llm(tier, hw, stt, tiers.estimate_llm_bytes(llm))
+
+
+def may_overlap(ctx: AppContext, stt_models: Iterable[str | None]) -> bool:
+    """stt_models（ジョブが実際に読むモデル。repo.active_stt_models）のどれを走らせても、要約と重ねてよいか。
+
+    allow_concurrent_stt_and_llm は選定中のモデルで決めた値なので、それだけを見ると、再実行で指定した大きいモデル・前のモデルのままの会議の
+    ジョブが、予算を超えて LLM と重なる。None（選定中のモデルで走るジョブ）は、その値で判定済み
+    """
+    m = ctx.models
+    if not m.allow_concurrent_stt_and_llm:
+        return False
+    selected = m.stt.name if m.stt is not None else None
+    return all(_allow_concurrent(ctx.hardware, m.tier, tiers.stt_candidate(m.tier, name, ctx.hardware.gpu.backend), m.llm)
+               for name in stt_models if name is not None and name != selected)
 
 
 def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:

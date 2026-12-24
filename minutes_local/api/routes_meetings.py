@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from ..db import repo
 from ..jobs import pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
-from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx
+from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
 
 router = APIRouter(prefix="/v1")
 
@@ -46,7 +46,7 @@ async def list_meetings(request: Request) -> Any:
     with ctx.db.read() as conn:
         ms = repo.list_meetings(conn)
     return {"meetings": [{"meetingId": m.id, "title": m.title, "status": m.status, "createdAt": m.created_at,
-                          "transcriptVersion": m.transcript_version} for m in ms]}
+                          "transcriptVersion": m.transcript_version, "generation": m.generation} for m in ms]}
 
 
 @router.get("/meetings/{meeting_id}")
@@ -66,6 +66,7 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
         "sttStatusCounts": stt_counts, "transcriptVersion": m.transcript_version,
         "latestSummaryVersion": latest.version if latest else None,
         "sttModelUsed": m.stt_model_used, "llmModelUsed": m.llm_model_used, "syncDriftMs": drift,
+        "generation": m.generation,      # DELETE の If-Match に使う
     }
 
 
@@ -78,22 +79,19 @@ def _remove_recordings(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _same_directory(a: Path, b: Path) -> bool:
-    """2 つのパスが同じディレクトリの実体を指すか。どちらかが無ければ、共有している録音も無いので False。"""
-    try:
-        return os.path.samefile(a, b)
-    except FileNotFoundError:
-        return False
-
-
 @router.delete("/meetings/{meeting_id}", status_code=204)
-async def delete_meeting(meeting_id: str, request: Request) -> Response:
+async def delete_meeting(meeting_id: str, request: Request, if_match: str | None = Header(default=None)) -> Response:
     ctx = get_ctx(request)
+    # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
+    if if_match is None:
+        return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
     async with ctx.db.write() as conn:
-        if repo.get_meeting(conn, meeting_id) is None:
+        m = repo.get_meeting(conn, meeting_id)
+        if m is None or m.generation != if_match:
+            # 世代が違えば、指した会議はもう無い（削除は済んでいる）。途中で失敗した削除は行と世代が残るので、同じ要求でやり直せる
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         recordings = ctx.settings.recordings_dir / meeting_id
-        if any(_same_directory(recordings, ctx.settings.recordings_dir / m.id) for m in repo.list_case_variants(conn, meeting_id)):
+        if any(same_directory(recordings, ctx.settings.recordings_dir / v.id) for v in repo.list_case_variants(conn, meeting_id)):
             # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
             # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
             return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
@@ -186,8 +184,10 @@ async def get_notes(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
         n = repo.get_notes(conn, meeting_id)
+        revision = repo.notes_revision(conn, meeting_id)
     if n is None:
-        return {"meetingId": meeting_id, "blocknoteJson": None, "revision": 0, "lastAppliedSummaryVersion": None}
+        # 最初の保存はこの revision を If-Match に付ける。同じ ID の会議を前に削除していれば 0 ではない（repo.delete_meeting）
+        return {"meetingId": meeting_id, "blocknoteJson": None, "revision": revision, "lastAppliedSummaryVersion": None}
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
             "lastAppliedSummaryVersion": n.last_applied_summary_version}
 

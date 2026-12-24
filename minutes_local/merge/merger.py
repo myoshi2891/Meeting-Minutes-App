@@ -30,7 +30,8 @@ def _candidates(segments: list[Segment], sequence: Mapping[str, int]) -> list[Ca
 
 def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[str, int] | None = None) -> dict[str, str]:
     """1 source 分。戻り値は segment_id → merge_reason（'kept' または 'dup_of:<id>'）。
-    sequence は chunk_id → 連番。確信度が同点のとき先行 Chunk を残すのに使う（渡さなければ先に始まる側を残す）。"""
+    sequence は chunk_id → 連番。重複とみなすのは連番が隣り合う Chunk の間だけにするのと、確信度が同点のとき先行 Chunk を残すのに使う
+    （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
     cands = sorted(_candidates(segments, sequence or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
     for i, a in enumerate(cands):
@@ -40,7 +41,8 @@ def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[st
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            if reason[b.id] != "kept":
+            # Overlap は直前の Chunk からしか付けないので、離れた Chunk の行は、時刻と文面が重なっても別の発話
+            if reason[b.id] != "kept" or abs(a.sequence_no - b.sequence_no) > 1:
                 continue
             d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
                             containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)

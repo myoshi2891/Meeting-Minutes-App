@@ -31,16 +31,20 @@ def _row(model: type, row: sqlite3.Row | None) -> Any:
 # ---- meetings ----
 
 def insert_meeting(conn: sqlite3.Connection, m: Meeting) -> bool:
-    """既存なら False（冪等）。"""
+    """既存なら False（冪等）。
+
+    世代（generation）は行を作るたびにここで振り、渡された値は使わない。同じ ID で作り直した会議は、控えた行をそのまま入れ直しても
+    別の世代になる。作成時刻では見分けられない（同じミリ秒の作り直し・時計の巻き戻しで同じ値になる）
+    """
     cur = conn.execute(
         """INSERT OR IGNORE INTO meetings
            (id, local_user_id, title, status, session_start_epoch_ms, native_sample_rate,
             consent_confirmed_at, ended_at, total_audio_frames, stop_reason, stop_detected_at, transcript_version,
-            stt_model_used, llm_model_used, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            stt_model_used, llm_model_used, created_at, updated_at, generation)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (m.id, m.local_user_id, m.title, m.status, m.session_start_epoch_ms, m.native_sample_rate,
          m.consent_confirmed_at, m.ended_at, m.total_audio_frames, m.stop_reason, m.stop_detected_at, m.transcript_version,
-         m.stt_model_used, m.llm_model_used, m.created_at, m.updated_at),
+         m.stt_model_used, m.llm_model_used, m.created_at, m.updated_at, new_id()),
     )
     return cur.rowcount == 1
 
@@ -72,11 +76,15 @@ def list_case_variants(conn: sqlite3.Connection, meeting_id: str) -> list[Meetin
 
 
 def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
-    """会議の行を消す。ノートの revision だけは控える（同じ ID で作り直した会議のノートは、その続きの番号から始める。put_notes）。"""
+    """会議の行を消す。同じ ID で作り直した会議のノートの最初の revision だけは控える（notes_revision）。
+
+    控えるのは、消す会議の画面が If-Match に使いうるどの番号よりも大きい番号。ノートを一度も保存していなくても控える
+    （控えないと、消した会議で待っていた最初の保存（If-Match: 0）が、作り直した会議のまだ空のノートに入る）
+    """
     conn.execute(
-        """INSERT INTO retired_note_revisions (meeting_id, revision) SELECT meeting_id, revision FROM meeting_notes WHERE meeting_id = ?
+        """INSERT INTO retired_note_revisions (meeting_id, revision) VALUES (?,?)
            ON CONFLICT(meeting_id) DO UPDATE SET revision = excluded.revision""",
-        (meeting_id,),
+        (meeting_id, notes_revision(conn, meeting_id) + 1),
     )
     conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
 
@@ -280,6 +288,20 @@ def count_jobs(conn: sqlite3.Connection, meeting_id: str | None, job_type: str, 
             (meeting_id, job_type, *statuses),
         ).fetchone()
     return int(row["n"])
+
+
+def active_stt_models(conn: sqlite3.Connection, now: int, job_types: tuple[str, ...] = ("transcribe_chunk",)) -> set[str | None]:
+    """実行中か、いま lease できる STT のジョブ（job_types）が使う STT モデル（ジョブの指定、無ければ会議に記録したモデル）。
+    どちらも無いジョブは選定中のモデルで走るので None を入れる。モデルの決め方は handlers.handle_transcribe と同じ。"""
+    placeholders = ",".join("?" for _ in job_types)
+    rows = conn.execute(
+        f"""SELECT DISTINCT COALESCE(j.model_name, m.stt_model_used) AS name
+           FROM processing_jobs j JOIN meetings m ON m.id = j.meeting_id
+           WHERE j.job_type IN ({placeholders})
+             AND (j.status IN ('leased','processing') OR (j.status IN ('pending','retrying') AND j.next_run_at <= ?))""",
+        (*job_types, now),
+    ).fetchall()
+    return {r["name"] for r in rows}
 
 
 def retry_job(conn: sqlite3.Connection, job_id: str) -> bool:
@@ -560,25 +582,28 @@ def get_notes(conn: sqlite3.Connection, meeting_id: str) -> Notes | None:
     return _row(Notes, conn.execute("SELECT * FROM meeting_notes WHERE meeting_id = ?", (meeting_id,)).fetchone())
 
 
+def notes_revision(conn: sqlite3.Connection, meeting_id: str) -> int:
+    """次の保存が If-Match に使う revision。ノートがまだ無ければ最初の番号（0。同じ ID の会議を前に削除していれば delete_meeting が控えた番号）。"""
+    row = conn.execute(
+        """SELECT COALESCE((SELECT revision FROM meeting_notes WHERE meeting_id = ?),
+                           (SELECT revision FROM retired_note_revisions WHERE meeting_id = ?), 0) AS revision""",
+        (meeting_id, meeting_id),
+    ).fetchone()
+    return int(row["revision"])
+
+
 def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int,
               last_applied_summary_version: int | None) -> Notes | None:
-    """楽観ロック。expected_revision が現在値（まだ無ければ 0）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。"""
-    current = get_notes(conn, meeting_id)
+    """楽観ロック。expected_revision が現在値（notes_revision。まだ無ければ最初の番号）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。"""
+    if expected_revision != notes_revision(conn, meeting_id):
+        return None
     t = now_ms()
-    if current is None:
-        if expected_revision != 0:
-            return None
-        # 同じ ID の会議を前に削除していれば、その会議が使った番号の続きから始める（delete_meeting）。1 から始めると、消した会議で待っていた
-        # 保存の If-Match が作り直した会議の revision に一致し、409 にならずにそのノートを上書きする
-        retired = conn.execute("SELECT revision FROM retired_note_revisions WHERE meeting_id = ?", (meeting_id,)).fetchone()
-        first_revision = (int(retired["revision"]) if retired is not None else 0) + 1
+    if get_notes(conn, meeting_id) is None:
         conn.execute(
             "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,?,?,?)",
-            (meeting_id, blocknote_json, first_revision, last_applied_summary_version, t),
+            (meeting_id, blocknote_json, expected_revision + 1, last_applied_summary_version, t),
         )
         return get_notes(conn, meeting_id)
-    if expected_revision != current.revision:
-        return None
     conn.execute(
         "UPDATE meeting_notes SET blocknote_json = ?, revision = revision + 1, last_applied_summary_version = COALESCE(?, last_applied_summary_version), updated_at = ? WHERE meeting_id = ?",
         (blocknote_json, last_applied_summary_version, t, meeting_id),

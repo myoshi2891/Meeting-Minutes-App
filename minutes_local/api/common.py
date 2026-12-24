@@ -2,6 +2,8 @@
 """ルータが共有するヘルパー。app.py を import しない。"""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 from fastapi import Request
@@ -28,6 +30,14 @@ def get_ctx(request: Request) -> AppContext:
     if not isinstance(ctx, AppContext):
         raise RuntimeError("app context not initialised")
     return ctx
+
+
+def same_directory(a: Path, b: Path) -> bool:
+    """2 つのパスが同じディレクトリの実体を指すか。どちらかが無ければ、共有している録音も無いので False。"""
+    try:
+        return os.path.samefile(a, b)
+    except FileNotFoundError:
+        return False
 
 
 def clean_settings(values: dict[str, Any]) -> str | None:

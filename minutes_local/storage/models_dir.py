@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
+
+from .files import sync_directories
 
 WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 # faster-whisper の CTranslate2 モデル配布元（Systran/faster-whisper-*）と、そのリダイレクト先。
@@ -66,8 +69,12 @@ def assert_allowed_host(url: str) -> None:
 
 
 def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
-                  progress: Callable[[int, int | None], None] | None = None) -> Path:
-    """allowlist 検査 → .part にストリーム書き込み → rename。会議データは一切送らない（ヘッダも本文も付けない）。
+                  progress: Callable[[int, int | None], None] | None = None, root: Path | None = None) -> Path:
+    """allowlist 検査 → .part にストリーム書き込み → 同期 → rename → ディレクトリの同期。会議データは一切送らない（ヘッダも本文も付けない）。
+
+    戻った時点で、ファイルの内容と名前はディスクに残っている。配置済みの判定は model.bin の有無だけ（whisper_files が最後に置く）なので、
+    同期しないと、電源断で先のファイルが欠けたまま model.bin だけが残り、壊れたモデルを配置済みとみなす。
+    root は同期するディレクトリの上端（dest の祖先。省略すれば dest の親だけ）。
 
     リダイレクトは httpx に任せず 1 段ずつたどり、**要求を出す前に**行き先を allowlist で確かめる。
     任せると、許可外のホストへ要求を出した後でしか行き先を検査できない（外向き通信の例外を allowlist の外へ広げる）。
@@ -97,7 +104,10 @@ def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
                         done += len(block)
                         if progress is not None:
                             progress(done, total)
+                    f.flush()
+                    os.fsync(f.fileno())
             part.replace(dest)
+            sync_directories(dest.parent, root if root is not None else dest.parent)
             return dest
         raise RuntimeError(f"too many redirects (> {MAX_REDIRECTS})")
     except BaseException:

@@ -52,7 +52,8 @@ async def download(req: DownloadRequest, request: Request) -> Any:
     async def run() -> None:
         try:
             for fname in whisper_files(req.name):
-                await asyncio.to_thread(download_file, WHISPER_DOWNLOAD_BASE.format(name=req.name) + fname, dest_dir / fname)
+                await asyncio.to_thread(download_file, WHISPER_DOWNLOAD_BASE.format(name=req.name) + fname, dest_dir / fname,
+                                        root=ctx.settings.data_dir)
         except Exception as e:  # noqa: BLE001 - 失敗（許可外のホストを含む）は状態として残し、GET /v1/models で見せる
             ctx.downloads.finish(req.name, str(e) or type(e).__name__)
             return

@@ -9,6 +9,7 @@ import json
 import math
 import re
 import shutil
+import sqlite3
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, Request
@@ -21,7 +22,7 @@ from ..db.models import AudioChunk, Meeting
 from ..jobs import pipeline
 from ..jobs.context import AppContext
 from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, write_atomic
-from .common import error_body, get_ctx
+from .common import error_body, get_ctx, same_directory
 
 router = APIRouter(prefix="/v1")
 
@@ -103,6 +104,20 @@ def _meeting_json(m: Meeting) -> bytes:
     }, ensure_ascii=False).encode()
 
 
+def _shares_recordings(ctx: AppContext, conn: sqlite3.Connection, meeting_id: str) -> bool:
+    """新しい会議の録音のディレクトリが、大文字小文字だけが違う ID の会議と同じ実体になるか。書き込みロックの中で呼ぶ。
+
+    ID の比較だけで断ると、区別するファイルシステムで、録音が別々になる会議まで作れない。既にある会議のディレクトリが無ければ
+    （控えを書けなかったなど）実体を比べられないので、作ってから比べる（会議の行はあるので、空でも余分なものにはならない）
+    """
+    for other in repo.list_case_variants(conn, meeting_id):
+        directory = ctx.settings.recordings_dir / other.id
+        directory.mkdir(parents=True, exist_ok=True)
+        if same_directory(ctx.settings.recordings_dir / meeting_id, directory):
+            return True
+    return False
+
+
 @router.post("/meetings")
 async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONResponse:
     ctx = get_ctx(request)
@@ -112,7 +127,7 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     m = Meeting(id=req.meetingId, title=req.title, status="recording", session_start_epoch_ms=req.sessionStartEpochMs,
                 native_sample_rate=req.nativeSampleRate, consent_confirmed_at=req.consentConfirmedAt, created_at=t, updated_at=t)
     async with ctx.db.write() as conn:
-        if repo.get_meeting(conn, m.id) is None and repo.list_case_variants(conn, m.id):
+        if repo.get_meeting(conn, m.id) is None and _shares_recordings(ctx, conn, m.id):
             # 大文字小文字を区別しないファイルシステムでは、既にある会議と録音のディレクトリが同じになる（片方の削除がもう片方の録音を消す）
             return JSONResponse(error_body("VALIDATION", "meetingId differs only in case from an existing meeting"), status_code=422)
         created = repo.insert_meeting(conn, m)
@@ -215,31 +230,31 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
 
     with ctx.db.read() as conn:
         meeting = repo.get_meeting(conn, meeting_id)
-        if meeting is None or addressed is None or meeting.created_at != addressed.created_at:
+        if meeting is None or addressed is None or meeting.generation != addressed.generation:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         existing = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
     if existing is not None:
         if existing.sha256 != sha:
             return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "chunk exists with different content"), status_code=409)
         # finalize と同じ照合（読めないファイルも欠損として修復へ進める。例外のまま 500 にしない）。sha256 の計算はスレッドで行う
-        if await asyncio.to_thread(pipeline.chunk_file_intact, ctx.settings.data_dir, existing):
-            return JSONResponse(_chunk_response(existing), status_code=200)   # 冪等再送（基本設計 §11）
-        # 修復：登録済みだがファイルが失われた・壊れた。内容は同じ（sha256 一致）なので書き戻す。
-        # 確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING からブラウザが再送して回復する経路）。
-        # 照合（スレッド）の間に会議・Chunk が削除されていれば書き戻さない。削除は録音も行も書き込みロックの中で消すので、
-        # 同じロックの下で確かめ直し、書き戻しもロックの中で行う（消えた録音を作り直さない）
+        intact = await asyncio.to_thread(pipeline.chunk_file_intact, ctx.settings.data_dir, existing)
+        # 照合（スレッド）の間に会議・Chunk が削除されていれば、登録済みと返さず、書き戻しもしない。削除は録音も行も書き込みロックの中で
+        # 消すので、同じロックの下で確かめ直す（ブラウザは 200 を見て手元の録音を消しうる。消えた録音を作り直しもしない）
         async with ctx.db.write() as conn:
+            latest = repo.get_meeting(conn, meeting_id)
             current = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
-            if repo.get_meeting(conn, meeting_id) is None or current is None or current.id != existing.id:
+            if latest is None or latest.generation != meeting.generation or current is None or current.id != existing.id:
                 return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
-            try:
-                write_atomic(ctx.settings.data_dir, current.local_path, data)
-            except OSError as e:
-                if e.errno == errno.ENOSPC:
-                    return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-                raise
-            repo.update_chunk(conn, current.id, save_status="registered")
-        return JSONResponse(_chunk_response(current), status_code=200)
+            # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
+            # ブラウザが再送して回復する経路）。照合の後に削除が途中で失敗すると行は残って録音だけが欠けるので、有無はロックの中で見直す
+            if not intact or await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]):
+                failed = _restore_chunk_file(ctx, conn, current, data)
+                if failed is not None:
+                    return failed
+            elif current.save_status == "missing":
+                # ファイルは無事（VAD・STT が読めなかったのは一時的だった・手動で戻された）。印だけ直す
+                repo.update_chunk(conn, current.id, save_status="registered")
+        return JSONResponse(_chunk_response(current), status_code=200)   # 冪等再送（基本設計 §11）
     if meeting.status not in OPEN_STATUSES:
         # 確定後の会議には新しい Chunk を足さない（登録済み Chunk の再送・修復は上で受け付け済み）
         return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
@@ -257,7 +272,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
     async with ctx.db.write() as conn:
         # 読み取った後に会議が削除・確定された場合と、同じ番号の PUT が先に登録した場合に備え、書き込みロック下で確かめ直す
         latest = repo.get_meeting(conn, meeting_id)
-        if latest is None or latest.created_at != meeting.created_at:
+        if latest is None or latest.generation != meeting.generation:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         registered = repo.get_chunk_by_key(conn, meeting_id, source, sequence_no)
         if registered is not None and registered.sha256 != sha:
@@ -272,11 +287,33 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 if e.errno == errno.ENOSPC:
                     return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
                 raise
+        elif not await asyncio.to_thread(pipeline.chunk_file_intact, ctx.settings.data_dir, registered):
+            # 待つ間に同じ内容が登録された。200 を返すのは録音があるときだけなので、無い・壊れていれば書き戻す（上の再送と同じ）
+            failed = _restore_chunk_file(ctx, conn, registered, data)
+            if failed is not None:
+                return failed
+        elif registered.save_status == "missing":
+            repo.update_chunk(conn, registered.id, save_status="registered")      # 上の再送と同じく、無事なら印だけ直す
         stored = repo.upsert_chunk(conn, chunk)
         if sample is not None:
             # 冪等再送で重複しないよう INSERT OR IGNORE（UNIQUE (meeting_id, source, sequence_no)）
             repo.insert_sync_sample(conn, meeting_id, source, sequence_no, *sample)
     return JSONResponse(_chunk_response(stored), status_code=201 if stored.id == chunk.id else 200)
+
+
+def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:
+    """登録済みの Chunk のファイルを、受け取った同じ内容（呼び出し側が sha256 の一致を確かめた）で書き戻す。書き込みロックの中で呼ぶ。
+
+    戻り値は返すべき失敗の応答（ディスク満杯）。書き戻せたら None
+    """
+    try:
+        write_atomic(ctx.settings.data_dir, chunk.local_path, data)
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+        raise
+    repo.update_chunk(conn, chunk.id, save_status="registered")
+    return None
 
 
 def _chunk_response(c: AudioChunk) -> dict[str, Any]:
@@ -333,9 +370,9 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     async with ctx.db.write() as conn:
         # 先に確定した値を正とする。書き込みロック下で確かめ直し、2 回目以降は更新しない
         current = repo.get_meeting(conn, meeting_id)
-        # 照合の間に削除された会議を「確定した」と返さない。同じ ID で作り直された会議（作成時刻が違う）も、照合した会議ではない。
+        # 照合の間に削除された会議を「確定した」と返さない。同じ ID で作り直された会議（世代が違う）も、照合した会議ではない。
         # Chunk 0 件の会議は下の Chunk の比較では見分けられないので、会議の行でも確かめる
-        if current is None or current.created_at != meeting.created_at:
+        if current is None or current.generation != meeting.generation:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         # 確定するのは照合した Chunk の行だけ。件数で比べると、入れ替わった行を照合せずに確定する
         stored = repo.list_chunks(conn, meeting_id)

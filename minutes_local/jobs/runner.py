@@ -16,6 +16,7 @@ from ..db.models import Job
 from . import pipeline
 from .context import AppContext
 from .retry import JobError, decide, normalize_exception
+from .selection import may_overlap
 
 log = logging.getLogger(__name__)
 
@@ -40,12 +41,13 @@ class JobRunner:
 
     def allowed_types(self) -> list[str]:
         """重ねない設定では、STT と要約を双方向に排他にする。要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る。
+        重ねてよいかは、実行中・これから lease するジョブが実際に読む STT モデルで決める（selection.may_overlap）。
         run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。"""
         types = ["vad_chunk", "merge_transcript"]
         with self.ctx.db.read() as conn:
             stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"])
             summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"])
-        overlap = self.ctx.models.allow_concurrent_stt_and_llm
+            overlap = may_overlap(self.ctx, repo.active_stt_models(conn, now_ms()))
         if summary_running == 0 or overlap:
             types.append("transcribe_chunk")
         if stt_running == 0 or overlap:
@@ -177,7 +179,7 @@ class JobRunner:
                 if not d.consume_attempt:
                     conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
                 if err.error_class == "OOM" and job.job_type == "transcribe_chunk":
-                    self._downgrade_stt(conn, job.meeting_id, err.stt_model or job.model_name)
+                    self._downgrade_stt(conn, job, err.stt_model or job.model_name)
                 if d.next_status == "failed":
                     # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
                     # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
@@ -204,20 +206,24 @@ class JobRunner:
         current = repo.get_meeting(conn, job.meeting_id)
         return current is not None and current.transcript_version != err.input_transcript_version
 
-    def _downgrade_stt(self, conn, meeting_id: str, ran_with: str | None) -> None:  # type: ignore[no-untyped-def]
+    def _downgrade_stt(self, conn, job: Job, ran_with: str | None) -> None:  # type: ignore[no-untyped-def]
         """会議単位でモデルを 1 段落とす（基本設計 §7.3）。ran_with は失敗したジョブが使ったモデル（ハンドラが失敗に付けた
         stt_model。無ければ lease 時点の model_name。手動 STT のジョブは model_name が無い）。
 
         落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
-        2 件目は既に落とした後なので何もしない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
+        2 件目は既に落とした後なので会議のモデルを変えない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
+        ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
-        from ..hw.tiers import downgrade_stt
+        from ..hw.tiers import downgrade_stt, is_smaller_stt
+        meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
         current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
         if current is None:
             return
         if ran_with is not None and ran_with != current:
+            if is_smaller_stt(current, ran_with):       # 会議のモデルの方が大きければ合わせない（もう一度 OOM になる）
+                conn.execute("UPDATE processing_jobs SET model_name = ? WHERE id = ? AND status IN ('pending','retrying')", (current, job.id))
             return
         nxt = downgrade_stt(current)
         while nxt is not None and nxt not in self.ctx.models.installed_stt:

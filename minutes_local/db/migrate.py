@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS meetings (
   stt_model_used         TEXT,
   llm_model_used         TEXT,
   created_at             INTEGER NOT NULL,
-  updated_at             INTEGER NOT NULL
+  updated_at             INTEGER NOT NULL,
+  generation             TEXT NOT NULL DEFAULT ''  -- 会議の行を作るたびに振る乱数。同じ ID で作り直した会議を見分ける（repo.insert_meeting）
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);
 """),
@@ -178,7 +179,7 @@ CREATE TABLE IF NOT EXISTS meeting_notes (
   last_applied_summary_version INTEGER,
   updated_at            INTEGER NOT NULL
 );
--- 削除した会議のノートが使った最後の revision（会議の ID と番号だけ）。同じ ID で作り直した会議のノートは、この続きから始める（repo.put_notes）。
+-- 同じ ID で作り直した会議のノートの最初の revision（会議の ID と番号だけ）。削除した会議の画面が持ちうるどの番号よりも大きい（repo.delete_meeting）。
 -- 会議の削除の後も残すので、meetings を参照しない
 CREATE TABLE IF NOT EXISTS retired_note_revisions (
   meeting_id            TEXT PRIMARY KEY,
@@ -229,6 +230,7 @@ REQUIRED_COLUMNS: dict[str, dict[str, str]] = {
         "transcript_version": "INTEGER NOT NULL DEFAULT 0",
         "stt_model_used": "TEXT",
         "llm_model_used": "TEXT",
+        "generation": "TEXT NOT NULL DEFAULT ''",
     },
     "audio_chunks": {
         "vad_source": "TEXT NOT NULL DEFAULT 'browser_rms'",
@@ -240,7 +242,7 @@ REQUIRED_COLUMNS: dict[str, dict[str, str]] = {
 
 
 def ensure_all_columns(conn: sqlite3.Connection) -> list[str]:
-    """不足列を ALTER TABLE ADD COLUMN で補う。既存行には DEFAULT が入る。差分がなければ no-op。"""
+    """不足列を ALTER TABLE ADD COLUMN で補う。既存行には DEFAULT が入る（会議の世代だけは行ごとに振る）。差分がなければ no-op。"""
     added: list[str] = []
     for table, required in REQUIRED_COLUMNS.items():
         exists = conn.execute(
@@ -255,6 +257,9 @@ def ensure_all_columns(conn: sqlite3.Connection) -> list[str]:
             # 列名と DDL は上の定数だけを出所とする（外部入力を SQL に連結しない）。
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
             added.append(f"{table}.{name}")
+        if table == "meetings":
+            # 列を足す前からある会議にも世代を振る。空のままだと、どの会議も同じ世代になる
+            conn.execute("UPDATE meetings SET generation = lower(hex(randomblob(16))) WHERE generation = ''")
     return added
 
 

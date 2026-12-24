@@ -130,6 +130,13 @@ def select_stt(tier: Tier, installed: set[str], budget_bytes: int | None, forced
     return None
 
 
+def stt_candidate(tier: Tier, name: str, backend: str | None) -> SttCandidate:
+    """ジョブ・会議が指定した名前のモデルを、この区分で走らせるときの候補（目安メモリ）。設定で強制指定したとき（select_stt の forced）と同じ規則。"""
+    chosen = select_stt(tier, {name}, None, name, backend)
+    assert chosen is not None      # installed に name を渡しているので、必ず見つかる
+    return chosen
+
+
 def llm_size_b(name: str) -> float | None:
     """Ollama のモデル名から読んだ大きさ（10 億パラメータ）。表記が無ければ（「mistral:latest」）None。"""
     m = _LLM_SIZE.search(name.lower())
@@ -163,6 +170,13 @@ def downgrade_stt(current: str) -> str | None:
         return None
     i = STT_DOWNGRADE_ORDER.index(current)
     return STT_DOWNGRADE_ORDER[i + 1] if i + 1 < len(STT_DOWNGRADE_ORDER) else None
+
+
+def is_smaller_stt(name: str, than: str) -> bool:
+    """name が than より小さい（STT_DOWNGRADE_ORDER で後ろの）モデルか。表に無い名前は比べられないので False。"""
+    if name not in STT_DOWNGRADE_ORDER or than not in STT_DOWNGRADE_ORDER:
+        return False
+    return STT_DOWNGRADE_ORDER.index(name) > STT_DOWNGRADE_ORDER.index(than)
 
 
 def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None) -> bool:

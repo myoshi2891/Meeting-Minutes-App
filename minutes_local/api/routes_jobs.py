@@ -1,6 +1,7 @@
 # minutes_local/api/routes_jobs.py
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -19,6 +20,12 @@ def job_view(j: Any) -> dict[str, Any]:
     return {"jobId": j.id, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
             "errorClass": j.error_class, "lastError": j.last_error, "modelName": j.model_name,
             "durationMs": j.duration_ms, "updatedAt": j.updated_at}
+
+
+def job_events(conn: sqlite3.Connection, job_ids: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    """流す job イベント（会議 ID, イベント）。書き込みトランザクションの中で読んで確定し、コミットの後に流す（Runner._job_events と同じ）。"""
+    jobs = (repo.get_job(conn, job_id) for job_id in job_ids)
+    return [(j.meeting_id, {"type": "job", "job": j.model_dump()}) for j in jobs if j is not None]
 
 
 @router.get("/meetings/{meeting_id}/jobs")
@@ -47,8 +54,12 @@ async def retry(job_id: str, request: Request) -> Any:
             chunk = repo.get_chunk(conn, job.chunk_id)
             if chunk is not None and chunk.stt_status != "completed":
                 repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+        events = job_events(conn, [job_id])
     if not ok:
         return JSONResponse(error_body("VALIDATION", "job is not failed"), status_code=422)
+    # ワーカーが拾うまで待たせずに pending を流す（流さないと、ほかのジョブが走っている間、別の画面は failed のまま）
+    for meeting_id, event in events:
+        ctx.events.publish(meeting_id, event)
     return {"jobId": job_id, "status": "pending"}
 
 
@@ -64,5 +75,8 @@ async def exclude_failed(meeting_id: str, request: Request) -> Any:
             # 確定前（録音中）に通すと、Chunk がまだ 1 件も無い会議に merge が作られて transcribed に進み、以後の Chunk の PUT が
             # 「確定済み」の 409 になる。0 件で確定した会議の merge は on_finalized が作る
             return JSONResponse(error_body("VALIDATION", "meeting is not finalized"), status_code=422)
-        n = pipeline.exclude_failed(conn, meeting_id)
-    return {"meetingId": meeting_id, "excluded": n}
+        excluded, merge = pipeline.exclude_failed(conn, meeting_id)
+        events = job_events(conn, [*excluded, *([merge] if merge is not None else [])])
+    for target, event in events:
+        ctx.events.publish(target, event)
+    return {"meetingId": meeting_id, "excluded": len(excluded)}

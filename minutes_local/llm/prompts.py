@@ -33,5 +33,5 @@ def reduce_prompt(partials_json: list[str]) -> str:
     joined = "\n\n".join(f"--- 区間 {i + 1} ---\n{p}" for i, p in enumerate(partials_json))
     return (
         "以下は同じ会議を区間ごとに要約した JSON です。重複を統合し、会議全体の議事録 JSON を 1 つ作成してください。"
-        "sourceSegmentIds は元の値をそのまま引き継いでください。\n\n" + joined
+        "sourceSegmentIds・quote・evidenceSpan は、元の値を一字も変えずにそのまま引き継いでください。\n\n" + joined
     )

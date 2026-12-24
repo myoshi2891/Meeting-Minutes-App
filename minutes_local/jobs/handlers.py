@@ -72,7 +72,7 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         return None
     try:
         pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
-    except InvalidWavError as e:
+    except (InvalidWavError, OSError) as e:   # 権限・I/O エラーも欠損・破損と同じ扱い。打ち切り・枠が無いとき（JobTimeoutError）は OSError ではないので通す
         pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     result = await asyncio.to_thread(ctx.vad.detect, pcm)
     async with ctx.db.write() as conn:
@@ -257,7 +257,7 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
 
     try:
         pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
-    except InvalidWavError as e:
+    except (InvalidWavError, OSError) as e:
         # VAD と同じく、lease の確認と修復の確かめ直しを通してから missing にする（_recover_unreadable_chunk）
         pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     prev_pcm: bytes | None = None
@@ -353,8 +353,11 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
-        pipeline.on_merge_completed(conn, job.meeting_id)
+        created = pipeline.on_merge_completed(conn, job.meeting_id)
     ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
+    # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
+    if created is not None:
+        _publish_created_job(ctx, created)
     return None
 
 

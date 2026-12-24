@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from ..db import repo
+from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job
 from ..storage.files import sha256_file
 
@@ -156,22 +157,24 @@ def ensure_merge_job(conn: sqlite3.Connection, meeting_id: str) -> str | None:
     return repo.insert_job(conn, meeting_id, "merge_transcript")
 
 
-def exclude_failed(conn: sqlite3.Connection, meeting_id: str) -> int:
-    """failed の transcribe ジョブを cancelled にし、merge を進める。戻り値は除外数。"""
+def exclude_failed(conn: sqlite3.Connection, meeting_id: str) -> tuple[list[str], str | None]:
+    """failed の transcribe ジョブを cancelled にし、merge を進める。戻り値は（除外したジョブの id, 作った merge の id。作らなければ None）。
+    呼び出し側がコミット後にイベントを流す。"""
     rows = conn.execute(
         "SELECT id FROM processing_jobs WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status = 'failed'",
         (meeting_id,),
     ).fetchall()
     for r in rows:
-        conn.execute("UPDATE processing_jobs SET status = 'cancelled' WHERE id = ?", (r["id"],))
-    ensure_merge_job(conn, meeting_id)
-    return len(rows)
+        # updated_at も進める。画面は updated_at の古い行を捨てる
+        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_ms(), r["id"]))
+    return [r["id"] for r in rows], ensure_merge_job(conn, meeting_id)
 
 
-def on_merge_completed(conn: sqlite3.Connection, meeting_id: str) -> None:
-    """基本設計 §12.1：transcribed にし、summary ジョブを生成（INSERT OR IGNORE）。"""
+def on_merge_completed(conn: sqlite3.Connection, meeting_id: str) -> str | None:
+    """基本設計 §12.1：transcribed にし、summary ジョブを生成（INSERT OR IGNORE）。戻り値は作った要約ジョブの id（既存なら None）。
+    呼び出し側がコミット後にイベントを流す。"""
     repo.set_meeting_status(conn, meeting_id, "transcribed")
-    repo.insert_job(conn, meeting_id, "synthesize_minutes")
+    return repo.insert_job(conn, meeting_id, "synthesize_minutes")
 
 
 def on_summary_started(conn: sqlite3.Connection, meeting_id: str) -> None:

@@ -288,7 +288,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
     月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
     日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
-    日本語・数字の表現は文の終わり（「。」「！」「？」）をまたがない（_hint_text）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
+    どの表現も文の終わり（「。」「！」「？」「.」。_sentences）をまたがない。quote の「Friday. 5pm is the call」は「Friday 5pm」を裏付けない
+    （「Fri.」「Nov.」「p.m.」の略記の「.」は文の終わりではない）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
     別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
@@ -318,15 +319,15 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     d = normalize(deadline)
     wanted = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))}
     if not wanted:
-        return d != "" and _phrase_in(d, quote)
+        return _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
     # 組にならない週・月・年・時間帯の修飾（「next week 5pm」の「next week」、「friday afternoon」の「afternoon」）は表現として切り出されないので、
     # 時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る。残っていれば deadline 全体が句として quote に
     # 現れることも求める（期限の表現を含まない deadline と同じ扱い）
     if _EN_UNPAIRED_QUALIFIER.search(_DEADLINE_HINTS.sub("", d)):
-        return wanted <= _quote_hints(quote) and _phrase_in(d, quote)
+        return wanted <= _quote_hints(quote) and _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
     # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
     if _has_unmatched_date(deadline):
-        return wanted <= _quote_hints(quote) and _phrase_in(normalize(_plain_dates(deadline)), _plain_dates(quote))
+        return wanted <= _quote_hints(quote) and _phrase_in(_plain_dates(deadline), _plain_dates(quote))
     return wanted <= _quote_hints(quote)
 
 
@@ -340,24 +341,23 @@ def _plain_dates(text: str) -> str:
     """英語の日付の書き方の違いをそろえる：月名は先頭 3 文字、序数は数字だけ（「November 20th」→「nov 20」）、時刻の前の「at」は落とす
     （_hint_key と同じ）。日と月の順序（「20 November」と「November 20」）はそろえず、別の書き方として比べる（通さない側に倒す）。
     年は、deadline にあれば quote にも求める。deadline に無ければ問わない（句の一致なので、quote の「November 20, 2026」は「November 20」を含む）。"""
-    s = _MONTH_EN.sub(lambda m: m.group(0)[:3], _spaced(text))
+    s = _MONTH_EN.sub(lambda m: m.group(0)[:3], _spaced_sentences(text))
     return _AT_BEFORE_TIME.sub("", _ORDINAL_EN.sub(r"\1", s))
 
 
 def _quote_hints(quote: str) -> set[str]:
-    """quote の期限の表現（_hint_key でそろえた形）。
+    """quote の期限の表現（_hint_key でそろえた形）。どの表現も文の終わりをまたがない（_sentences）。
 
     日本語・数字の表現は正規化した文字列（_hint_text。文の終わりは改行で、数字と数字の間の区切りは空白で残す）から切り出す（区切りの違い「来週、金曜」を問わず、文の終わりはまたがない）。英語の表現（英字を含むもの）は
     そこから捨て、正規化前の quote（_spaced。区切りを空白に置き換える）から語の境目つきで切り出す（_EN_DEADLINE_HINTS）。
     正規化した文字列では語の境目が分からず、「Simon day」が「monday」に、「meow」が「eow」に当たる。
     日付・日本語の曜日に付いた英語の時刻（「11/20 5pm」の「5pm」）は日本語の表現（「11/20 5pm」）が使ったので、英語の表現からは除く
-    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）は残す。
-    _spaced は文の終わりも空白にするので、文の終わりの直後の英語の時刻（「11/20。5pm」の「5pm」）も日付に付いたものとして除く。日本語の表現は
-    文をまたがず「11/20」だけになるので、この時刻はどちらにも数えない（時刻だけの deadline「5pm」は通らない。通さない側に倒す既知の制限で、
-    文の終わりを区切る前から同じ）
+    （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）と、
+    別の文の時刻（「11/20。5pm」の「5pm」）は残す
     """
     japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
-    english = {_hint_key(m) for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(quote)))}
+    english = {_hint_key(m) for sentence in _sentences(quote)
+               for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(sentence)))}
     return japanese | english
 
 
@@ -376,9 +376,22 @@ _SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・
 _DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
 
 
-# 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。_hint_text が改行 1 つで残す。
-# 「.」（「．」も NFKC で「.」になる）は含めない。「5 p.m.」「Fri.」の略記や数字の間（「2026.12.1」）にも現れ、文の終わりと見分けられない
+# 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。
 _SENTENCE_END = re.compile(r"[。!?]+")
+# 「.」（「．」も NFKC で「.」になる）は、後ろが空白・文末（閉じる引用符・括弧は挟んでよい）か、英字の後ろの数字（「Friday.5pm」）のときだけ
+# 文の終わりの候補にする。数字の間（「2026.12.1」）と語の中（「p.m」）は含めない。前の語（1 つ目の組）が略記なら文の終わりではない（_sentences）
+_PERIOD = re.compile(r"(?<![a-z])([a-z]*)\.(?=[\"'”’)\]」』]*(?:\s|$)|(?<=[a-z]\.)[0-9])")
+# 「.」を付けて書く略記：月名と曜日。1 文字の語（「p.m.」の「m」）も略記として扱う。「may」は略記ではなく月名そのものなので除く
+_ABBREVIATIONS_EN = (frozenset(_MONTHS_EN) - frozenset(_MONTHS_EN.values())) | frozenset(
+    ("sept", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"))
+
+
+def _sentences(text: str) -> list[str]:
+    """NFKC・小文字にして文に分ける。別の文の曜日と時刻（「Friday. 5pm is the call」）を寄せ集めて 1 つの期限にしないために使う。"""
+    def end(m: re.Match[str]) -> str:
+        word = m.group(1)
+        return m.group(0) if len(word) == 1 or word in _ABBREVIATIONS_EN else word + "。"
+    return _SENTENCE_END.split(_PERIOD.sub(end, unicodedata.normalize("NFKC", text).lower()))
 
 
 def _hint_text(text: str) -> str:
@@ -386,14 +399,12 @@ def _hint_text(text: str) -> str:
 
     normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
     （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。
-    文の終わり（「。」「！」「？」）も落とすと、quote の「来年11月末。金曜に提出」が「来年11月末金曜」になり、別の文の時期と曜日を
+    文の終わり（「。」「！」「？」「.」。_sentences）も落とすと、quote の「来年11月末。金曜に提出」が「来年11月末金曜」になり、別の文の時期と曜日を
     寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。空白で残すと、時刻の前の空白を許す表現（_TIME_SUFFIX の「明日 午後5時」、
     数字の間の「11/20 17:00」）が文をまたいでつながるので、どの表現も当てない改行で残す。読点・「の」は従来どおり落とす（「来週、金曜」を問わない）。
     deadline と quote の両方をこれで切り出し、_hint_key が数字の間の区切りの書き方（空白・読点・「の」）を空白 1 つにそろえる
     """
-    s = unicodedata.normalize("NFKC", text).lower()
-    return "\n".join(" ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(sentence))
-                     for sentence in _SENTENCE_END.split(s))
+    return "\n".join(" ".join(_SEPARATORS.sub("", part) for part in _DIGIT_GAP.split(sentence)) for sentence in _sentences(text))
 
 
 def _spaced(quote: str) -> str:
@@ -401,22 +412,29 @@ def _spaced(quote: str) -> str:
     return _SEPARATORS.sub(" ", unicodedata.normalize("NFKC", quote).lower())
 
 
+def _spaced_sentences(text: str) -> str:
+    """_spaced を文ごとに行い、文の終わりを改行 1 つで残す（_phrase_in が比べる形）。"""
+    return "\n".join(s for s in (_spaced(sentence).strip() for sentence in _sentences(text)) if s)
+
+
 def _is_ascii_alnum(c: str) -> bool:
     return c.isascii() and c.isalnum()
 
 
-def _phrase_in(phrase_norm: str, quote: str) -> bool:
-    """normalize 済みの phrase が、quote に句全体として現れるか。
+def _phrase_in(phrase: str, quote: str) -> bool:
+    """phrase が、quote に句全体として現れるか。どちらも _spaced_sentences でそろえた形で渡す。
 
     比べるのは normalize と同じ形（NFKC・小文字・区切りの無視）なので、区切りの位置の違い（「next week」と「nextweek」）は問わない。
+    文の終わりは、phrase にもあるときだけまたぐ（「November 20. 5pm is the call」は「november 20 5pm」に当たらない）。
     phrase の先頭・末尾が英数字なら、quote の中でその外側が英数字でないことを求める（「next week」は「next weekend」に当たらない）。
     日本語は語の境目を文字から決められないので、先頭・末尾が英数字でなければ外側を見ない（「次回の定例まで」は「次回の定例までに」に当たる）
     """
-    spaced = _spaced(quote)
-    body = r"\s*".join(re.escape(c) for c in phrase_norm)
-    before = r"(?<![a-z0-9])" if _is_ascii_alnum(phrase_norm[0]) else ""
-    after = r"(?![a-z0-9])" if _is_ascii_alnum(phrase_norm[-1]) else ""
-    return re.search(before + body + after, spaced) is not None
+    if phrase == "":
+        return False
+    body = " *\n *".join(" *".join(re.escape(c) for c in sentence if c != " ") for sentence in phrase.split("\n"))
+    before = r"(?<![a-z0-9])" if _is_ascii_alnum(phrase[0]) else ""
+    after = r"(?![a-z0-9])" if _is_ascii_alnum(phrase[-1]) else ""
+    return re.search(before + body + after, quote) is not None
 
 
 def _resolved_span(span: EvidenceSpan, index: SegmentIndex) -> EvidenceSpan:

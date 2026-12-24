@@ -2,9 +2,11 @@
 """録音ファイルの原子的書き込み、sha256、WAV ヘッダ検証。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import struct
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,8 +76,34 @@ def chunk_relative_path(meeting_id: str, source: str, sequence_no: int) -> str:
     return f"recordings/{meeting_id}/{source}/{sequence_no:06d}.wav"
 
 
+def sync_directories(leaf: Path, top: Path) -> None:
+    """leaf から親をたどって top まで（両端を含む。top は leaf の祖先か leaf 自身）のディレクトリを同期する。
+
+    rename とディレクトリの作成は、それを載せているディレクトリを同期するまで、電源断で失われうる。失敗は呼び出し側へ上げる。
+    同期の仕組みが無い環境では何もしない：Windows はディレクトリを開いて同期できず、EINVAL・ENOTSUP はファイルシステムが対応していない
+    （どちらも、保存に失敗したわけではない）
+    """
+    if sys.platform.startswith("win"):
+        return
+    for directory in (leaf, *leaf.parents):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+        finally:
+            os.close(fd)
+        if directory == top:
+            return
+
+
 def write_atomic(data_dir: Path, relative_path: str, data: bytes) -> Path:
-    """書き込みごとに一意な {path}.{ランダム}.part に書き、fsync 後に rename する（Phase 1 §12.1）。"""
+    """書き込みごとに一意な {path}.{ランダム}.part に書き、fsync 後に rename し、ディレクトリを同期する（Phase 1 §12.1）。
+
+    ディレクトリは、作ったかどうかを問わず data_dir まで同期する。作ったものだけにすると、同期に失敗した後のやり直し
+    （ディレクトリは既にある）が、同期しないまま成功を返す
+    """
     final = data_dir / relative_path
     final.parent.mkdir(parents=True, exist_ok=True)
     # 同時書き込みで一時ファイルを奪い合わないよう、書き込みごとに一意な .part を使う
@@ -89,6 +117,7 @@ def write_atomic(data_dir: Path, relative_path: str, data: bytes) -> Path:
     except BaseException:
         Path(part).unlink(missing_ok=True)
         raise
+    sync_directories(final.parent, data_dir)
     return final
 
 
