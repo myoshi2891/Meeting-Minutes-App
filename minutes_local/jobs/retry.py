@@ -14,6 +14,8 @@ class JobError(Exception):
     counts_attempt: bool = True   # False = attempts を消費しない（無期限 retry）
     # ハンドラが入力にした transcript の版（handle_summary が付ける）。Runner の _on_failure が記録と同じトランザクションで今の版と比べる
     input_transcript_version: int | None = None
+    # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使う
+    stt_model: str | None = None
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -40,7 +42,10 @@ class ProviderUnreachableError(JobError):
 
 
 class SchemaValidationError(JobError):
+    """LLM の出力がスキーマに合わない。再生成（1 回だけ。基本設計 §9.4）は要約の合成（llm/map_reduce の _generate_with_retry）が受け持ち、
+    ここまで上がるのは再生成にも失敗したもの。ジョブとして再試行すると、もう一度 2 回生成する"""
     error_class = "SCHEMA_VALIDATION"
+    retryable = False
 
 
 class BusinessValidationError(JobError):
@@ -65,7 +70,6 @@ class ReadSlotBusyError(JobTimeoutError):
 
 BASE_DELAYS_MS: tuple[int, ...] = (2_000, 5_000, 10_000, 30_000, 60_000, 120_000, 300_000, 600_000)
 INDEFINITE_RETRY_DELAY_MS = 5 * 60_000
-SCHEMA_VALIDATION_MAX_ATTEMPTS = 2  # 基本設計 §9.4：1 回だけ再生成
 
 
 def backoff_ms(attempts: int, rng: random.Random | None = None) -> int:
@@ -110,7 +114,6 @@ def decide(err: JobError, attempts: int, max_attempts: int, now: int, rng: rando
         return RetryDecision("failed", None, True)
     if not err.counts_attempt:
         return RetryDecision("retrying", now + INDEFINITE_RETRY_DELAY_MS, False)
-    limit = SCHEMA_VALIDATION_MAX_ATTEMPTS if err.error_class == "SCHEMA_VALIDATION" else max_attempts
-    if attempts >= limit:
+    if attempts >= max_attempts:
         return RetryDecision("failed", None, True)
     return RetryDecision("retrying", now + backoff_ms(attempts, rng), True)

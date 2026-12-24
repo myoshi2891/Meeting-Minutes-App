@@ -39,10 +39,16 @@ class JobRunner:
     # ---- 排他規則（基本設計 §5.2） ----
 
     def allowed_types(self) -> list[str]:
-        types = ["vad_chunk", "transcribe_chunk", "merge_transcript"]
+        """重ねない設定では、STT と要約を双方向に排他にする。要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る。
+        run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。"""
+        types = ["vad_chunk", "merge_transcript"]
         with self.ctx.db.read() as conn:
             stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"])
-        if stt_running == 0 or self.ctx.models.allow_concurrent_stt_and_llm:
+            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"])
+        overlap = self.ctx.models.allow_concurrent_stt_and_llm
+        if summary_running == 0 or overlap:
+            types.append("transcribe_chunk")
+        if stt_running == 0 or overlap:
             types.append("synthesize_minutes")
         return types
 
@@ -171,7 +177,7 @@ class JobRunner:
                 if not d.consume_attempt:
                     conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
                 if err.error_class == "OOM" and job.job_type == "transcribe_chunk":
-                    self._downgrade_stt(conn, job.meeting_id, job.model_name)
+                    self._downgrade_stt(conn, job.meeting_id, err.stt_model or job.model_name)
                 if d.next_status == "failed":
                     # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
                     # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
@@ -199,7 +205,8 @@ class JobRunner:
         return current is not None and current.transcript_version != err.input_transcript_version
 
     def _downgrade_stt(self, conn, meeting_id: str, ran_with: str | None) -> None:  # type: ignore[no-untyped-def]
-        """会議単位でモデルを 1 段落とす（基本設計 §7.3）。ran_with は失敗したジョブが使ったモデル（lease 時点の model_name）。
+        """会議単位でモデルを 1 段落とす（基本設計 §7.3）。ran_with は失敗したジョブが使ったモデル（ハンドラが失敗に付けた
+        stt_model。無ければ lease 時点の model_name。手動 STT のジョブは model_name が無い）。
 
         落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
         2 件目は既に落とした後なので何もしない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。

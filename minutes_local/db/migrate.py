@@ -178,6 +178,12 @@ CREATE TABLE IF NOT EXISTS meeting_notes (
   last_applied_summary_version INTEGER,
   updated_at            INTEGER NOT NULL
 );
+-- 削除した会議のノートが使った最後の revision（会議の ID と番号だけ）。同じ ID で作り直した会議のノートは、この続きから始める（repo.put_notes）。
+-- 会議の削除の後も残すので、meetings を参照しない
+CREATE TABLE IF NOT EXISTS retired_note_revisions (
+  meeting_id            TEXT PRIMARY KEY,
+  revision              INTEGER NOT NULL
+);
 """),
     (7, """
 CREATE TABLE IF NOT EXISTS settings (

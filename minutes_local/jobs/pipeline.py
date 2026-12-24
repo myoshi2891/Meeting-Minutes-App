@@ -25,6 +25,16 @@ def chunk_file_intact(data_dir: Path, chunk: AudioChunk) -> bool:
         return False
 
 
+def missing_chunk_files(data_dir: Path, chunks: list[AudioChunk]) -> list[AudioChunk]:
+    """ファイルが無くなっている（確かめられない）Chunk。内容は見ない（finalize が chunk_file_intact の照合の後に、書き込みロックの中で使う）。"""
+    def present(chunk: AudioChunk) -> bool:
+        try:
+            return (data_dir / chunk.local_path).is_file()
+        except OSError:
+            return False
+    return [c for c in chunks if not present(c)]
+
+
 def on_finalized(conn: sqlite3.Connection, meeting_id: str) -> int:
     """全 Chunk に vad_chunk を生成し、meeting を transcribing にする。戻り値は新規ジョブ数。"""
     created = 0
@@ -39,8 +49,9 @@ def on_finalized(conn: sqlite3.Connection, meeting_id: str) -> int:
     return created
 
 
-def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: bool, model_name: str | None) -> bool:
-    """has_voice なら transcribe_chunk を生成、そうでなければ skipped。戻り値は結果を適用したか。
+def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: bool, model_name: str | None) -> tuple[bool, str | None]:
+    """has_voice なら transcribe_chunk を生成、そうでなければ skipped。戻り値は（結果を適用したか, 作った transcribe ジョブの id）。
+    id は呼び出し側がコミット後にイベントを流すのに使う（作らなかった・既存なら None）。
 
     適用するのは Chunk が pending のときだけ。VAD の結果をコミットした後、finish_job の前に lease が切れて回数切れで
     回収された vad ジョブを再試行すると、既に queued / completed の Chunk に来る。queued に戻すと、transcribe ジョブは
@@ -49,10 +60,11 @@ def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: boo
     current = repo.get_chunk(conn, chunk.id)
     if current is not None and current.stt_status != "pending":
         ensure_merge_job(conn, chunk.meeting_id)
-        return False
+        return False, None
+    created: str | None = None
     if has_voice:
         repo.update_chunk(conn, chunk.id, stt_status="queued")
-        repo.insert_job(conn, chunk.meeting_id, "transcribe_chunk", chunk_id=chunk.id, model_name=model_name)
+        created = repo.insert_job(conn, chunk.meeting_id, "transcribe_chunk", chunk_id=chunk.id, model_name=model_name)
     else:
         repo.update_chunk(conn, chunk.id, stt_status="skipped")
         if repo.has_merged_segments(conn, chunk.id):
@@ -60,7 +72,7 @@ def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: boo
             # ensure_merge_job より先に置く（後だと、ここで作った merge を staged_during_merge に控え、rerun_merge_for_staged の判定が変わる）
             repo.stage_replacement(conn, chunk.meeting_id, chunk.id)
     ensure_merge_job(conn, chunk.meeting_id)
-    return True
+    return True, created
 
 
 def on_transcribe_completed(conn: sqlite3.Connection, chunk: AudioChunk) -> str | None:

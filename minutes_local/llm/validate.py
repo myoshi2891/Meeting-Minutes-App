@@ -181,6 +181,13 @@ _ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_D
 # 日本語の助詞・語（「来週中に11月20日」の「中に」）は対象にしない（表現の間に挟まる語で、期限を変えない）。
 # 「last」の週・月・年（「friday last week」）も組として切り出さないので、残れば deadline 全体を句として求める（曜日だけに縮めない）
 _EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this|last)(?:week|month|year)|morning|afternoon|evening|night|noon")
+# 英語の月名（略記を含む）と序数（「20th」）。月名の日付（「November 20」「20 Nov」）は期限の表現として切り出さない。切り出した曜日・時刻だけで比べると、
+# quote の「Friday, November 27」が deadline の「Friday, November 20」を裏付ける。残っていれば deadline 全体を句として求める（_has_unmatched_date）
+_MONTHS_EN = {name[:3]: name for name in ("january", "february", "march", "april", "may", "june", "july", "august",
+                                          "september", "october", "november", "december")}
+_MONTH_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_MONTHS_EN.values())}|{'|'.join(_MONTHS_EN)}|sept)(?![a-z])")
+_ORDINAL_EN = re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])")
+_AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -295,6 +302,9 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻、
     「今月午後5時に確認し、来月に提出」の別の月の時刻では通らない。
     部分文字列で比べると、「next week」が「next weekend」の、「end of month」が「end of monthly」の先頭に当たる。
+    期限の表現として切り出せない日付（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、曜日に添えた日「来週金曜(20日)」）が残る
+    deadline も、表現のすべてに加えて deadline 全体が句として現れることを求める（_has_unmatched_date。曜日だけで比べると、quote の
+    「Friday, November 27」が通る）。月名の略記・序数・時刻の前の「at」の違いは問わない（_plain_dates）。
     quote は正規化前のもの（正規化は空白を落とし、語の境目が分からなくなる）。
 
     確かめるのは期限の表現が quote にあることで、その期限がこの項目のタスクに掛かることではない。1 つの quote に
@@ -314,7 +324,24 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     # 現れることも求める（期限の表現を含まない deadline と同じ扱い）
     if _EN_UNPAIRED_QUALIFIER.search(_DEADLINE_HINTS.sub("", d)):
         return wanted <= _quote_hints(quote) and _phrase_in(d, quote)
+    # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
+    if _has_unmatched_date(deadline):
+        return wanted <= _quote_hints(quote) and _phrase_in(normalize(_plain_dates(deadline)), _plain_dates(quote))
     return wanted <= _quote_hints(quote)
+
+
+def _has_unmatched_date(deadline: str) -> bool:
+    """期限の表現を切り出した残りに、数字か英語の月名があるか。あれば、切り出した表現（曜日・時刻）だけでは日付を確かめていない。"""
+    rest = _DEADLINE_HINTS.sub(" ", _hint_text(deadline))
+    return re.search(r"[0-9]", rest) is not None or _MONTH_EN.search(_spaced(deadline)) is not None
+
+
+def _plain_dates(text: str) -> str:
+    """英語の日付の書き方の違いをそろえる：月名は先頭 3 文字、序数は数字だけ（「November 20th」→「nov 20」）、時刻の前の「at」は落とす
+    （_hint_key と同じ）。日と月の順序（「20 November」と「November 20」）はそろえず、別の書き方として比べる（通さない側に倒す）。
+    年は、deadline にあれば quote にも求める。deadline に無ければ問わない（句の一致なので、quote の「November 20, 2026」は「November 20」を含む）。"""
+    s = _MONTH_EN.sub(lambda m: m.group(0)[:3], _spaced(text))
+    return _AT_BEFORE_TIME.sub("", _ORDINAL_EN.sub(r"\1", s))
 
 
 def _quote_hints(quote: str) -> set[str]:

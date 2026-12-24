@@ -90,6 +90,14 @@ def max_concurrent_stt(tier: Tier, cpu_cores: int) -> int:
     return 1
 
 
+def _forced_stt_bytes(name: str) -> int:
+    """区分の候補に無いモデルを指定したときの目安メモリ。どの区分のどの計算型の値かを問わず、表のそのモデルの最大（少なく見積もらない）。
+    0 にすると、VRAM 予算の判定（allow_concurrent_stt_and_llm）が場所を取らないとみなし、大きい STT と LLM を重ねる。
+    配置できるモデル（models_dir.WHISPER_MODELS）はすべて表にある。表に無い名前は、表全体の最大にする。"""
+    table = [c for candidates in STT_CANDIDATES.values() for c in candidates]
+    return max(c.estimated_memory_bytes for c in ([c for c in table if c.name == name] or table))
+
+
 def for_backend(c: SttCandidate, backend: str | None) -> SttCandidate:
     """候補を実行デバイスに合わせる。CUDA 以外（Apple Silicon・GPU なし）は CPU の int8（基本設計 §7.2）。
 
@@ -111,7 +119,7 @@ def select_stt(tier: Tier, installed: set[str], budget_bytes: int | None, forced
                 return for_backend(c, backend)
         # 区分外のモデルが強制指定された場合も候補として返す
         if forced in installed:
-            return for_backend(SttCandidate(forced, candidates[-1].compute_type, 0, candidates[-1].device), backend)
+            return for_backend(SttCandidate(forced, candidates[-1].compute_type, _forced_stt_bytes(forced), candidates[-1].device), backend)
         return None
     for c in candidates:
         if c.name not in installed:

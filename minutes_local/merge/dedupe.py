@@ -19,6 +19,7 @@ class Candidate:
     norm: str                   # normalize の結果（空白なし）。包含の判定と日本語の類似度に使う
     words: tuple[str, ...]      # normalize_words の結果。英語の類似度に使う（norm には語の境目が残っていない）
     confidence: float
+    sequence_no: int = 0        # Chunk の連番。確信度が同点のとき、先行 Chunk を残すのに使う
 
 
 def levenshtein(a: list[str] | str, b: list[str] | str) -> int:
@@ -72,7 +73,7 @@ def containment(norm_a: str, norm_b: str, min_ratio: float, max_ratio: float) ->
 
 def decide_pair(a: Candidate, b: Candidate, *, overlap_ratio: float, text_similarity: float,
                 containment_min: float, containment_max: float) -> Decision:
-    """a は時間的に先行する側（前 Chunk）。"""
+    """a は先に始まる側。先行 Chunk とは限らない（境界の時刻は揺れ、後の Chunk の行が先に始まることがある）ので、同点は連番で決める。"""
     if a.chunk_id == b.chunk_id:
         return "keep_both"
     if time_overlap_ratio(a, b) < overlap_ratio:
@@ -84,6 +85,6 @@ def decide_pair(a: Candidate, b: Candidate, *, overlap_ratio: float, text_simila
         return "keep_a"
     if similarity(a, b) < text_similarity:
         return "keep_both"  # 別発話とみなす（取りこぼしより二重残しを選ぶ）
-    if b.confidence > a.confidence:
-        return "keep_b"
-    return "keep_a"          # 同点は先行 Chunk 側
+    if b.confidence != a.confidence:
+        return "keep_b" if b.confidence > a.confidence else "keep_a"
+    return "keep_b" if b.sequence_no < a.sequence_no else "keep_a"          # 同点は先行 Chunk 側

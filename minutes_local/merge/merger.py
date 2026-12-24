@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ..config import Thresholds
@@ -19,21 +20,24 @@ class MergeReport:
     dropped: int
 
 
-def _candidates(segments: list[Segment]) -> list[Candidate]:
+def _candidates(segments: list[Segment], sequence: Mapping[str, int]) -> list[Candidate]:
     return [
-        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0)
+        Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0,
+                  sequence.get(s.chunk_id, 0))
         for s in segments
     ]
 
 
-def resolve_source(segments: list[Segment], th: Thresholds) -> dict[str, str]:
-    """1 source 分。戻り値は segment_id → merge_reason（'kept' または 'dup_of:<id>'）。"""
-    cands = sorted(_candidates(segments), key=lambda c: (c.start_ms, c.end_ms, c.id))
+def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[str, int] | None = None) -> dict[str, str]:
+    """1 source 分。戻り値は segment_id → merge_reason（'kept' または 'dup_of:<id>'）。
+    sequence は chunk_id → 連番。確信度が同点のとき先行 Chunk を残すのに使う（渡さなければ先に始まる側を残す）。"""
+    cands = sorted(_candidates(segments, sequence or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
             continue
-        for b in cands[i + 1:]:
+        for j in range(i + 1, len(cands)):      # 残りを複製しない（書き込みトランザクションの中で走る。窓の外に出たら抜ける）
+            b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
             if reason[b.id] != "kept":
@@ -56,13 +60,14 @@ def run_merge(conn: sqlite3.Connection, meeting_id: str, th: Thresholds) -> Merg
     # 撮り直した Chunk の結果を入れ替える。版を上げるのと同じトランザクションなので、失敗すれば公開中の版が残る（§12 handle_transcribe）
     repo.promote_replacements(conn, meeting_id)
     all_segments = repo.list_segments(conn, meeting_id)
+    sequence = {c.id: c.sequence_no for c in repo.list_chunks(conn, meeting_id)}
     kept = dropped = 0
     for source in ("mic", "system"):
         segs = [s for s in all_segments if s.source == source]
         for s in segs:
             if s.normalized_text is None:
                 conn.execute("UPDATE transcript_segments SET normalized_text = ? WHERE id = ?", (normalize(s.text), s.id))
-        reasons = resolve_source(segs, th)
+        reasons = resolve_source(segs, th, sequence)
         for sid, r in reasons.items():
             if r == "kept":
                 repo.set_merge_result(conn, sid, new_version, "kept")

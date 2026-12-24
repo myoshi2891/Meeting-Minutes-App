@@ -65,7 +65,19 @@ def update_meeting(conn: sqlite3.Connection, meeting_id: str, **fields: Any) -> 
     conn.execute(f"UPDATE meetings SET {cols}, updated_at = ? WHERE id = ?", (*fields.values(), now_ms(), meeting_id))
 
 
+def list_case_variants(conn: sqlite3.Connection, meeting_id: str) -> list[Meeting]:
+    """大文字小文字だけが違う ID の会議（ID は ASCII だけ。SAFE_ID）。区別しないファイルシステムでは録音のディレクトリが同じになる。"""
+    rows = conn.execute("SELECT * FROM meetings WHERE id = ? COLLATE NOCASE AND id != ?", (meeting_id, meeting_id)).fetchall()
+    return [_row(Meeting, r) for r in rows]
+
+
 def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """会議の行を消す。ノートの revision だけは控える（同じ ID で作り直した会議のノートは、その続きの番号から始める。put_notes）。"""
+    conn.execute(
+        """INSERT INTO retired_note_revisions (meeting_id, revision) SELECT meeting_id, revision FROM meeting_notes WHERE meeting_id = ?
+           ON CONFLICT(meeting_id) DO UPDATE SET revision = excluded.revision""",
+        (meeting_id,),
+    )
     conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
 
 
@@ -556,9 +568,13 @@ def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, ex
     if current is None:
         if expected_revision != 0:
             return None
+        # 同じ ID の会議を前に削除していれば、その会議が使った番号の続きから始める（delete_meeting）。1 から始めると、消した会議で待っていた
+        # 保存の If-Match が作り直した会議の revision に一致し、409 にならずにそのノートを上書きする
+        retired = conn.execute("SELECT revision FROM retired_note_revisions WHERE meeting_id = ?", (meeting_id,)).fetchone()
+        first_revision = (int(retired["revision"]) if retired is not None else 0) + 1
         conn.execute(
-            "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,1,?,?)",
-            (meeting_id, blocknote_json, last_applied_summary_version, t),
+            "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,?,?,?)",
+            (meeting_id, blocknote_json, first_revision, last_applied_summary_version, t),
         )
         return get_notes(conn, meeting_id)
     if expected_revision != current.revision:

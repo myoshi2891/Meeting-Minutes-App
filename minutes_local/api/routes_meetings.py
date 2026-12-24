@@ -78,16 +78,29 @@ def _remove_recordings(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def _same_directory(a: Path, b: Path) -> bool:
+    """2 つのパスが同じディレクトリの実体を指すか。どちらかが無ければ、共有している録音も無いので False。"""
+    try:
+        return os.path.samefile(a, b)
+    except FileNotFoundError:
+        return False
+
+
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request) -> Response:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+        recordings = ctx.settings.recordings_dir / meeting_id
+        if any(_same_directory(recordings, ctx.settings.recordings_dir / m.id) for m in repo.list_case_variants(conn, meeting_id)):
+            # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
+            # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
+            return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
         # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
         # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
         # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
-        _remove_recordings(ctx.settings.recordings_dir / meeting_id)
+        _remove_recordings(recordings)
         repo.delete_meeting(conn, meeting_id)
     return Response(status_code=204)
 
@@ -161,6 +174,10 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
             # 未配置のモデルで作り直すと、全 Chunk が MODEL_MISSING の待機に入る（前の版のまま transcript が進まない）
             return JSONResponse(error_body("VALIDATION", "stt model is not installed"), status_code=422)
         n = pipeline.request_rerun_stt(conn, meeting_id, req.sttModel)
+        restarted = repo.get_meeting(conn, meeting_id)
+    # 会議は transcribing に戻った。finalize と同じくコミットの後に流す（流さないと、開いている画面は最初のジョブが始まるまで前の状態のまま）
+    if restarted is not None:
+        ctx.events.publish(meeting_id, {"type": "meeting_status", "status": restarted.status})
     return {"jobsCreated": n}
 
 

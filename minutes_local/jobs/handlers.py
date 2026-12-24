@@ -66,7 +66,9 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             # lease が失効していれば書かない（基本設計 §9.3）。検査と書き込みは同じトランザクションで行う
             if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
                 return None
-            pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
+            _, created = pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
+        if created is not None:
+            _publish_created_job(ctx, created)
         return None
     try:
         pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
@@ -79,9 +81,13 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
         # 既に適用済み（再試行で queued / completed の Chunk に来た）なら、VAD の値も書き換えない
-        if pipeline.on_vad_completed(conn, chunk, result.has_voice, _stt_model_for(ctx, job.meeting_id, conn)):
+        applied, created = pipeline.on_vad_completed(conn, chunk, result.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
+        if applied:
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio,
                               vad_source="server_silero")
+    # 作った transcribe はコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
+    if created is not None:
+        _publish_created_job(ctx, created)
     return None
 
 
@@ -277,6 +283,14 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         result = await ctx.stt.transcribe(req, timeout_s)
     except asyncio.TimeoutError as e:
         raise JobTimeoutError(f"stt timeout after {timeout_s:.0f}s") from e
+    except Exception as exc:
+        # 推論に使ったモデルを失敗に付けて投げる。手動 STT のジョブは model_name が無く、Runner はどのモデルの失敗かを行から読めない
+        # （OOM で落とすのはモデル 1 つにつき 1 段。_downgrade_stt）
+        err = normalize_exception(exc)
+        err.stt_model = model_name
+        if err is exc:
+            raise
+        raise err from exc
 
     absolute = to_absolute(result.segments, chunk.start_offset_ms, prefix_ms)
     t = now_ms()
