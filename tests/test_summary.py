@@ -280,6 +280,31 @@ def test_english_deadline_does_not_cross_sentence_end(deadline: str, quote: str,
     assert _deadline_supported(deadline, quote) is supported
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    ("5 p.m.", "Suzuki will submit it by 5 p.m.", True),
+    ("5pm", "Suzuki will submit it by 5 p.m.", True),                          # 書き方の違いは問わない
+    ("5 p.m.", "Suzuki will submit it by 5 PM", True),
+    ("Friday 5 p.m.", "Suzuki will submit it Friday at 5:00 p.m.", False),     # 5:00 と 5 は従来どおり別の書き方
+    ("Friday 5:30pm", "Suzuki will submit it Friday at 5:30 P.M. sharp", True),
+    ("tomorrow 9 a.m.", "Suzuki will submit it tomorrow at 9 a.m., then call", True),
+    ("next week 5 p.m.", "Suzuki will submit it next week 5pm", True),
+    ("November 20, 5pm", "Suzuki will submit it on Nov. 20 at 5 p.m.", True),
+    ("11/20 5pm", "鈴木さんが11/20 5 p.m.に提出", True),
+    # 午前と午後、別の時刻は区別する
+    ("5 p.m.", "Suzuki will submit it by 5 a.m.", False),
+    ("Friday 5 p.m.", "Suzuki submits Friday 9 a.m. and reviews Monday 5 p.m.", False),
+    # 日付に付いた時刻は、時刻だけの期限を裏付けない（従来の規則のまま）
+    ("5pm", "鈴木さんが11/20 5 p.m.に提出", False),
+    # 文の終わりはまたがない
+    ("Friday 5pm", "Suzuki reviews it Friday. 5 p.m. is the call", False),
+    # 数字の後ろの「a. m…」「p. m…」は時刻ではない
+    ("5am", "Suzuki will finish section 5 a. moreover it is late", False),
+])
+def test_dotted_am_pm_is_the_same_time_expression(deadline: str, quote: str, supported: bool) -> None:
+    """「5 p.m.」「5 P.M.」は「5pm」と同じ時刻。quote の側だけ「.」が空白に変わり、時刻として読めずに、そのまま引用した期限まで落ちていた（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
     """同じ文の中なら、読点・「の」を挟んでも 1 つの表現のまま通る（区切りの違いを問わない。文の終わりだけを境目にする）。"""
     # Arrange

@@ -21,16 +21,18 @@ from minutes_local.hw import tiers
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import HANDLERS
-from minutes_local.jobs.retry import ModelMissingError, OOMError, ProviderUnreachableError, is_oom_message
+from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
+                                      is_oom_message)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
 from minutes_local.jobs.selection import refresh_llm, refresh_stt, select_models
+from minutes_local.jobs.sweeper import sweep_once
 from minutes_local.llm.caveats import caveats_for
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest
 from minutes_local.storage import models_dir
 from minutes_local.stt.executor import PoolExecutor
-from minutes_local.stt.fake_provider import probe_in_worker
+from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
 from minutes_local.stt.provider import STTRequest, STTResult
 from minutes_local.vad import silero_provider
@@ -73,12 +75,44 @@ def test_cpu_only_and_forced_model_follow_the_backend() -> None:
 ])
 def test_llm_size_is_matched_as_a_whole_token(tier: tiers.Tier, available: list[str], expected: str) -> None:
     """区分の候補は、モデル名の大きさの表記の全体で比べる。部分文字列で比べると、大きいモデルを小さい区分に選ぶ。"""
-    assert tiers.select_llm(tier, available, None) == expected
-    assert tiers.select_llm(tier, available, available[0]) == available[0]     # 利用者の指定は大きさを問わない
+    assert tiers.select_llm(tier, available, None, None) == expected
+    assert tiers.select_llm(tier, available, 0, available[0]) == available[0]     # 利用者の指定は大きさ・予算を問わない
+
+
+@pytest.mark.parametrize(("tier", "available", "budget_gib", "expected"), [
+    ("gpu_small", ["qwen2.5:7b", "llama3.2:3b"], 4, "llama3.2:3b"),            # 7B 級の目安は 4.5 GiB。4 GiB の GPU に載らない
+    ("gpu_small", ["qwen2.5:7b", "llama3.2:3b"], 5, "qwen2.5:7b"),
+    ("gpu_small", ["qwen2.5:7b"], 4, None),                                    # 載らないものしか無ければ選ばない（select_stt と同じ）
+    ("cpu_only", ["llama2:13b", "gemma2:2b"], 4, "gemma2:2b"),                 # 区分の候補に無い大きさでも、載らないものを先頭だからと選ばない
+    ("cpu_only", ["llama3.1:70b", "gemma2:2b"], 8, "gemma2:2b"),               # 表の最大（13B 級の 8 GiB）を超える大きさ
+    ("cpu_only", ["mistral:latest"], 1, "mistral:latest"),                     # 大きさを読めなければ除かない（載らないとは言えない）
+])
+def test_automatic_llm_selection_stays_within_the_memory_budget(tier: tiers.Tier, available: list[str], budget_gib: int,
+                                                                expected: str | None) -> None:
+    """自動選定は、目安が予算（VRAM か、GPU が無ければ物理メモリの半分）を超える LLM を選ばない。"""
+    assert tiers.select_llm(tier, available, budget_gib * GIB, None) == expected
 
 
 def _cuda(vram_gib: int) -> Hardware:
     return Hardware(gpu=GpuInfo(True, "test-gpu", vram_gib * GIB, "cuda"), cpu_cores=8, total_memory_bytes=32 * GIB, free_disk_bytes=GIB)
+
+
+async def test_startup_and_refresh_select_the_llm_with_the_same_budget(ctx: AppContext, llm_provider: FakeSummaryProvider) -> None:
+    """起動時も起動後の選び直しも、同じ予算で LLM を選ぶ。利用者の指定は予算を問わない。"""
+    # Arrange: 4 GiB の GPU（gpu_small の候補は 7B 級・3B 級の順）
+    ctx.hardware = _cuda(4)
+    available = ["qwen2.5:7b", "llama3.2:3b"]
+    llm_provider.models = available
+    # Act / Assert
+    ctx.models = select_models(ctx.settings, ctx.hardware, available, True)
+    assert ctx.models.llm == "llama3.2:3b"
+    ctx.models.llm = None
+    await refresh_llm(ctx)
+    assert ctx.models.llm == "llama3.2:3b"
+    ctx.settings = ctx.settings.with_overrides({"llm_model": "qwen2.5:7b"})
+    await refresh_llm(ctx)
+    assert ctx.models.llm == "qwen2.5:7b"
+    assert select_models(ctx.settings, ctx.hardware, available, True).llm == "qwen2.5:7b"
 
 
 @pytest.mark.parametrize(("vram_gib", "llm", "allowed"), [
@@ -197,6 +231,18 @@ async def test_ollama_requests_do_not_go_through_a_configured_proxy(monkeypatch:
     # Assert
     assert to_proxy == []
     assert models == ["llama3.1:8b"] and response.content == "{}" and len(to_ollama) == 2
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    (b'{"models": []}', []),                                                # 届くがモデルが無い
+    (b'{"models": [{"name": "llama3.1:8b"}, {"size": 1}]}', ["llama3.1:8b"]),
+    (b'{"models": {"name": "llama3.1:8b"}}', None),                         # 一覧の形でない。[] にすると「モデルが無い」になる
+    (b'{"models": "llama3.1:8b"}', None), (b'{"models": null}', None), (b"{}", None), (b"[]", None), (b"not json", None),
+])
+async def test_ollama_malformed_inventory_is_not_an_empty_one(body: bytes, expected: list[str] | None) -> None:
+    """一覧の形が違う応答は「届かない」（None）にする。空の一覧として扱うと、モデルが無い（MODEL_MISSING）と案内し、利用者は入れ直しても直らない。"""
+    async with _http_server("200 OK", body) as (url, _received):
+        assert await OllamaProvider(url, 2.0, 2.0).list_models() == expected
 
 
 @pytest.mark.parametrize("body", [b'{"message": null}', b'{"message": "text"}', b"null", b"[]", b"{}", b"not json"])
@@ -375,6 +421,51 @@ async def test_oom_on_a_smaller_model_does_not_move_the_retry_to_a_larger_one(cl
         assert repo.get_job(conn, j1.id).model_name == "small" and repo.get_meeting(conn, "m-1").stt_model_used == "medium"
 
 
+@pytest.mark.parametrize("returned_by", ["sweeper", "timeout", "user-retry"])
+async def test_job_running_during_a_downgrade_uses_the_smaller_model_next_time(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               stt_provider: FakeSTTProvider, returned_by: str) -> None:
+    """1 件目の OOM で会議のモデルを落としたとき実行中だったジョブも、次の実行は落とした後のモデルで走る。戻り方（lease 切れの回収・OOM 以外の失敗・
+    回数切れの後の利用者の再試行）は問わない。前のモデルのままだと試行をもう 1 回失い、回数切れなら Chunk が failed になって merge を止める。"""
+    # Arrange: 2 件目が small で実行中に、1 件目の OOM で会議を base に落とす
+    r1, r2, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    if returned_by == "sweeper":
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (j2.id,))
+        assert await sweep_once(ctx.db, ctx.events) == 1
+    elif returned_by == "timeout":
+        await r2._on_failure(j2, JobTimeoutError("stt timeout"), 0)
+    else:
+        await r2._on_failure(j2, InvalidAudioError("unreadable"), 0)
+        assert (await client.post(f"/v1/jobs/{j2.id}/retry")).status_code == 200
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = CASE id WHEN ? THEN 0 ELSE next_run_at END", (j2.id,))
+    # Act
+    assert await r2.run_once()
+    # Assert: 使ったモデル・行の記録ともに base
+    assert [c.model_name for c in stt_provider.calls] == ["base"]
+    with ctx.db.read() as conn:
+        done = repo.get_job(conn, j2.id)
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
+    assert (done.status, done.model_name) == ("completed", "base")
+
+
+async def test_leasing_does_not_move_a_job_to_a_larger_model(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider) -> None:
+    """会議のモデルの方が大きければ（落とした後ではない）、ジョブのモデルのまま走る。"""
+    # Arrange: ジョブは small で作られ、会議のモデルは medium
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    runner = JobRunner(ctx, HANDLERS)
+    assert await runner.run_once()                                    # vad → transcribe（small）
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="medium")
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert [c.model_name for c in stt_provider.calls] == ["small"]
+
+
 async def test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once(client: httpx.AsyncClient, ctx: AppContext,
                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     """手動 STT のジョブは作った時点でモデルが決まっていない（model_name が NULL）。それでも、落とすのはモデル 1 つにつき 1 段。"""
@@ -472,6 +563,28 @@ async def test_ollama_without_models_is_model_missing(client: httpx.AsyncClient,
     await runner.run_until_idle()
     job = await _summary_job(ctx)
     assert job.error_class == "MODEL_MISSING" and ctx.models.ollama_reachable is True   # 「未起動」と表示しない
+
+
+async def test_summary_waiting_for_a_model_that_fits_says_so(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                            llm_provider: FakeSummaryProvider) -> None:
+    """配置済みのモデルがどれも予算を超えて待つときは、「モデルが無い」と区別できる理由を残す。利用者が設定で指定すれば、予算を問わずに要約する。"""
+    # Arrange: 予算（物理メモリ 16 GiB の半分）を超えるモデルだけがある
+    llm_provider.models = ["llama3.1:70b"]
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    # Act
+    await runner.run_until_idle()
+    # Assert
+    job = await _summary_job(ctx)
+    assert (job.status, job.error_class) == ("retrying", "MODEL_MISSING") and "memory budget" in job.last_error
+    # Act / Assert: 利用者の指定
+    assert (await client.put("/v1/settings", json={"llmModel": "llama3.1:70b"})).status_code == 200
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    await runner.run_until_idle()
+    done = await _summary_job(ctx)
+    assert (done.status, done.model_name) == ("completed", "llama3.1:70b")
 
 
 async def test_transcribe_runs_once_a_model_is_placed_after_the_server(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
@@ -578,6 +691,40 @@ def test_failed_download_sync_leaves_nothing_published_and_can_be_retried(tmp_pa
     assert list(tmp_path.iterdir()) == []
     models_dir.download_file(src, dest, client=_mock_client({src: httpx.Response(200, content=b"weights")}, []))
     assert dest.read_bytes() == b"weights"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize("already_installed", [False, True], ids=["first-download", "download-again"])
+def test_download_whose_directory_sync_fails_is_not_shown_as_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       already_installed: bool) -> None:
+    """置き換えの後のディレクトリの同期に失敗したら、初めての取得では model.bin を残さない。残すと、失敗と知らせたモデルが配置済みに見える。
+    取り直しでは消さない（配置済みだったモデルまで使えなくなる）。"""
+    # Arrange
+    src = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/main/model.bin"
+    dest = models_dir.whisper_model_dir(tmp_path, "tiny") / "model.bin"
+    if already_installed:
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"previous")
+    real_fsync = os.fsync
+
+    def failing_for_directories(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    def download() -> Path:
+        client = _mock_client({src: httpx.Response(200, content=b"weights")}, [])
+        return models_dir.download_file(src, dest, client=client, root=tmp_path)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", failing_for_directories)
+        with pytest.raises(OSError):
+            download()
+    # Assert
+    assert models_dir.installed_whisper_models(tmp_path) == ({"tiny"} if already_installed else set())
+    assert not dest.with_suffix(".bin.part").exists()
+    # Act / Assert: もう一度取得すれば配置できる
+    assert download().read_bytes() == b"weights" and models_dir.installed_whisper_models(tmp_path) == {"tiny"}
 
 
 async def test_download_result_is_visible_and_reselects_the_model(client: httpx.AsyncClient, ctx: AppContext,

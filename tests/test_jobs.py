@@ -284,10 +284,11 @@ async def test_heartbeat_keeps_renewing_after_a_failed_renewal(ctx: AppContext, 
     # Act
     beating = asyncio.create_task(JobRunner(ctx, {})._heartbeat("j"))
     await asyncio.wait_for(renewed.wait(), timeout=2)
-    # Assert: 失敗の後も延長した。取り消せば従来どおり終わる
+    # Assert: 失敗の後も延長した。取り消しは握りつぶさず、取り消されたタスクとして終わる
     beating.cancel()
-    await asyncio.wait_for(beating, timeout=2)
-    assert calls >= 2
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(beating, timeout=2)
+    assert calls >= 2 and beating.cancelled()
 
 
 async def test_sweeper_loop_survives_failed_iteration(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -593,10 +593,18 @@ def test_db_import_is_detected_in_every_form(tmp_path: Path, body: str, expected
     assert _imports_db(src) is expected
 
 
+def _writes_begin_immediate(path: Path) -> bool:
+    """「BEGIN IMMEDIATE」を文字列に書いているか。構文木の文字列の定数（隣り合う文字列は 1 つになっている。f-string の定数部分も）を、
+    SQL と同じく大文字小文字と空白の違いを問わずに見る。原文のままの検索では「begin immediate」「'BEGIN ' 'IMMEDIATE'」を見逃す。"""
+    return any("BEGIN IMMEDIATE" in " ".join(node.value.split()).upper()
+               for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+               if isinstance(node, ast.Constant) and isinstance(node.value, str))
+
+
 def _begin_offenders(root: Path) -> list[str]:
     """db/connection.py のほかで「BEGIN IMMEDIATE」を書いているモジュール（root からの相対パス）。"""
     return [p.relative_to(root).as_posix() for p in root.rglob("*.py")
-            if "BEGIN IMMEDIATE" in p.read_text(encoding="utf-8") and p.relative_to(root).as_posix() != "db/connection.py"]
+            if p.relative_to(root).as_posix() != "db/connection.py" and _writes_begin_immediate(p)]
 
 
 def test_begin_only_in_connection() -> None:
@@ -611,3 +619,21 @@ def test_begin_in_another_connection_module_is_rejected(tmp_path: Path) -> None:
         (tmp_path / rel).write_text("conn.execute('BEGIN IMMEDIATE')\n", encoding="utf-8")
     # Act / Assert
     assert sorted(_begin_offenders(tmp_path)) == ["connection.py", "jobs/connection.py"]
+
+
+@pytest.mark.parametrize(("body", "rejected"), [
+    ("conn.execute('begin immediate')\n", True),                              # SQL の予約語は大文字小文字を問わない
+    ("conn.execute('BEGIN  IMMEDIATE')\n", True),
+    ("conn.execute('''\n  BEGIN\n  IMMEDIATE\n''')\n", True),
+    ("conn.execute('BEGIN ' 'IMMEDIATE')\n", True),                           # 隣り合う文字列は 1 つの定数になる
+    ("conn.execute('BEGIN '\n             'IMMEDIATE TRANSACTION')\n", True),
+    ("conn.execute(f'BEGIN ' f'IMMEDIATE')\n", True),
+    ("# BEGIN IMMEDIATE は connection.py だけが書く\nconn.execute('SELECT 1')\n", False),
+    ("conn.execute('BEGIN'); log('IMMEDIATE')\n", False),                     # 別々の文字列は足さない
+])
+def test_begin_is_detected_in_any_spelling(tmp_path: Path, body: str, rejected: bool) -> None:
+    """「BEGIN IMMEDIATE」は、書き方（小文字・空白・改行・隣り合う文字列）を問わず SQL の文字列として拾う。コメントは拾わない。"""
+    # Arrange
+    (tmp_path / "m.py").write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _begin_offenders(tmp_path) == (["m.py"] if rejected else [])

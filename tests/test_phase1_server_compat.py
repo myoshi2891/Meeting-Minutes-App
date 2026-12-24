@@ -750,6 +750,117 @@ def test_atomic_write_syncs_the_directories_after_the_rename(tmp_path: Path, mon
         assert events == ["replace", "recordings/m-1/mic", "recordings/m-1", "recordings", "."]
 
 
+def _directory_sync(monkeypatch: pytest.MonkeyPatch, code: int | None) -> list[int]:
+    """ディレクトリの同期を code で失敗させる（None なら成功させる）。戻り値は同期したディレクトリの inode（呼ばれた順）。"""
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            if code is not None:
+                raise OSError(code, os.strerror(code))
+            synced.append(st.st_ino)
+        real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", fsync)
+    return synced
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize("target", ["repaired-chunk", "meeting-json"])
+async def test_resend_does_not_succeed_until_the_directories_are_synced(client: httpx.AsyncClient, ctx: AppContext,
+                                                                        monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """rename の後の同期に失敗した書き込みは、ファイルが見えていても電源断で失われうる。やり直しは、ファイルがあることだけで成功を返さず、
+    ディレクトリを同期してから返す（ブラウザは 200 を見て手元の録音を消しうる）。"""
+    # Arrange: 書き戻し（rename まで）の後、ディレクトリの同期だけが失敗する
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    name = "mic/000000.wav" if target == "repaired-chunk" else "meeting.json"
+    path = recording_dir(ctx, "m-1") / name
+    path.unlink()
+
+    async def send() -> httpx.Response:
+        return await _raw_put(client) if target == "repaired-chunk" else await client.post("/v1/meetings", json=MEETING)
+    with monkeypatch.context() as m:
+        _directory_sync(m, errno.EIO)
+        assert (await send()).status_code == 500 and path.exists()
+        # Act / Assert: 同期できない間は、ファイルが見えていても成功を返さない。満杯なら 507
+        assert (await send()).status_code == 500
+    with monkeypatch.context() as m:
+        _directory_sync(m, errno.ENOSPC)
+        full = await send()
+        assert full.status_code == 507 and full.json()["code"] == "INSUFFICIENT_STORAGE"
+    # Act / Assert: 同期できれば成功する。ファイルの親からデータディレクトリまで同期している
+    with monkeypatch.context() as m:
+        synced = _directory_sync(m, None)
+        assert (await send()).status_code == 200
+    assert {path.parent.stat().st_ino, ctx.settings.data_dir.stat().st_ino} <= set(synced)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+async def test_put_of_a_chunk_registered_while_waiting_syncs_before_success(client: httpx.AsyncClient, ctx: AppContext,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き込みロックを待つ間に同じ内容が登録されたときも、ディレクトリを同期できなければ 200 を返さない。"""
+    # Arrange: 待つ間に登録された行。ファイルは見えているが、まだ同期されていない
+    await client.post("/v1/meetings", json=MEETING)
+    wav = build_wav(sine_pcm(1))
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                            duration_ms=1000, sample_count=16000, size_bytes=len(wav),
+                            local_path=path.relative_to(ctx.settings.data_dir).as_posix(), sha256=sha256_hex(wav), created_at=0)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    async with ctx.db.write() as conn:
+        putting = asyncio.create_task(_raw_put(client))
+        await _wait_until(lambda: reads[0] >= 1)
+        repo.upsert_chunk(conn, registered)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(wav)
+        _directory_sync(monkeypatch, errno.EIO)
+    # Act
+    r = await putting
+    # Assert
+    assert r.status_code == 500
+
+
+async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """途中で失敗した削除の後（行は残り、録音の一部が無い）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は
+    送り直さずに登録済みとみなし、手元の録音が消えた後は直せなくなる。"""
+    # Arrange: 2 件のうち 1 件の録音だけが消えた
+    await client.post("/v1/meetings", json=MEETING)
+    for seq in range(2):
+        assert (await _raw_put(client, seq=seq)).status_code == 201
+
+    def half_removed(path: Path) -> None:
+        (path / "mic/000000.wav").unlink()
+        raise PermissionError(13, "in use", str(path))
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", half_removed)
+        assert (await delete_meeting(client, "m-1")).status_code == 500
+
+    async def registered() -> list[tuple[int, bool]]:
+        return [(c["sequenceNo"], c["registered"]) for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]]
+    # Act / Assert: 無い録音だけが registered: false。行（照合キーと sha256）は従来どおり返す
+    assert await registered() == [(0, False), (1, True)]
+    # Act / Assert: 一覧を見て送り直せば直り、確定できる
+    assert (await _raw_put(client, seq=0)).status_code == 200
+    assert await registered() == [(0, True), (1, True)]
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+
+
+async def test_chunk_list_reports_audio_marked_missing_as_unregistered(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """サーバーが欠損・破損と記録した Chunk（save_status が missing）も、ファイルの有無によらず registered: false で返す。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    async with ctx.db.write() as conn:
+        repo.update_chunk(conn, repo.get_chunk_by_key(conn, "m-1", "mic", 0).id, save_status="missing")
+    # Act
+    chunks = (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]
+    # Assert
+    assert [c["registered"] for c in chunks] == [False]
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
 @pytest.mark.parametrize(("code", "raises"), [(errno.EIO, True), (errno.EINVAL, False)], ids=["io-error", "unsupported-filesystem"])
 def test_atomic_write_propagates_directory_sync_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, raises: bool) -> None:

@@ -73,6 +73,21 @@ async def test_out_of_range_telemetry_does_not_reject_the_audio(client: httpx.As
     assert len(rows) == samples and all(abs(row["t"] - now_ms()) < 300_000 for row in rows)
 
 
+@pytest.mark.parametrize("wall_start", [None, "later", True, 2**63], ids=["null", "text", "bool", "out-of-range"])
+async def test_sample_without_a_usable_wall_clock_is_stored_at_the_receipt_time(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                wall_start: object) -> None:
+    """録音の開始時刻が使えなければ、受け取った時刻をそのまま記録する。Chunk の長さを足すと、受け取った時より後（未来）の時刻になる。"""
+    # Arrange
+    await create_meeting(client)
+    # Act
+    r = await put_chunk(client, "m-1", 0, sine_pcm(30), source="mic", meta=_meta(0, "mic", 1.0, wallClockStartEpochMs=wall_start))
+    # Assert: Chunk の登録時刻と同じ値
+    assert r.status_code == 201
+    with ctx.db.read() as conn:
+        sampled_at = conn.execute("SELECT sampled_at_epoch_ms AS t FROM sync_samples WHERE meeting_id = 'm-1'").fetchone()["t"]
+        assert sampled_at == repo.get_chunk_by_key(conn, "m-1", "mic", 0).created_at
+
+
 async def test_valid_wall_clock_is_stored_as_the_end_of_the_chunk(client: httpx.AsyncClient, ctx: AppContext) -> None:
     await create_meeting(client)
     await put_chunk(client, "m-1", 0, sine_pcm(30), source="mic", meta=_meta(0, "mic", 1.0))

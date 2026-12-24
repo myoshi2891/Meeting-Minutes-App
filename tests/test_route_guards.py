@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -46,26 +47,73 @@ async def test_rerun_rejects_a_model_that_is_not_installed(client: httpx.AsyncCl
     assert (await _detail(client))["sttModelUsed"] == "base"
 
 
-async def test_rerun_publishes_the_new_status_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
-                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """STT の再実行は会議を transcribing に戻す。流さないと、開いている画面は最初の vad ジョブが lease されるまで completed のまま。"""
-    # Arrange: 流した時点でコミット済みかを、読み取りの接続（コミットした内容だけが見える）で控える
+def _record_events(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], list[str]]]:
+    """流したイベントと、流した時点でコミット済みのジョブの id（読み取りの接続にはコミットした内容だけが見える）を控える。"""
+    published: list[tuple[dict[str, Any], list[str]]] = []
+
+    def record(meeting_id: str, event: dict[str, Any]) -> None:
+        assert meeting_id == "m-1"
+        with ctx.db.read() as conn:
+            published.append((event, [j.id for j in repo.list_jobs(conn, "m-1")]))
+    monkeypatch.setattr(ctx.events, "publish", record)
+    return published
+
+
+async def test_rerun_publishes_the_replaced_jobs_and_the_new_status_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """STT の再実行はジョブを作り直して会議を transcribing に戻す。前のジョブが無くなったことを流さないと、開いている画面に前の id の行が残り、
+    件数が合わない。1 件ずつの job イベントでは、消えた id を伝えられない。"""
+    # Arrange
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(30))
+    await finalize(client, "m-1", mic=2)
+    await runner.run_until_idle()
+    with ctx.db.read() as conn:
+        before = {j.id for j in repo.list_jobs(conn, "m-1")}
+    published = _record_events(ctx, monkeypatch)
+    # Act
+    r = await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})
+    # Assert: 今のジョブの全件を 1 つのイベントで流し（購読のキューの上限に収まる）、その後に会議の状態を流す
+    assert r.status_code == 202
+    (jobs, committed), (status, _) = published
+    assert jobs["type"] == "jobs" and [j["id"] for j in jobs["jobs"]] == committed
+    assert [(j["job_type"], j["status"]) for j in jobs["jobs"]] == [("vad_chunk", "pending")] * 2
+    assert before.isdisjoint(committed)
+    assert status == {"type": "meeting_status", "status": "transcribing"}
+
+
+async def test_regenerate_publishes_the_queued_summary_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """要約の再生成は、待機に戻したジョブを流す。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま。"""
+    # Arrange
     await create_meeting(client)
     await put_chunk(client, "m-1", 0, sine_pcm(30))
     await finalize(client, "m-1", mic=1)
     await runner.run_until_idle()
-    published: list[tuple[str, object, str]] = []
-
-    def record(meeting_id: str, event: object) -> None:
-        with ctx.db.read() as conn:
-            published.append((meeting_id, event, repo.get_meeting(conn, meeting_id).status))
-    monkeypatch.setattr(ctx.events, "publish", record)
+    published = _record_events(ctx, monkeypatch)
     # Act
-    r = await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})
+    r = await client.post("/v1/meetings/m-1/summary/regenerate")
     # Assert
     assert r.status_code == 202
-    assert published == [("m-1", {"type": "meeting_status", "status": "transcribing"}, "transcribing")]
+    [(event, committed)] = published
+    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
+    assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
 
+
+async def test_manual_transcribe_publishes_the_queued_job_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """無音 Chunk の手動 STT は、作ったジョブを lease を待たずに流す。"""
+    # Arrange
+    await _all_skipped_meeting(client, ctx, runner)
+    published = _record_events(ctx, monkeypatch)
+    # Act
+    r = await client.post("/v1/meetings/m-1/chunks/mic/1/transcribe")
+    # Assert
+    assert r.status_code == 202
+    [(event, committed)] = published
+    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
+    assert (event["job"]["job_type"], event["job"]["status"]) == ("transcribe_chunk", "pending")
 
 
 async def _all_skipped_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
