@@ -7,6 +7,7 @@ import re
 import struct
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -39,8 +40,23 @@ def silence_pcm(seconds: float) -> bytes:
     return b"\x00\x00" * int(seconds * 16000)
 
 
+def _reduced_summary(partials: list[dict[str, Any]]) -> dict[str, Any]:
+    """区間ごとの要約（Reduce の入力）を 1 つにまとめる。根拠はそのまま引き継ぎ、同じ内容の項目は先のものだけを残す。"""
+    def merged(field: str, key: str) -> list[dict[str, Any]]:
+        first: dict[str, dict[str, Any]] = {}
+        for item in (item for p in partials for item in p[field]):
+            first.setdefault(item[key], item)
+        return list(first.values())
+    return {"summary": "テスト会議の要約", "topics": merged("topics", "title"), "decisions": merged("decisions", "text"),
+            "actionItems": merged("actionItems", "task")}
+
+
 def valid_summary_response(req: LLMRequest) -> str:
-    """transcript 中の [seg:xxxxxxxx] を根拠として引用する、検証を通る応答。"""
+    """transcript 中の [seg:xxxxxxxx] を根拠として引用する、検証を通る応答。Reduce の要求には、区間の要約の根拠を引き継いで返す。"""
+    # Reduce の入力は transcript の行ではなく区間の要約の JSON（prompts.reduce_prompt）。[seg:…] を探すと根拠が空になり、全項目が検証で落ちる
+    partials = re.findall(r"^--- 区間 \d+ ---\n(.*)$", req.user, re.MULTILINE)
+    if partials:
+        return json.dumps(_reduced_summary([json.loads(p) for p in partials]), ensure_ascii=False)
     # 段階2（v4.0 §66.2）を通すには、逐語引用とその位置まで揃える必要がある。
     # 本文を伴わないダミー応答にすると検証が素通りし、回帰テストの意味がなくなる
     hits = re.findall(r"\[seg:([0-9a-f]{8,12})\]\s*(.*)", req.user)

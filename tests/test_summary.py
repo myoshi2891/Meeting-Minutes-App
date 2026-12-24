@@ -1025,6 +1025,32 @@ def test_english_time_must_match_the_quote() -> None:
     assert reasons_for("Friday 17:00", "Suzuki submits Friday 9:00 and reviews Monday 17:00") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 曜日・時刻が同じでも、月名の日付・序数の日・月が違えば通さない
+    ("Friday, November 20", "Suzuki will submit it by Friday, November 27", False),
+    ("Monday, Nov 2", "Suzuki will submit it by Monday, Nov 20", False),
+    ("November 20 5pm", "Suzuki will submit it on November 21 at 5pm", False),
+    ("Friday, 20 November", "Suzuki will submit it by Friday, 27 November", False),
+    ("Friday the 20th", "Suzuki will submit it on Friday the 27th", False),
+    ("Friday in November", "Suzuki will submit it on a Friday in December", False),
+    ("Friday, November 20, 2026", "Suzuki will submit it by Friday, November 20, 2027", False),
+    ("来週金曜(20日)", "鈴木さんが来週金曜（27日）までに提出", False),
+    # 別の句の曜日と日付を寄せ集めない
+    ("Friday, November 20", "Suzuki reviews it Friday, November 27 and submits it Monday, November 20", False),
+    # 同じ日付なら、区切り・月名の略記・序数・「at」の違いを問わない
+    ("Friday, November 20", "Suzuki will submit it by Friday, November 20.", True),
+    ("Friday, November 20", "Suzuki will submit it by Friday, November 20th", True),
+    ("Friday, Nov. 20", "Suzuki will submit it by friday november 20, 2026", True),
+    ("November 20, 5pm", "Suzuki will submit it on November 20 at 5pm", True),
+    ("Friday, 20 November 2026", "Suzuki will submit it by Friday, 20 November 2026", True),
+    ("Friday the 20th", "Suzuki will submit it on Friday the 20th", True),
+    ("来週金曜(20日)", "鈴木さんが来週金曜（20日）までに提出", True),
+])
+def test_shared_weekday_does_not_hide_a_different_calendar_date(deadline: str, quote: str, supported: bool) -> None:
+    """期限の表現として切り出せない日付（月名・序数・曜日の後の日）が残る deadline は、その日付も quote に求める（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_english_deadline_hints_need_word_boundaries_in_the_quote() -> None:
     """英語の期限の表現は、quote の中で語として現れるときだけ数える。正規化で空白が落ちて別の語にまたがった並びは数えない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:
@@ -1124,3 +1150,16 @@ async def test_synthesize_map_reduce_for_long_transcript() -> None:
     assert 1 < r.map_windows < 10
     assert len(fake.requests) == r.map_windows + 1                        # Map × n + Reduce
     assert "区間 1" in fake.requests[-1].user
+
+
+async def test_reduce_response_of_the_helper_keeps_evidence_and_passes_validation() -> None:
+    """長い会議のテストが使う Reduce の応答は、区間の要約の根拠を引き継いで検証を通る。空の根拠だと全項目が落ち、長い会議の検証が素通りする。"""
+    # Arrange: 本番と同じ行形式で、複数の窓に分かれる長さにする
+    segs = {f"{i:08x}-1111-4000-8000-000000000001": f"議題{i}は" + "長い発言" * 40 for i in range(30)}
+    text = format_for_llm([TranscriptLine(sid, "mic", i * 1000, i * 1000 + 500, body) for i, (sid, body) in enumerate(segs.items())], [])
+    # Act
+    r = await synthesize(FakeSummaryProvider([valid_summary_response] * 40), "fake", "ja", text, model_ctx_tokens=4096, fill_ratio=0.6)
+    accepted, rejected, unresolved = validate(r.draft, SegmentIndex(segs))
+    # Assert: 決定事項と ActionItem は区間ごとに 1 件。同じ題の話題は 1 件に統合する
+    assert r.map_windows > 1 and rejected == [] and unresolved == []
+    assert len(accepted.decisions) == len(accepted.actionItems) == r.map_windows and len(accepted.topics) == 1

@@ -22,6 +22,7 @@ from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, ReadSlotBusyError, decide, InvalidAudioError, ModelMissingError, normalize_exception
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import resume_finalized, sweep_once
+from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.stt.provider import STTRequest, STTSegment
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
@@ -177,6 +178,70 @@ async def test_allowed_types_excludes_summary_while_stt_running(ctx: AppContext)
         conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) VALUES ('m','t','transcribing',0,16000,1,?,?)", (t, t))
         conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,priority,created_at,updated_at) VALUES ('j','m','transcribe_chunk','processing',100,?,?)", (t, t))
     assert "synthesize_minutes" not in runner.allowed_types()
+
+
+@pytest.mark.parametrize("status", ["leased", "processing"])
+async def test_allowed_types_excludes_stt_while_summary_running(ctx: AppContext, status: str) -> None:
+    """重ねない設定では、要約の実行中に STT も始めない。片方向だけだと、要約の途中で始まった STT が同じ GPU に載る。"""
+    # Arrange
+    runner = JobRunner(ctx, {})
+    ctx.models.allow_concurrent_stt_and_llm = False
+    assert "transcribe_chunk" in runner.allowed_types()
+    # Act
+    async with ctx.db.write() as conn:
+        t = now_ms()
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) VALUES ('m','t','summarizing',0,16000,1,?,?)", (t, t))
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,priority,created_at,updated_at) VALUES ('j','m','synthesize_minutes',?,300,?,?)", (status, t, t))
+    # Assert: 録音中の会議の vad と、GPU を使わない merge は止めない。重ねてよい設定なら従来どおり
+    types = runner.allowed_types()
+    assert "transcribe_chunk" not in types and {"vad_chunk", "merge_transcript"} <= set(types)
+    ctx.models.allow_concurrent_stt_and_llm = True
+    assert "transcribe_chunk" in runner.allowed_types()
+
+
+@pytest.mark.parametrize("with_model", [True, False], ids=["server-vad", "browser-vad"])
+async def test_vad_publishes_the_transcribe_job_it_creates(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                           with_model: bool) -> None:
+    """VAD が作った transcribe ジョブは、コミットの後に pending で流す。流さないと、lease されるまで画面のジョブ一覧に出ない。"""
+    # Arrange: vad ジョブだけを実行する。流した時点の行は、コミットした内容だけが見える読み取りの接続で読む
+    await _seed(client, 1)
+    if not with_model:
+        ctx.vad = None
+    runner = JobRunner(ctx, handlers.HANDLERS)
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["vad_chunk"])
+    pending: list[str] = []
+
+    def record(_meeting_id: str, event: dict[str, Any]) -> None:
+        if event["type"] == "job" and event["job"]["job_type"] == "transcribe_chunk" and event["job"]["status"] == "pending":
+            with ctx.db.read() as conn:
+                assert repo.get_job(conn, event["job"]["id"]) is not None
+            pending.append(event["job"]["id"])
+    monkeypatch.setattr(ctx.events, "publish", record)
+    # Act
+    assert await runner.run_once()
+    # Assert
+    with ctx.db.read() as conn:
+        created = [j.id for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"]
+    assert len(created) == 1 and pending == created
+
+
+async def test_schema_failure_is_regenerated_only_once(client: httpx.AsyncClient, ctx: AppContext, llm_provider: FakeSummaryProvider) -> None:
+    """スキーマ不一致の再生成は 1 回だけ（基本設計 §9.4）。要約の合成が作り直した後に、ジョブの再試行がもう一度 2 回生成しない。"""
+    # Arrange
+    await _seed(client, 1)
+    llm_provider._responses = ["{broken"] * 10
+    runner = JobRunner(ctx, handlers.HANDLERS)
+    # Act: backoff を待たずに再実行の機会も与える
+    for _ in range(3):
+        await runner.run_until_idle()
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    # Assert
+    assert len(llm_provider.requests) == 2
+    with ctx.db.read() as conn:
+        job = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == "synthesize_minutes"][0]
+        assert (job.status, job.error_class) == ("failed", "SCHEMA_VALIDATION")
+        assert repo.get_meeting(conn, "m-1").status == "failed"
 
 
 async def test_runner_loop_survives_failed_iteration(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:

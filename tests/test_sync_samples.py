@@ -5,13 +5,15 @@ import base64
 import json
 
 import httpx
+import pytest
 
 from minutes_local.db import repo
+from minutes_local.db.connection import now_ms
 from minutes_local.jobs.context import AppContext
 from tests.conftest import create_meeting, put_chunk, sine_pcm
 
 
-def _meta(seq: int, source: str, drift: float | None) -> str:
+def _meta(seq: int, source: str, drift: float | None, **overrides: object) -> str:
     m: dict[str, object] = {
         "meetingId": "m-1", "source": source, "sequenceNo": seq, "sampleCount": 480000,
         "startOffsetMs": seq * 30000, "endOffsetMs": (seq + 1) * 30000, "durationMs": 30000,
@@ -19,6 +21,7 @@ def _meta(seq: int, source: str, drift: float | None) -> str:
     }
     if drift is not None:
         m["frameClockDriftMs"] = drift
+    m.update(overrides)
     return base64.urlsafe_b64encode(json.dumps(m).encode()).decode().rstrip("=")
 
 
@@ -48,6 +51,33 @@ async def test_missing_drift_field_is_ignored_not_rejected(client: httpx.AsyncCl
     with ctx.db.read() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM sync_samples WHERE meeting_id='m-1'").fetchone()["n"] == 0
         assert repo.sync_drift_percentiles(conn, "m-1") is None
+
+
+@pytest.mark.parametrize(("overrides", "samples"), [
+    ({"wallClockStartEpochMs": 2**63}, 1),
+    ({"wallClockStartEpochMs": 2**63 - 1}, 1),            # 値は収まるが、Chunk の長さを足すと超える
+    ({"wallClockStartEpochMs": -(2**64)}, 1),
+    ({"frameClockDriftMs": 10**400}, 0),                  # float にできない整数
+])
+async def test_out_of_range_telemetry_does_not_reject_the_audio(client: httpx.AsyncClient, ctx: AppContext,
+                                                                overrides: dict[str, object], samples: int) -> None:
+    """計測値が SQLite の INTEGER・float に収まらなくても、録音の保存は止めない（500 で巻き戻すと、同じ Chunk を送り直しても通らない）。"""
+    # Arrange
+    await create_meeting(client)
+    # Act
+    r = await put_chunk(client, "m-1", 0, sine_pcm(30), source="mic", meta=_meta(0, "mic", 1.0, **overrides))
+    # Assert: 時刻が使えなければ、時刻が無いときと同じく受け取った時刻で記録する
+    assert r.status_code == 201
+    with ctx.db.read() as conn:
+        rows = conn.execute("SELECT sampled_at_epoch_ms AS t FROM sync_samples WHERE meeting_id = 'm-1'").fetchall()
+    assert len(rows) == samples and all(abs(row["t"] - now_ms()) < 300_000 for row in rows)
+
+
+async def test_valid_wall_clock_is_stored_as_the_end_of_the_chunk(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30), source="mic", meta=_meta(0, "mic", 1.0))
+    with ctx.db.read() as conn:
+        assert conn.execute("SELECT sampled_at_epoch_ms AS t FROM sync_samples").fetchone()["t"] == 1_700_000_030_000
 
 
 async def test_mic_only_meeting_has_no_drift(client: httpx.AsyncClient, ctx: AppContext) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -104,23 +105,26 @@ def _imported_modules(path: Path) -> set[str]:
     return names
 
 
-def _non_import_bindings(tree: ast.AST) -> set[str]:
-    """import 以外で束縛される名前（代入・for・with・内包表記・:=・del・引数・def・class・except ... as・match の捕捉）。"""
-    names: set[str] = set()
+def _binding_nodes(tree: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    """import 以外の束縛（代入・for・with・内包表記・:=・del・引数・def・class・except ... as・match の捕捉）の名前とノード。"""
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            names.add(node.id)
+            yield node.id, node
         elif isinstance(node, ast.arg):
-            names.add(node.arg)
+            yield node.arg, node
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
+            yield node.name, node
         elif isinstance(node, ast.ExceptHandler) and node.name is not None:
-            names.add(node.name)
+            yield node.name, node
         elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
-            names.add(node.name)
+            yield node.name, node
         elif isinstance(node, ast.MatchMapping) and node.rest is not None:
-            names.add(node.rest)
-    return names
+            yield node.rest, node
+
+
+def _non_import_bindings(tree: ast.AST) -> set[str]:
+    """import 以外で束縛される名前（_binding_nodes）。"""
+    return {name for name, _ in _binding_nodes(tree)}
 
 
 def _network_calls(path: Path) -> set[str]:
@@ -207,16 +211,13 @@ def _subprocess_offenders(rel: str, path: Path) -> list[str]:
     uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == "subprocess"]
     found.extend(f"subprocess (line {n.lineno})" for n in uses if id(n) not in accepted)
     if uses:
-        # argv[0] に出る変数は、決めた式の代入だけ（for・引数・with などの束縛も違反）。import で束縛した名前（「import x as icacls」
+        # argv[0] に出る変数は、決めた式の代入だけ（for・引数・with・match の捕捉・except ... as・def などの束縛も違反。_binding_nodes）。import で束縛した名前（「import x as icacls」
         # 「from x import curl as smi」）と、束縛する名前を読めない「from x import *」も違反（決めた式の代入があっても、どちらが効くかを読まない）
         bound = {id(n.targets[0]) for n in nodes if isinstance(n, ast.Assign) and len(n.targets) == 1
                  and isinstance(n.targets[0], ast.Name) and SUBPROCESS_BINDINGS.get(n.targets[0].id) == ast.unparse(n.value)}
+        found.extend(f"{name} (line {n.lineno})" for name, n in _binding_nodes(tree) if name in SUBPROCESS_BINDINGS and id(n) not in bound)
         for n in nodes:
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in SUBPROCESS_BINDINGS and id(n) not in bound:
-                found.append(f"{n.id} (line {n.lineno})")
-            elif isinstance(n, ast.arg) and n.arg in SUBPROCESS_BINDINGS:
-                found.append(f"{n.arg} (line {n.lineno})")
-            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
                 for a in n.names:
                     name = a.asname or a.name.split(".")[0]
                     if a.name == "*":
@@ -466,6 +467,27 @@ def test_subprocess_rejects_imported_executable_alias(tmp_path: Path) -> None:
     # Act / Assert
     assert _network_offenders("hw/detect.py", src) == ["hw/detect.py: import smi (line 3)"]
     assert _network_offenders("hw/detect.py", both) == ["hw/detect.py: import smi (line 4)"]
+
+
+@pytest.mark.parametrize("binding", [
+    "match value:\n    case smi:\n        pass\n",                     # match の捕捉
+    "match value:\n    case str() as smi:\n        pass\n",
+    "match value:\n    case [*smi]:\n        pass\n",
+    "match value:\n    case {**smi}:\n        pass\n",
+    "try:\n    pass\nexcept ValueError as smi:\n    pass\n",
+    "def smi():\n    pass\n",
+    "async def smi():\n    pass\n",
+    "class smi:\n    pass\n",
+])
+def test_subprocess_rejects_executable_bound_by_other_statements(tmp_path: Path, binding: str) -> None:
+    """argv[0] の変数は、代入・引数・import 以外の束縛（match の捕捉・except ... as・def・class）でも別の実行ファイルに変わる。"""
+    # Arrange
+    src = tmp_path / "gpu.py"
+    src.write_text(_GPU_PREFIX + "smi = shutil.which('nvidia-smi')\n" + binding + "subprocess.run([smi], timeout=5)\n", encoding="utf-8")
+    # Act
+    offenders = _network_offenders("hw/detect.py", src)
+    # Assert: 決めた式の代入（3 行目）は違反にしない
+    assert len(offenders) == 1 and offenders[0].startswith("hw/detect.py: smi (line ") and "line 3" not in offenders[0]
 
 
 _GPU_PREFIX = "import shutil\nimport subprocess\n"

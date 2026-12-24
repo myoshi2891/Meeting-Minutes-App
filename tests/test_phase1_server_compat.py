@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -115,6 +115,27 @@ async def test_api_schema_and_docs_are_not_served(ctx: AppContext) -> None:
         codes = {path: (await c.get(path)).status_code for path in ("/openapi.json", "/docs", "/redoc")}
     # Assert
     assert codes == {"/openapi.json": 404, "/docs": 404, "/redoc": 404}
+
+
+async def test_health_reports_the_current_free_disk_space(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """空き容量は要求のたびに読む（Phase 1 の実装と同じ）。起動時の値のままだと、長い録音の間に減っても画面に出ない。"""
+    # Arrange
+    usage, asked = shutil.disk_usage(ctx.settings.data_dir), []
+
+    def current(path: object) -> object:
+        asked.append(path)
+        return usage._replace(free=123)
+
+    def unreadable(_path: object) -> object:
+        raise FileNotFoundError("unmounted")
+    # Act
+    monkeypatch.setattr(shutil, "disk_usage", current)
+    now = await client.get("/v1/health")
+    monkeypatch.setattr(shutil, "disk_usage", unreadable)
+    failed = await client.get("/v1/health")
+    # Assert: 読めなければ、起動時の検出と同じ 0 にする（ヘルスを 500 にしない）
+    assert now.json()["capabilities"]["freeDiskBytes"] == 123 and asked == [ctx.settings.data_dir]
+    assert failed.status_code == 200 and failed.json()["capabilities"]["freeDiskBytes"] == 0
 
 
 async def test_unhandled_exception_becomes_internal_error_body(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,6 +355,31 @@ async def test_resend_does_not_recreate_files_of_meeting_deleted_during_check(cl
     assert not rec.exists()
 
 
+async def test_put_does_not_store_audio_in_a_meeting_recreated_while_the_body_arrives(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文を受け取る間に削除・作り直された会議に、前の録音を登録しない。登録すると、作り直した会議の本来の音声が 409 で断られる。"""
+    # Arrange: 会議の作成時刻は必ず進める（同じミリ秒に作り直した形にしない）
+    from minutes_local.api import routes_phase1
+    ticks = itertools.count(1_000)
+    monkeypatch.setattr(routes_phase1, "now_ms", lambda: next(ticks))
+    await client.post("/v1/meetings", json=MEETING)
+    old = build_wav(sine_pcm(1, freq=880.0))
+
+    async def body() -> AsyncIterator[bytes]:
+        yield old[:100]
+        assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+        assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
+        yield old[100:]
+    # Act
+    r = await client.put("/v1/meetings/m-1/chunks/mic/0", content=body(),
+                         headers={"Content-Type": "audio/wav", "X-Chunk-SHA256": sha256_hex(old), "X-Chunk-Meta": _b64(_meta())})
+    # Assert
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+    with ctx.db.read() as conn:
+        assert repo.list_chunks(conn, "m-1") == []
+    assert (await _raw_put(client)).status_code == 201
+
+
 # ---- finalize ----
 
 async def test_finalize_returns_404_when_meeting_is_deleted_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
@@ -389,6 +435,41 @@ async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(c
         recreated = repo.get_meeting(conn, "m-1")
         assert recreated.status == "recording" and recreated.ended_at is None and repo.list_jobs(conn, "m-1") == []
     assert (await _raw_put(client, seq=1)).status_code == 201
+
+
+async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける。行の比較だけでは、欠けた録音を確定する。"""
+    # Arrange: 照合を終えたところで止める
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    loop, checked, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    real_check = pipeline.chunk_file_intact
+
+    def paused_check(data_dir: Path, chunk: AudioChunk) -> bool:
+        intact = real_check(data_dir, chunk)
+        loop.call_soon_threadsafe(checked.set)
+        resume.wait(timeout=5)
+        return intact
+
+    def half_removed(path: Path) -> None:
+        (path / "mic/000000.wav").unlink()
+        raise PermissionError(13, "in use", str(path))
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "chunk_file_intact", paused_check)
+        m.setattr(shutil, "rmtree", half_removed)
+        finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        # Act: 照合の後・確定の前に、削除が録音を 1 つ消してから失敗する
+        assert (await client.delete("/v1/meetings/m-1")).status_code == 500
+        resume.set()
+        r = await finalizing
+    # Assert: 確定しない。ブラウザの再送で直り、確定できる
+    assert r.status_code == 409 and r.json()["code"] == "CONFLICT_CHUNKS_MISSING"
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == "recording" and repo.list_jobs(conn, "m-1") == []
+    assert (await _raw_put(client)).status_code == 200
+    assert (await finalize(client, "m-1", mic=1)).status_code == 200
 
 
 @pytest.mark.parametrize(("replaced", "status", "code"), [

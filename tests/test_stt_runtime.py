@@ -22,6 +22,7 @@ from minutes_local.jobs.handlers import HANDLERS
 from minutes_local.jobs.retry import ModelMissingError, OOMError, ProviderUnreachableError, is_oom_message
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
 from minutes_local.jobs.selection import refresh_llm, refresh_stt, select_models
+from minutes_local.llm.caveats import caveats_for
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest
@@ -31,6 +32,7 @@ from minutes_local.stt.fake_provider import probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
 from minutes_local.stt.provider import STTRequest, STTResult
 from minutes_local.vad import silero_provider
+from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
 GIB = 1024 ** 3
@@ -105,6 +107,35 @@ async def test_concurrency_follows_the_selected_llm(ctx: AppContext, llm_provide
     # Assert
     assert ctx.models.stt is not None and ctx.models.stt.name == "medium" and ctx.models.llm == llm
     assert (at_startup, after_stt, ctx.models.allow_concurrent_stt_and_llm) == (allowed, allowed, allowed)
+
+
+@pytest.mark.parametrize("forced", models_dir.WHISPER_MODELS)
+def test_forced_stt_outside_the_tier_keeps_a_memory_estimate(forced: str) -> None:
+    """区分の候補に無いモデルを指定しても、目安を 0 にしない。0 だと、大きい STT を「場所を取らない」とみなして LLM と重ねる。"""
+    for tier in ("gpu_large", "gpu_medium", "gpu_small", "cpu_only"):
+        chosen = tiers.select_stt(tier, {forced}, 0, forced, "cuda")
+        assert chosen is not None and chosen.name == forced and chosen.estimated_memory_bytes > 0
+
+
+def test_forced_large_stt_is_not_overlapped_beyond_the_vram_budget() -> None:
+    # Arrange: 7 GiB（gpu_medium）に large-v3（3 GiB）を指定すると、8B 級（5 GiB）は載らない
+    hw = _cuda(7)
+    stt = tiers.select_stt("gpu_medium", {"large-v3"}, None, "large-v3", "cuda")
+    # Act / Assert: 8 GiB なら載る
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", hw, stt, 5 * GIB) is False
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", _cuda(8), stt, 5 * GIB) is True
+
+
+@pytest.mark.parametrize(("llm", "small", "medium"), [
+    ("qwen2.5:3b", True, False), ("qwen2.5:1.5b-instruct-q4_K_M", True, False),
+    ("llama3.1:8b-instruct-q4_0", False, True), ("hf.co/x/Qwen2.5-7B-Instruct-GGUF:Q4_K_M", False, True),
+    ("llama2:13b", False, False), ("gemma2:27b", False, False), ("model:11.5b", False, False),   # 「13b」の中の「3b」、「27b」の中の「7b」
+    ("phi3:3.8b", False, False), ("mixtral:8x7b", False, False), ("qwen3:30b-a3b", False, False),
+])
+def test_llm_caveats_match_the_size_as_a_whole_token(llm: str, small: bool, medium: bool) -> None:
+    """注意書きも、モデル名の大きさの表記の全体で選ぶ（選定の llm_size_b と同じ）。"""
+    text = "\n".join(caveats_for(None, llm))
+    assert ("除外率が高く" in text, "区間をまたぐ" in text) == (small, medium)
 
 
 # ---- Silero VAD の集計（基本設計 §13.1） ----
@@ -277,6 +308,36 @@ async def test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once(client
     await r2._on_failure(j2, OOMError("out of memory"), 0)            # small で走っていた。base の失敗ではない
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").stt_model_used == "base"  # tiny まで 2 段落とさない
+
+
+async def test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """手動 STT のジョブは作った時点でモデルが決まっていない（model_name が NULL）。それでも、落とすのはモデル 1 つにつき 1 段。"""
+    # Arrange: 無音とみなされた 2 つの Chunk の手動 STT を、同じモデルで並行して走らせる
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(30))
+    await finalize(client, "m-1", mic=2)
+    await JobRunner(ctx, HANDLERS).run_until_idle()
+    for seq in range(2):
+        assert (await client.post(f"/v1/meetings/m-1/chunks/mic/{seq}/transcribe")).status_code == 202
+    used: list[str] = []
+    both = asyncio.Event()
+
+    async def out_of_memory(req: STTRequest, timeout_s: float) -> STTResult:
+        used.append(req.model_name)
+        if len(used) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=5)
+        raise OOMError("out of memory")
+    monkeypatch.setattr(ctx.stt, "transcribe", out_of_memory)
+    # Act
+    await asyncio.gather(*(JobRunner(ctx, HANDLERS, i).run_once() for i in range(2)))
+    # Assert: small → base（tiny まで落とさない）
+    assert used == ["small", "small"]
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
 
 
 async def test_downgrade_skips_models_that_are_not_installed(client: httpx.AsyncClient, ctx: AppContext) -> None:

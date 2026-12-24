@@ -1,13 +1,19 @@
 # tests/test_overlap_and_merge.py
 from __future__ import annotations
 
+import httpx
+import pytest
+
 from minutes_local.config import Thresholds
+from minutes_local.db import repo
 from minutes_local.db.models import Segment
+from minutes_local.jobs.context import AppContext
 from minutes_local.merge.dedupe import Candidate, decide_pair, similarity
-from minutes_local.merge.merger import resolve_source
+from minutes_local.merge.merger import resolve_source, run_merge
 from minutes_local.merge.normalize import normalize, normalize_words
 from minutes_local.stt.overlap import build_input, to_absolute
 from minutes_local.stt.provider import STTSegment
+from tests.conftest import create_meeting, put_chunk, sine_pcm
 
 
 def test_build_input_prepends_tail_and_reports_prefix() -> None:
@@ -133,3 +139,22 @@ def test_english_overlap_is_deduplicated_by_words() -> None:
     # Act / Assert
     assert resolve_source(same, th) == {"a": "kept", "b": "dup_of:a"}
     assert resolve_source(different, th) == {"a": "kept", "b": "kept"}
+
+
+@pytest.mark.parametrize(("later_confidence", "kept"), [(0.5, "from-chunk-0"), (0.9, "from-chunk-1")])
+async def test_equal_confidence_keeps_the_preceding_chunk_even_if_it_starts_later(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  later_confidence: float, kept: str) -> None:
+    """同点なら先行 Chunk を残す（基本設計 §11.3）。境界の時刻は揺れるので、後の Chunk の行が先に始まることがある。開始時刻の順では決めない。"""
+    # Arrange: 後の Chunk（連番 1）の行の方が 200ms 早く始まる
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        first, second = repo.list_chunks(conn, "m-1")
+        for chunk, sid, start, conf in ((first, "from-chunk-0", 27200, 0.5), (second, "from-chunk-1", 27000, later_confidence)):
+            conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
+                         "VALUES (?,'m-1',?,'mic',0,?,?,'来週までに対応します',?,0)", (sid, chunk.id, start, start + 3000, conf))
+        # Act
+        run_merge(conn, "m-1", ctx.settings.thresholds)
+        # Assert: 確信度が違えば、従来どおり高い方
+        assert [s.id for s in repo.list_segments(conn, "m-1", merged_version=1)] == [kept]
