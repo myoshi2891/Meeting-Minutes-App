@@ -5,7 +5,7 @@
 **対となる文書:** Phase 2 詳細設計書 ── サーバー側（`docs/design-local-phase2-server.md`）。API 契約はそちらの §21 と 1 対 1。
 **配置:** `docs/design-local-phase2-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** ブラウザ標準 API（`MediaStream` / `AudioContext` / `AudioWorklet` / `IndexedDB` / `fetch` / `EventSource`）と TypeScript のみ。UI フレームワークは本書で選定せず、状態モデル（§11）をフレームワーク非依存の reducer として定義する。
-**検証状態:** 本書の全 `typescript` コードブロック（18 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 31 ファイル 557 件が全件通過することを確認している（2026-11-13）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
+**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 699 件が全件通過することを確認している（2026-12-25）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
 
 ---
 
@@ -42,7 +42,7 @@ Phase 2 のブラウザ側の責務は次の 3 つである。
 
 ## 1.2 検証状態
 
-本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-11-13 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 31 ファイル 557 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
+本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-25 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 699 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
 
 Phase 1 のファイルを全文で載せているブロック（`recording-controller.ts`・`finalizer.ts`・`types/recording.ts`）は、**Phase 1 の現行ソースに Phase 2 の差分を当てたもの**である。Phase 1 側を直したら、同じ修正を本書のブロックにも当てて上の検証をやり直す（CLAUDE.md ルール 3）。
 
@@ -530,6 +530,8 @@ export interface ModelsResponse {
 
 export type MeetingEvent =
   | { readonly type: "job"; readonly job: JobSummary }
+  /** 会議の今のジョブの全件。手元のジョブをこの一覧で置き換える（一覧に無い id は、STT の再実行などで作り直されて消えた） */
+  | { readonly type: "jobs"; readonly jobs: ReadonlyArray<JobSummary> }
   | { readonly type: "meeting_status"; readonly status: MeetingStatusV2 }
   | { readonly type: "transcript_version"; readonly transcriptVersion: number }
   | { readonly type: "summary_version"; readonly version: number }
@@ -552,6 +554,8 @@ export function isMeetingEvent(value: unknown): value is MeetingEvent {
   switch (v.type) {
     case "job":
       return typeof v.job === "object" && v.job !== null && typeof (v.job as { jobId?: unknown }).jobId === "string";
+    case "jobs":
+      return Array.isArray(v.jobs) && v.jobs.every(isJobSummary);
     case "meeting_status":
       return typeof v.status === "string" && MEETING_STATUSES.includes(v.status);
     case "transcript_version":
@@ -718,7 +722,7 @@ export function jobFromServerRow(row: Record<string, unknown>): JobSummary | nul
 }
 ```
 
-サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
+サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し（全件を流す `jobs` イベントの各行も同じ形。サーバー §21.4 `jobs_event`）、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
 
 ---
 
@@ -1826,7 +1830,7 @@ SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエスト�
 ```typescript
 // src/api/events.ts
 import { assertLocalHost } from "./local-saver";
-import { isMeetingEvent, jobFromServerRow, type JobListResponse, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
+import { isMeetingEvent, jobFromServerRow, type JobListResponse, type JobSummary, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
 
 /** EventSource のうち使う面だけ。テストで Fake に差し替える。 */
 export interface EventSourceLike {
@@ -1851,7 +1855,7 @@ export interface EventsClientDeps {
   readonly onError: (error: Error) => void;
 }
 
-const EVENT_TYPES = ["job", "meeting_status", "transcript_version", "summary_version", "progress"] as const;
+const EVENT_TYPES = ["job", "jobs", "meeting_status", "transcript_version", "summary_version", "progress"] as const;
 
 export class MeetingEventsClient {
   private source: EventSourceLike | null = null;
@@ -1941,7 +1945,8 @@ export class MeetingEventsClient {
       }
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
-      for (const job of list.jobs) this.deps.onEvent({ type: "job", job });
+      // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
+      this.deps.onEvent({ type: "jobs", jobs: list.jobs });
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
@@ -1987,13 +1992,23 @@ export class MeetingEventsClient {
   }
 }
 
-/** サーバーの job イベントは snake_case 行なので camelCase に変換する（§3）。 */
+/** サーバーの job・jobs イベントは snake_case 行なので camelCase に変換する（§3）。 */
 export function normalizeEvent(value: unknown): MeetingEvent | null {
   if (typeof value !== "object" || value === null) return null;
   const v = value as Record<string, unknown>;
   if (v.type === "job" && typeof v.job === "object" && v.job !== null) {
     const job = jobFromServerRow(v.job as Record<string, unknown>);
     return job === null ? null : { type: "job", job };
+  }
+  if (v.type === "jobs" && Array.isArray(v.jobs)) {
+    // 一覧に無い id は「消えた」と読まれる。読めない行だけを除いて通すと、実在するジョブを画面から消すので、全体を捨てる
+    const jobs: JobSummary[] = [];
+    for (const row of v.jobs as unknown[]) {
+      const job = typeof row === "object" && row !== null ? jobFromServerRow(row as Record<string, unknown>) : null;
+      if (job === null) return null;
+      jobs.push(job);
+    }
+    return { type: "jobs", jobs };
   }
   return isMeetingEvent(value) ? value : null;
 }
@@ -2346,7 +2361,7 @@ function enc(s: string): string {
 
 基本設計 §19。debounce 1〜2 秒で `PUT /notes`、同時に IndexedDB `settings` ストアへ一時保存し、サーバー未起動時の編集を失わない。`409` は上書きせず差分 UI に委ねる。IndexedDB への書き込み（編集の下書き・保存後の控え）は発行順に 1 本ずつ流す。`DraftStore` は完了順を保証しないので、並行に書くと、後から終わった保存後の控え（古い内容）がその間の編集の下書きを上書きし、作り直したインスタンスの `load()` が編集を黙って失う。
 
-エディタは、渡された内容（`state.json`）のオブジェクトをその場で書き換えることがある。`NotesStore` は受け付けた内容の控え（`accepted`）を別に持ち、下書き・`PUT`・保存後の控え・`dispose()` の戻り値はどれもそこから作る。エディタへ渡したオブジェクトから作ると、まだ返していない（取り消すかもしれない）編集が、鎖に並んだ下書きや、`IdbDraftStore` が読んで判定してから書くまでの下書きに入り、IndexedDB かサーバーに残る。
+エディタは、渡された内容（`state.json`）のオブジェクトをその場で書き換えることがある。`NotesStore` は受け付けた内容の控え（`accepted`）を別に持ち、下書き・`PUT`・保存後の控え・`dispose()` の戻り値はどれもそこから作る。退避分を取り込んだ後に項目を消してよいか（取り込んだ内容がまだ今の内容か）も、表示中の `state.json` ではなくそこと比べる。エディタへ渡したオブジェクトから作ると、まだ返していない（取り消すかもしれない）編集が、鎖に並んだ下書きや、`IdbDraftStore` が読んで判定してから書くまでの下書きに入り、IndexedDB かサーバーに残る。
 
 保存に付ける `revision` は、ノートがまだ無いときもサーバーの `GET` の値を使う。ふつうは 0 だが、同じ ID の会議を前に削除していれば 0 ではない（サーバー §21.3）。「`revision` が 0 より大きければノートがある」とは限らないが、`NotesStore` が `revision > 0` を見る箇所はどれも、空にした編集を未送信と扱う側（置き換える前に確かめる側）に倒れるので、ノートが無くても失うものは無い。
 
@@ -2701,7 +2716,7 @@ export class NotesStore {
   private shownContent: string | undefined;
   /**
    * 受け付けた最新の内容の控え。state.json と同じ内容の別のオブジェクトで、エディタにも UI にも渡さない（shownContent と同じところで置き換える）。
-   * 下書き・控え・PUT・dispose() の戻り値の内容は、state.json ではなくここから取る。state.json から取ると、エディタがその場で書き換えて
+   * 下書き・控え・PUT・dispose() の戻り値の内容は、state.json ではなくここから取る（取り込んだ下書きがまだ今の内容かも、ここと比べる。holdsImported）。state.json から取ると、エディタがその場で書き換えて
    * まだ返していない（取り消すかもしれない）内容が、鎖に並んだ下書き・書き込み中の下書き・送信に入り、IndexedDB かサーバーに残る。
    * この値は書き換えずに置き換えるだけなので、書き込みごとに写し取る必要はない
    */
@@ -3266,12 +3281,14 @@ export class NotesStore {
   }
 
   /**
-   * 取り込んだ下書きの内容と要約の版が、まだ今の状態か（importHeldDraft が項目を消す前に確かめる）。
+   * 取り込んだ下書きの内容と要約の版が、まだ受け付けた最新のものか（importHeldDraft が項目を消す前に確かめる）。
+   * 内容は state.json ではなく accepted と比べる。下書きに書いたのは accepted で、state.json はエディタがその場で書き換えうる
+   * （後の編集を受け付けた後に、表示だけが取り込んだ内容と同じ形になることも、取り込んだ内容の表示だけが変わることもある）。
    * 作り直しが始まった・後の編集の書き込みが失敗したときも false（取り込んだ内容が IndexedDB の最新の下書きだと言えない）
    */
   private holdsImported(draft: Draft): boolean {
     if (this.disposed || this.unwrittenDraft !== null) return false;
-    return sameContent(this.state.json, draft.json) && this.state.lastAppliedSummaryVersion === draft.lastAppliedSummaryVersion;
+    return sameContent(this.accepted, draft.json) && this.state.lastAppliedSummaryVersion === draft.lastAppliedSummaryVersion;
   }
 
   /**
@@ -3963,11 +3980,8 @@ export function reduce(state: UiState, action: UiAction): UiState {
       // applyEvent の job と同じ updatedAt 比較をかける。無条件に上書きすると、
       // SSE で先に届いた新しい状態を、後から解決した一覧取得の古い行が巻き戻す。
       const jobs = new Map(state.jobs);
-      for (const j of action.jobs) {
-        const current = jobs.get(j.jobId);
-        if (current !== undefined && current.updatedAt > j.updatedAt) continue;
-        jobs.set(j.jobId, j);
-      }
+      // 全件だが置き換えない（jobs イベントと違い、live のイベントとの前後が決まっていない。取得の後に作られたジョブを消してしまう）
+      for (const j of action.jobs) putJob(jobs, j);
       return { ...state, jobs };
     }
     case "backend":
@@ -3979,15 +3993,35 @@ export function reduce(state: UiState, action: UiAction): UiState {
   }
 }
 
+/**
+ * job を jobs に入れる。古い行（補完・一覧の取得の後着）なら入れずに false を返す。
+ * サーバーのジョブは種別と Chunk の組（merge・要約は種別）ごとに 1 行だけ（サーバー §6 の一意制約）で、作り直すと id が変わる
+ * （手動 STT・撮り直しの後の merge）。前の行が消えたことは知らされないので、作り直した行を受けたときに入れ替える。
+ * 残すと、件数が合わず、作り直す前の失敗が再試行できないまま失敗の一覧に残る
+ */
+function putJob(jobs: Map<string, JobSummary>, job: JobSummary): boolean {
+  const same = [...jobs.values()].filter((j) => j.jobId === job.jobId || (j.jobType === job.jobType && j.chunkId === job.chunkId));
+  if (same.some((j) => j.updatedAt > job.updatedAt)) return false;
+  for (const j of same) jobs.delete(j.jobId);
+  jobs.set(job.jobId, job);
+  return true;
+}
+
 function applyEvent(state: UiState, event: MeetingEvent): UiState {
   switch (event.type) {
     case "job": {
-      const current = state.jobs.get(event.job.jobId);
-      if (current !== undefined && current.updatedAt > event.job.updatedAt) return state; // 補完で古い行が来た
       const jobs = new Map(state.jobs);
-      jobs.set(event.job.jobId, event.job);
-      return { ...state, jobs };
+      return putJob(jobs, event.job) ? { ...state, jobs } : state;
     }
+    // 全件。一覧に無い前のジョブは捨てる。同じ id の新しい行を既に受けていれば、それを残す
+    case "jobs":
+      return {
+        ...state,
+        jobs: new Map(event.jobs.map((j) => {
+          const current = state.jobs.get(j.jobId);
+          return [j.jobId, current !== undefined && current.updatedAt > j.updatedAt ? current : j] as const;
+        })),
+      };
     case "meeting_status":
       return { ...state, status: event.status };
     // 版の印は大きい方を残す。補完（接続時点の版）が live の新しい版の後に届いても、印を古い版へ戻さない
@@ -4503,6 +4537,18 @@ describe("MeetingEventsClient", () => {
     expect(normalizeEvent({ type: "transcript_version", transcriptVersion: 2 })).toEqual({ type: "transcript_version", transcriptVersion: 2 });
   });
 
+  it("ジョブの全件（jobs）は各行を変換して通知し、読めない行が混ざれば全体を捨てる", () => {
+    // 一覧に無い id は「消えた」と読まれるので、読めない行だけを除いて渡すと、実在するジョブを画面から消す
+    const row = { ...serverJobRow, id: "j2", chunk_id: "c", job_type: "vad_chunk", status: "pending" };
+    const ev = normalizeEvent({ type: "jobs", jobs: [serverJobRow, row] });
+    expect(ev?.type === "jobs" ? ev.jobs.map((j) => [j.jobId, j.jobType, j.chunkId]) : null).toEqual([["j1", "merge_transcript", null], ["j2", "vad_chunk", "c"]]);
+    expect(normalizeEvent({ type: "jobs", jobs: [] })).toEqual({ type: "jobs", jobs: [] });
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, { id: 1 }] })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, null] })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: { j1: serverJobRow } })).toBeNull();
+    expect(normalizeEvent({ type: "jobs" })).toBeNull();
+  });
+
   it("種別ごとの必須フィールドが欠けたペイロードは捨てる", () => {
     // job が無い job イベントを通すと applyEvent が event.job.jobId で落ちる
     expect(normalizeEvent({ type: "job" })).toBeNull();
@@ -4558,7 +4604,8 @@ describe("MeetingEventsClient", () => {
     received.length = 0;
     source.emit("job", JSON.stringify({ type: "job", job: serverJobRow }));
     source.emit("summary_version", JSON.stringify({ type: "summary_version", version: 1 }));
-    expect(received.map((e) => e.type)).toEqual(["job", "summary_version"]);
+    source.emit("jobs", JSON.stringify({ type: "jobs", jobs: [serverJobRow] }));
+    expect(received.map((e) => e.type)).toEqual(["job", "summary_version", "jobs"]);
 
     received.length = 0;
     source.emit("error");
@@ -4571,7 +4618,7 @@ describe("MeetingEventsClient", () => {
       { type: "meeting_status", status: "transcribing" },
       { type: "transcript_version", transcriptVersion: 3 },
       { type: "summary_version", version: 2 },
-      { type: "job", job: jobs.jobs[0] },
+      { type: "jobs", jobs: jobs.jobs },          // 全件なので置き換え。切断中に作り直されて消えた id も画面から消える
     ]);
     client.close();
     expect(source.closed).toBe(true);
@@ -4607,6 +4654,7 @@ describe("MeetingEventsClient", () => {
       { type: "meeting_status", status: "transcribing" },
       { type: "transcript_version", transcriptVersion: 3 },
       { type: "summary_version", version: 2 },
+      { type: "jobs", jobs: [] },
       { type: "meeting_status", status: "completed" },
       { type: "transcript_version", transcriptVersion: 4 },
     ]);
@@ -4642,6 +4690,7 @@ describe("MeetingEventsClient", () => {
     expect(received).toEqual([
       { type: "meeting_status", status: "completed" },
       { type: "transcript_version", transcriptVersion: 3 },
+      { type: "jobs", jobs: [] },
     ]);
   });
 
@@ -4731,7 +4780,7 @@ describe("MeetingEventsClient", () => {
     source.emit("error");
     source.emit("open");
     await new Promise((r) => setTimeout(r, 0));
-    expect(received.map((e) => e.type)).toEqual(["meeting_status", "transcript_version"]);
+    expect(received.map((e) => e.type)).toEqual(["meeting_status", "transcript_version", "jobs"]);
   });
 
   it("補完の失敗は onError に渡し、例外を漏らさない", async () => {
@@ -6736,6 +6785,54 @@ describe("NotesStore", () => {
     const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
     // Assert: 内容は失われていないので、一覧に重複を残さない
     expect(result).toBe("removed");
+    expect(b.drafts.get("notes:m:held")).toEqual({});
+  });
+
+  it("取り込みの後の編集が内容を置き換えたら、エディタが表示中の内容を取り込んだ内容へ書き換えていても（返していない）、項目を消さない", async () => {
+    // Arrange: 取り込みの書き込みの間に別の内容を受け付け、その後エディタが、渡された内容をその場で取り込んだ内容と同じ形に書き換える
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    const shown: { doc: unknown } = { doc: null };
+    let importing = false;
+    const store: NotesStore = new NotesStore({ ...b.deps, onChange: (s) => {
+      shown.doc = s.json;
+      if (!importing) return;
+      importing = false;
+      store.setDraft(["later edit"]);
+      if (!Array.isArray(shown.doc)) throw new Error("the editor holds no array");
+      shown.doc.splice(0, 1, "b");                         // 表示だけを変え、setDraft では返さない
+    } }, "m");
+    await store.load();
+    importing = true;
+    // Act
+    const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 受け付けた内容も下書きも後の編集なので、取り込んだ内容は退避先にしか無い。消すと失われる
+    expect(result).toBe("kept");
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["later edit"] });
+    expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": fromB });
+    expect(store.current.heldDrafts).toEqual([{ tabId: "tab-B", draft: fromB }]);
+  });
+
+  it("取り込んだ内容をエディタが表示の上だけで書き換えても（返していない）、取り込みは済んだものとして項目を消す", async () => {
+    // Arrange
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    let importing = false;
+    const store: NotesStore = new NotesStore({ ...b.deps, onChange: (s) => {
+      if (!importing || !Array.isArray(s.json)) return;
+      importing = false;
+      const blocks: unknown[] = s.json;
+      blocks.push("typing");
+    } }, "m");
+    await store.load();
+    importing = true;
+    // Act
+    const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 取り込んだ内容はこのタブの下書きにある
+    expect(result).toBe("removed");
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["b"] });
     expect(b.drafts.get("notes:m:held")).toEqual({});
   });
 
@@ -9179,8 +9276,9 @@ import { describe, expect, it } from "vitest";
 import { INITIAL_UI_STATE, backendBanner, citationNotice, dimmedSegmentIds, failedJobs, jobCounts, reduce, unresolvedCitations, visibleRejected } from "../src/ui/state";
 import type { JobSummary, MeetingDetailResponse, SummaryResponse, TranscriptResponse } from "../src/api/contracts-phase2";
 
+// Chunk は id ごとに別にする（サーバーのジョブは種別と Chunk の組ごとに 1 行だけ）
 const job = (id: string, status: JobSummary["status"], updatedAt = 1): JobSummary =>
-  ({ jobId: id, jobType: "transcribe_chunk", status, chunkId: "c", attempts: 1, errorClass: status === "failed" ? "INVALID_AUDIO" : null, lastError: null, modelName: "small", durationMs: null, updatedAt });
+  ({ jobId: id, jobType: "transcribe_chunk", status, chunkId: `c-${id}`, attempts: 1, errorClass: status === "failed" ? "INVALID_AUDIO" : null, lastError: null, modelName: "small", durationMs: null, updatedAt });
 
 describe("UI reducer", () => {
   it("job イベントは updatedAt が新しいものだけ採用する", () => {
@@ -9201,6 +9299,38 @@ describe("UI reducer", () => {
     // 新しい行なら採用する
     s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "failed", 12)] });
     expect(s.jobs.get("j1")?.status).toBe("failed");
+  });
+
+  it("ジョブの全件（jobs）を受けたら、一覧に無い前のジョブを捨てる", () => {
+    // Arrange: 前の実行の vad・transcribe・merge が完了している
+    const vad = (id: string, chunkId: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "vad_chunk", chunkId });
+    const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [vad("v1", "c1", "completed", 5), job("t1", "completed", 6), merge("g1", "completed", 7)] });
+    // Act: STT の再実行がジョブを作り直した
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("v2", "c1", "pending", 20)] } });
+    // Assert: 前の id は残らず、件数も今のジョブだけを数える
+    expect([...s.jobs.keys()]).toEqual(["v2"]);
+    expect(jobCounts(s).vad_chunk).toEqual({ done: 0, failed: 0, active: 1, total: 1 });
+    expect(jobCounts(s).transcribe_chunk.total + jobCounts(s).merge_transcript.total).toBe(0);
+    // 一覧より新しい行を既に受けていれば（補完と live の順序）、その行を古い値へ戻さない
+    s = reduce(s, { type: "event", event: { type: "job", job: vad("v2", "c1", "completed", 30) } });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("v2", "c1", "pending", 20)] } });
+    expect(s.jobs.get("v2")?.status).toBe("completed");
+  });
+
+  it("作り直されたジョブを受けたら、同じ種別・同じ Chunk の前のジョブと入れ替える", () => {
+    // Arrange: 手動 STT・撮り直しは、サーバーで merge の行だけを消して作り直す（全件のイベントは流れない）
+    const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [merge("g1", "failed", 7), job("t1", "completed", 6), job("t2", "completed", 6)] });
+    // Act
+    s = reduce(s, { type: "event", event: { type: "job", job: merge("g2", "pending", 9) } });
+    // Assert: 前の merge（失敗）は残らない。別の Chunk のジョブには触らない
+    expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
+    expect(failedJobs(s)).toEqual([]);
+    // 遅れて届いた前の行（live・一覧の取得）で、作り直したジョブを戻さない
+    s = reduce(s, { type: "event", event: { type: "job", job: merge("g1", "failed", 7) } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [merge("g1", "failed", 7)] });
+    expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
   });
 
   it("新しい版の通知は stale に記録し、取得で解消する", () => {
@@ -9386,7 +9516,7 @@ describe("UI reducer", () => {
 | 2 AI failure ≠ Transcript loss | §11 `summary_loaded` は `transcript` を触らない。`staleSummaryVersion` は通知のみ |
 | 3 STT failure ≠ Recording loss | §11 `TranscriptResponse.gaps` を失敗区間として表示するだけ。IndexedDB の Chunk は Phase 1 §26 の保持期間まで残る |
 | 4 Queue failure ≠ Job metadata loss | §8 接続・再接続時の補完は `GET /meetings/{id}`（status と各版）と `GET /jobs`（SQLite）から復元。ブラウザは進捗を SSE だけに依存しない |
-| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない |
+| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て（`putJob`）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない |
 | 6 AI regeneration ≠ Manual note overwrite | §10 `NotesStore` は AI 出力を書かない。`409` は `conflict` にして自動上書きしない |
 | 7 VAD false negative ≠ Original audio loss | §9 `transcribeSilentChunk` で無音判定 Chunk を手動 STT できる。Chunk は削除されない |
 | 8 Browser tab hidden ≠ timer-based recording failure | §4 は Phase 1 と同じくフレーム基準。§6 `sampleDrift` はタイマーではなく Chunk 生成イベントで呼ぶ。§10 の debounce タイマーは保存の遅延にしか影響しない |
