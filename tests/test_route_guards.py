@@ -2,6 +2,7 @@
 """状態を書き換えるエンドポイントが、前提を満たさない呼び出しを 4xx で断り、何も変えないこと。"""
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from minutes_local.jobs import handlers
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import create_meeting, finalize, put_chunk, recording_dir, sine_pcm
+from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 
 async def _detail(client: httpx.AsyncClient) -> dict:  # type: ignore[type-arg]
@@ -226,12 +227,12 @@ async def test_delete_keeps_the_meeting_until_its_recordings_are_removed(client:
     # Act
     with monkeypatch.context() as m:
         m.setattr(shutil, "rmtree", half_removed)
-        failed = await client.delete("/v1/meetings/m-1")
+        failed = await delete_meeting(client, "m-1")
     # Assert: 消せたと返さず、会議を残す
     assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
     assert (await client.get("/v1/meetings/m-1")).status_code == 200 and (rec / "mic/000001.wav").exists()
     # Act: やり直す
-    retried = await client.delete("/v1/meetings/m-1")
+    retried = await delete_meeting(client, "m-1")
     # Assert
     assert retried.status_code == 204 and not rec.exists()
     assert (await client.get("/v1/meetings/m-1")).status_code == 404
@@ -250,19 +251,58 @@ async def test_delete_interrupted_after_removing_recordings_can_be_retried(clien
     # Act
     with monkeypatch.context() as m:
         m.setattr(repo, "delete_meeting", interrupted)
-        assert (await client.delete("/v1/meetings/m-1")).status_code == 500
+        assert (await delete_meeting(client, "m-1")).status_code == 500
     # Assert
     assert not rec.exists() and (await client.get("/v1/meetings/m-1")).status_code == 200
-    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await delete_meeting(client, "m-1")).status_code == 204
     assert (await client.get("/v1/meetings/m-1")).status_code == 404
+
+
+async def test_delete_resent_after_recreation_keeps_the_new_recording(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """削除の応答が失われて送り直した DELETE は、その間に同じ ID で作り直した会議を消さない。会議 ID だけでは、消してよい会議かを見分けられない。"""
+    # Arrange: 前の会議を削除し（応答は失われた）、同じ ID で録音をやり直す
+    await create_meeting(client)
+    generation = (await client.get("/v1/meetings/m-1")).json()["generation"]
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+    await create_meeting(client)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 201
+    # Act
+    resent = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 前の会議は既に無い（404）。作り直した会議と録音は残る
+    assert resent.status_code == 404 and resent.json()["code"] == "NOT_FOUND"
+    detail = (await client.get("/v1/meetings/m-1")).json()
+    assert detail["generation"] != generation and (recording_dir(ctx, "m-1") / "mic/000000.wav").exists()
+    listed = (await client.get("/v1/meetings")).json()["meetings"]
+    assert [m["generation"] for m in listed] == [detail["generation"]]
+
+
+async def test_delete_requires_the_generation(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """世代の無い削除は断る（無条件の削除にしない）。通すと、送り直した削除が作り直した会議を消す。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    # Act
+    missing = await client.delete("/v1/meetings/m-1")
+    empty = await client.delete("/v1/meetings/m-1", headers={"If-Match": ""})
+    # Assert
+    assert missing.status_code == 428 and missing.json()["code"] == "VALIDATION"
+    assert empty.status_code == 404
+    assert (recording_dir(ctx, "m-1") / "mic/000000.wav").exists()
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
 
 
 # ---- 大文字小文字だけが違う会議 ID（録音のディレクトリを共有しうる） ----
 
-async def test_create_rejects_an_id_that_differs_only_in_case(client: httpx.AsyncClient) -> None:
-    """大文字小文字を区別しないファイルシステム（macOS・Windows の既定）では、同じ録音のディレクトリになる。"""
-    # Arrange
+@pytest.mark.parametrize("directory", ["present", "missing"])
+async def test_create_rejects_an_id_that_differs_only_in_case(client: httpx.AsyncClient, ctx: AppContext, directory: str) -> None:
+    """大文字小文字を区別しないファイルシステム（macOS・Windows の既定）では、同じ録音のディレクトリになる。既にある会議のディレクトリがまだ無くても断る。"""
+    # Arrange: 区別するファイルシステムでは、2 つの ID が同じディレクトリを指す形をシンボリックリンクで再現する
     await create_meeting(client, "m-1")
+    rec, shared = recording_dir(ctx, "m-1"), recording_dir(ctx, "M-1")
+    if not shared.exists():
+        shared.symlink_to(rec, target_is_directory=True)
+    if directory == "missing":
+        shutil.rmtree(rec)
     body = {"title": "t", "sessionStartEpochMs": 0, "nativeSampleRate": 48000, "consentConfirmedAt": 1}
     # Act
     other = await client.post("/v1/meetings", json={"meetingId": "M-1", **body})
@@ -271,6 +311,20 @@ async def test_create_rejects_an_id_that_differs_only_in_case(client: httpx.Asyn
     assert other.status_code == 422 and other.json()["code"] == "VALIDATION"
     assert same.status_code == 200
     assert [m["meetingId"] for m in (await client.get("/v1/meetings")).json()["meetings"]] == ["m-1"]
+
+
+async def test_create_accepts_a_case_variant_that_has_its_own_directory(client: httpx.AsyncClient, ctx: AppContext,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """大文字小文字を区別するファイルシステムでは、録音のディレクトリが別になるので断らない（Phase 1 と同じく 2 つの会議になる）。"""
+    # Arrange: 区別しないファイルシステムで走らせても、2 つのパスを別の実体として扱わせる
+    await create_meeting(client, "m-1")
+    monkeypatch.setattr(os.path, "samefile", lambda _a, _b: False)
+    body = {"title": "t", "sessionStartEpochMs": 0, "nativeSampleRate": 48000, "consentConfirmedAt": 1}
+    # Act
+    other = await client.post("/v1/meetings", json={"meetingId": "M-1", **body})
+    # Assert
+    assert other.status_code == 201
+    assert {m["meetingId"] for m in (await client.get("/v1/meetings")).json()["meetings"]} == {"m-1", "M-1"}
 
 
 async def test_delete_does_not_remove_recordings_shared_with_another_meeting(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -284,7 +338,7 @@ async def test_delete_does_not_remove_recordings_shared_with_another_meeting(cli
     if not shared.exists():
         shared.symlink_to(rec, target_is_directory=True)
     # Act
-    r = await client.delete("/v1/meetings/M-1")
+    r = await delete_meeting(client, "M-1")
     # Assert: 断り、どちらの会議も録音も残す
     assert r.status_code == 422 and r.json()["code"] == "VALIDATION"
     assert (rec / "mic/000000.wav").exists()
@@ -302,17 +356,43 @@ async def test_notes_of_a_recreated_meeting_do_not_accept_a_revision_of_the_dele
     for revision in range(2):
         assert (await save(["前の会議"], revision)).json()["revision"] == revision + 1
     for _ in range(2):
-        assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+        assert (await delete_meeting(client, "m-1")).status_code == 204
         await create_meeting(client)
-    assert (await client.get("/v1/meetings/m-1/notes")).json()["revision"] == 0
+    empty = (await client.get("/v1/meetings/m-1/notes")).json()
+    assert empty["blocknoteJson"] is None and empty["revision"] == 4       # 使った番号（0〜2）の次の 3 は、間に作り直した会議のもの
     # Act: 作り直した会議のノートを作った後に、前の会議の保存が届く
-    created = await save(["作り直した会議"], 0)
-    stale = [(await save(["前の会議の保存"], revision)).status_code for revision in (0, 1, 2)]
+    created = await save(["作り直した会議"], 4)
+    stale = [(await save(["前の会議の保存"], revision)).status_code for revision in (0, 1, 2, 3)]
     # Assert
-    assert created.status_code == 200 and created.json()["revision"] == 3
-    assert stale == [409, 409, 409]
+    assert created.status_code == 200 and created.json()["revision"] == 5
+    assert stale == [409, 409, 409, 409]
     assert (await client.get("/v1/meetings/m-1/notes")).json()["blocknoteJson"] == ["作り直した会議"]
-    assert (await save(["続き"], 3)).json()["revision"] == 4
+    assert (await save(["続き"], 5)).json()["revision"] == 6
+
+
+@pytest.mark.parametrize("stale_first", [True, False], ids=["stale-save-first", "new-save-first"])
+async def test_first_save_of_a_deleted_meeting_does_not_enter_its_replacement(client: httpx.AsyncClient, stale_first: bool) -> None:
+    """ノートを一度も保存しないまま削除した会議の最初の保存（If-Match: 0）は、作り直した会議のノートにならない。どちらが先に届いても同じ。"""
+    # Arrange: どちらの画面も、ノートがまだ無い状態で revision を読んでいる
+    async def save(json: object, revision: int) -> httpx.Response:
+        return await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": json}, headers={"If-Match": str(revision)})
+
+    async def revision() -> int:
+        value = (await client.get("/v1/meetings/m-1/notes")).json()["revision"]
+        assert isinstance(value, int)
+        return value
+    await create_meeting(client)
+    old = await revision()
+    assert (await delete_meeting(client, "m-1")).status_code == 204
+    await create_meeting(client)
+    new = await revision()
+    # Act
+    sends = [("前の会議", old), ("作り直した会議", new)]
+    results = {text: (await save([text], rev)).status_code for text, rev in (sends if stale_first else reversed(sends))}
+    # Assert: 初めて作った会議の revision は従来どおり 0
+    assert old == 0 and new != old
+    assert results == {"前の会議": 409, "作り直した会議": 200}
+    assert (await client.get("/v1/meetings/m-1/notes")).json()["blocknoteJson"] == ["作り直した会議"]
 
 
 

@@ -9,6 +9,8 @@ import pytest
 from minutes_local.jobs.retry import BusinessValidationError, SchemaValidationError
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.map_reduce import split_windows, synthesize
+from minutes_local.llm.prompts import reduce_prompt
+from minutes_local.llm.provider import LLMRequest
 from minutes_local.llm.schema import MeetingSummaryDraft
 from minutes_local.llm.validate import SegmentIndex, _deadline_supported, parse_draft, validate
 from minutes_local.merge.merger import TranscriptLine, format_for_llm
@@ -249,6 +251,33 @@ def test_deadline_expression_does_not_cross_sentence_end(deadline: str, quote: s
     _, rejected, _ = validate(_draft(actionItems=[item]), index)
     # Assert
     assert [reason for r in rejected for reason in r.reasons if reason == "DEADLINE_NOT_IN_TRANSCRIPT"] == ["DEADLINE_NOT_IN_TRANSCRIPT"]
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の文の曜日・週・日付と時刻を寄せ集めない（英語の表現・月名の日付・組にならない修飾・数字の日付）
+    ("Friday 5pm", "Suzuki reviews it Friday. 5pm is the call.", False),
+    ("Friday 5pm", "鈴木さんはFriday。5pmは別の会議です", False),
+    ("Friday 17:00", "Suzuki submits it Friday! 17:00 is the review", False),
+    ("tomorrow 5pm", "Will Suzuki submit it tomorrow? 5pm is the call", False),
+    ("next week Friday", "Suzuki submits it next week. Friday is a holiday", False),
+    ("November 20 5pm", "Suzuki submits it on November 20. 5pm is the call", False),
+    ("next week 5pm", "Suzuki submits it next week. 5pm is the call", False),
+    ("11/20 5pm", "鈴木さんの提出は11/20. 5pmは別の会議です", False),
+    ("Friday 5pm", 'Suzuki said "I submit it Friday." 5pm is the call', False),
+    ("Friday 5pm", "Suzuki submits it Friday.5pm is the call", False),
+    # 同じ文の中なら従来どおり通る。略記の「.」は文の終わりではない
+    ("Friday at 5pm", "Suzuki will submit it Friday at 5pm.", True),
+    ("Friday 5pm", "It is late. Suzuki will submit it Friday at 5pm. Thanks.", True),
+    ("November 20 5pm", "Suzuki will submit it on Nov. 20 at 5pm", True),
+    ("Friday, Nov. 20", "Suzuki will submit it by Friday, Nov. 20.", True),
+    ("the Acme Inc. meeting", "Suzuki will submit it by the Acme Inc. meeting", True),
+    # 別の文の時刻だけの表現は、時刻だけの期限を裏付ける
+    ("5pm", "Suzuki reviews it 11/20. Submit it by 5pm", True),
+    ("5pm", "鈴木さんが11/20。5pmに提出", True),
+])
+def test_english_deadline_does_not_cross_sentence_end(deadline: str, quote: str, supported: bool) -> None:
+    """英語の期限も文の終わり（「.」「!」「?」「。」）をまたがない。1 つの文に書いた期限は通る（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
 
 
 def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
@@ -1150,6 +1179,39 @@ async def test_synthesize_map_reduce_for_long_transcript() -> None:
     assert 1 < r.map_windows < 10
     assert len(fake.requests) == r.map_windows + 1                        # Map × n + Reduce
     assert "区間 1" in fake.requests[-1].user
+
+
+def _long_transcript(n: int) -> tuple[str, dict[str, str]]:
+    segs = {f"{i:08x}-1111-4000-8000-000000000001": f"議題{i}は" + "長い発言" * 40 for i in range(n)}
+    return format_for_llm([TranscriptLine(sid, "mic", i * 1000, i * 1000 + 500, body) for i, (sid, body) in enumerate(segs.items())], []), segs
+
+
+@pytest.mark.parametrize(("summary_chars", "reduces"), [(200, True), (2500, False)], ids=["staged", "pair-does-not-fit"])
+async def test_reduce_requests_stay_within_the_context_budget(summary_chars: int, reduces: bool) -> None:
+    """区間の要約をまとめる要求も、指示文を含めて予算に収める。超えると Ollama が入力を黙って切り、前の区間の決定事項が消える。
+    収まる組ごとに段階を分けてまとめ、どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ。どちらでも根拠は元のまま残る。"""
+    # Arrange: 1 回の Reduce に全区間が入らない長さ。2 つ目の組は、区間の要約が 1 つで予算の半分を超える
+    text, segs = _long_transcript(150)
+    budget = int((4096 - 2048) * 0.6 * 3)
+
+    def respond(req: LLMRequest) -> str:
+        body = json.loads(valid_summary_response(req))
+        return json.dumps({**body, "summary": "要" * summary_chars}, ensure_ascii=False)
+    fake = FakeSummaryProvider([respond] * 100)
+    # Act
+    r = await synthesize(fake, "fake", "ja", text, model_ctx_tokens=4096, fill_ratio=0.6)
+    accepted, rejected, unresolved = validate(r.draft, SegmentIndex(segs))
+    # Assert
+    reduce_requests = fake.requests[r.map_windows:]
+    assert (len(reduce_requests) > 1) is reduces
+    assert all(len(q.system) + len(q.user) <= budget for q in reduce_requests)
+    assert len(accepted.decisions) == len(accepted.actionItems) == r.map_windows and unresolved == []
+    assert {x.kind for x in rejected} <= {"topic"}                          # 同じ題の話題の重複だけ（根拠で落ちたものは無い）
+
+
+def test_reduce_prompt_asks_to_keep_every_piece_of_evidence() -> None:
+    prompt = reduce_prompt(["{}"])
+    assert all(field in prompt for field in ("sourceSegmentIds", "quote", "evidenceSpan"))
 
 
 async def test_reduce_response_of_the_helper_keeps_evidence_and_passes_validation() -> None:

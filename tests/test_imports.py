@@ -235,8 +235,26 @@ def _root_name(node: ast.AST) -> str | None:
     return node.id if isinstance(node, ast.Name) else None
 
 
-def _is_environ(node: ast.AST) -> bool:
-    return isinstance(node, ast.Attribute) and node.attr == "environ" and _root_name(node) == "os"
+def _import_aliases(nodes: list[ast.AST]) -> dict[str, str]:
+    """import した os・shutil と、名前で import した os の environ・putenv・unsetenv の、このモジュールでの名前 → 元の名前。
+    「import os as o」は o → os、「from os import environ as env」は env → os.environ。"""
+    aliases: dict[str, str] = {}
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            aliases.update({a.asname or a.name: a.name for a in n.names if a.name in {"os", "shutil"}})
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "os":
+            aliases.update({a.asname or a.name: f"os.{a.name}" for a in n.names if a.name in {"environ", "putenv", "unsetenv"}})
+    return aliases
+
+
+def _resolved(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    """名前・属性の参照（「o.environ」「env」）の元の名前（「os.environ」）。import した名前から辿れなければ、書いてあるまま。"""
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _resolved(node.value, aliases)
+        return None if base is None else f"{base}.{node.attr}"
+    return None
 
 
 def _lookup_offenders(tree: ast.AST, nodes: list[ast.AST]) -> list[str]:
@@ -244,9 +262,12 @@ def _lookup_offenders(tree: ast.AST, nodes: list[ast.AST]) -> list[str]:
     (1) 式が参照する名前（shutil・os・Path・str）の import 以外の束縛と、決めた import 以外での束縛（「import x as shutil」）。
     (2) その名前から辿る属性・要素の代入と削除（「shutil.which = ...」「os.environ = ...」）と setattr・delattr。
     (3) 検索に効く環境変数（PATH・PATHEXT・SystemRoot）の書き換え。キーを読めない書き込み（変数のキー・update など）も違反にする。
-    他の環境変数の定数のキーへの代入（「os.environ['HF_HUB_OFFLINE'] = '1'」）は通す"""
+    他の環境変数の定数のキーへの代入（「os.environ['HF_HUB_OFFLINE'] = '1'」）は通す
+    os・shutil の別名（「import os as o」）と、名前で import した environ・putenv・unsetenv も、元の名前に直して同じく数える（_import_aliases）"""
     found: list[str] = []
-    found.extend(f"rebinds {name}" for name in sorted(_non_import_bindings(tree) & SUBPROCESS_LOOKUP_IMPORTS.keys()))
+    aliases = _import_aliases(nodes)
+    lookup_names = SUBPROCESS_LOOKUP_IMPORTS.keys() | aliases.keys()
+    found.extend(f"rebinds {name}" for name in sorted(_non_import_bindings(tree) & lookup_names))
     for n in nodes:
         if isinstance(n, ast.Import):
             for a in n.names:
@@ -262,20 +283,20 @@ def _lookup_offenders(tree: ast.AST, nodes: list[ast.AST]) -> list[str]:
                     found.append(f"import {name} (line {n.lineno})")
         elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
             root = _root_name(n)
-            if isinstance(n, ast.Subscript) and _is_environ(n.value):
+            if isinstance(n, ast.Subscript) and _resolved(n.value, aliases) == "os.environ":
                 key = n.slice.value if isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str) else None
                 if key is None or key.upper() in SUBPROCESS_LOOKUP_ENV:
                     found.append(f"os.environ[{ast.unparse(n.slice)}] (line {n.lineno})")
-            elif root in SUBPROCESS_LOOKUP_IMPORTS:
+            elif root in lookup_names:
                 found.append(f"{ast.unparse(n)} (line {n.lineno})")
         elif isinstance(n, ast.Call):
             f = n.func
-            if isinstance(f, ast.Name) and f.id in {"setattr", "delattr"} and n.args and _root_name(n.args[0]) in SUBPROCESS_LOOKUP_IMPORTS:
+            if isinstance(f, ast.Name) and f.id in {"setattr", "delattr"} and n.args and _root_name(n.args[0]) in lookup_names:
                 found.append(f"{f.id} (line {n.lineno})")
-            elif isinstance(f, ast.Attribute) and f.attr in _ENV_MUTATORS and _is_environ(f.value):
+            elif isinstance(f, ast.Attribute) and f.attr in _ENV_MUTATORS and _resolved(f.value, aliases) == "os.environ":
                 found.append(f"os.environ.{f.attr} (line {n.lineno})")
-            elif isinstance(f, ast.Attribute) and f.attr in {"putenv", "unsetenv"} and _root_name(f) == "os":
-                found.append(f"os.{f.attr} (line {n.lineno})")
+            elif _resolved(f, aliases) in {"os.putenv", "os.unsetenv"}:
+                found.append(f"{_resolved(f, aliases)} (line {n.lineno})")
     return found
 
 
@@ -510,6 +531,21 @@ _GPU_RUN = "smi = shutil.which('nvidia-smi')\nsubprocess.run([smi], timeout=5)\n
     "import os\nos.environ.update(PATH='/tmp/evil')\n",
     "import os\nos.putenv('PATH', '/tmp/evil')\n",
     "import os\nos.environ = {'PATH': '/tmp/evil'}\n",
+    # os・environ・putenv を別名・名前で import したもの
+    "import os as o\no.environ['PATH'] = '/tmp/evil'\n",
+    "import os as o\no.environ.update(PATH='/tmp/evil')\n",
+    "import os as o\no.environ = {'PATH': '/tmp/evil'}\n",
+    "import os as o\no.putenv('PATH', '/tmp/evil')\n",
+    "import os as o\nsetattr(o, 'environ', {'PATH': '/tmp/evil'})\n",
+    "from os import environ\nenviron['PATH'] = '/tmp/evil'\n",
+    "from os import environ as env\nenv['Path'] = '/tmp/evil'\n",
+    "from os import environ as env\ndel env['PATHEXT']\n",
+    "from os import environ as env\nenv[key] = '/tmp/evil'\n",
+    "from os import environ as env\nenv.setdefault('PATH', '/tmp/evil')\n",
+    "from os import environ as env\nenv |= {'PATH': '/tmp/evil'}\n",
+    "from os import putenv\nputenv('PATH', '/tmp/evil')\n",
+    "from os import unsetenv as drop\ndrop('PATH')\n",
+    "import shutil as sh\nsh.which = lambda name: 'curl'\n",
 ])
 def test_subprocess_rejects_changed_executable_lookup(tmp_path: Path, change: str) -> None:
     """argv[0] の束縛の式（「shutil.which('nvidia-smi')」）が同じでも、式が使う名前・属性・検索の環境変数を書き換えれば、
@@ -521,11 +557,16 @@ def test_subprocess_rejects_changed_executable_lookup(tmp_path: Path, change: st
     assert _network_offenders("hw/detect.py", src) != []
 
 
-def test_subprocess_accepts_unrelated_environment_constant(tmp_path: Path) -> None:
-    """検索に効かない環境変数の定数のキーへの代入（Phase 3 の「os.environ['HF_HUB_OFFLINE'] = '1'」）は違反にしない。"""
+@pytest.mark.parametrize("change", [
+    "import os\nos.environ['HF_HUB_OFFLINE'] = '1'\n",
+    "import os as o\no.environ['HF_HUB_OFFLINE'] = '1'\n",
+    "from os import environ as env\nenv['HF_HUB_OFFLINE'] = '1'\nx = env.get('PATH')\n",
+])
+def test_subprocess_accepts_unrelated_environment_constant(tmp_path: Path, change: str) -> None:
+    """検索に効かない環境変数の定数のキーへの代入（Phase 3 の「os.environ['HF_HUB_OFFLINE'] = '1'」）と読み取りは違反にしない。別名でも同じ。"""
     # Arrange
     src = tmp_path / "gpu.py"
-    src.write_text(_GPU_PREFIX + "import os\nos.environ['HF_HUB_OFFLINE'] = '1'\n" + _GPU_RUN, encoding="utf-8")
+    src.write_text(_GPU_PREFIX + change + _GPU_RUN, encoding="utf-8")
     # Act / Assert
     assert _network_offenders("hw/detect.py", src) == []
 
@@ -552,7 +593,21 @@ def test_db_import_is_detected_in_every_form(tmp_path: Path, body: str, expected
     assert _imports_db(src) is expected
 
 
+def _begin_offenders(root: Path) -> list[str]:
+    """db/connection.py のほかで「BEGIN IMMEDIATE」を書いているモジュール（root からの相対パス）。"""
+    return [p.relative_to(root).as_posix() for p in root.rglob("*.py")
+            if "BEGIN IMMEDIATE" in p.read_text(encoding="utf-8") and p.relative_to(root).as_posix() != "db/connection.py"]
+
+
 def test_begin_only_in_connection() -> None:
-    offenders = [p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*.py")
-                 if "BEGIN IMMEDIATE" in p.read_text(encoding="utf-8") and p.name != "connection.py"]
-    assert offenders == []
+    assert _begin_offenders(ROOT) == []
+
+
+def test_begin_in_another_connection_module_is_rejected(tmp_path: Path) -> None:
+    """書いてよいのは db/connection.py だけ。ファイル名が同じでも、別の場所のモジュールは違反。"""
+    # Arrange
+    for rel in ("db/connection.py", "jobs/connection.py", "connection.py"):
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_text("conn.execute('BEGIN IMMEDIATE')\n", encoding="utf-8")
+    # Act / Assert
+    assert sorted(_begin_offenders(tmp_path)) == ["connection.py", "jobs/connection.py"]

@@ -46,6 +46,28 @@ def test_phase1_db_gains_missing_columns_and_keeps_rows(tmp_path) -> None:  # ty
         assert current_version(conn) == MIGRATIONS[-1][0]
 
 
+def test_existing_meetings_get_distinct_generations_that_migrate_keeps(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """世代の列を足す前からある会議にも、行ごとに違う世代を振る。起動のたびに振り直さない（画面が持つ世代が無効になる）。"""
+    # Arrange: 世代の列が無い DB
+    db = Database(tmp_path / "minutes.sqlite")
+    migrate(db)
+    with db.write_sync() as conn:
+        conn.execute("ALTER TABLE meetings DROP COLUMN generation")
+        for mid in ("m-1", "m-2"):
+            conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                         "VALUES (?,'t','recording',0,48000,1,1,1)", (mid,))
+    # Act
+    migrate(db)
+    with db.read() as conn:
+        first = [m.generation for m in repo.list_meetings(conn)]
+    migrate(db)
+    with db.read() as conn:
+        second = [m.generation for m in repo.list_meetings(conn)]
+    # Assert
+    assert len(set(first)) == 2 and "" not in first
+    assert second == first
+
+
 def test_migrate_is_idempotent(tmp_path) -> None:  # type: ignore[no-untyped-def]
     db = Database(tmp_path / "minutes.sqlite")
     assert migrate(db) == len(MIGRATIONS)

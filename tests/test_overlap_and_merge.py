@@ -141,6 +141,28 @@ def test_english_overlap_is_deduplicated_by_words() -> None:
     assert resolve_source(different, th) == {"a": "kept", "b": "kept"}
 
 
+async def test_only_adjacent_chunks_are_deduplicated(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """重複を解決するのは連番が隣り合う Chunk の間だけ（基本設計 §11）。Overlap は直前の Chunk からしか付けないので、離れた Chunk の行は
+    時刻と文面が重なっても別の発話。"""
+    # Arrange: 連番 0・1・2 に同じ文面の行を置く。0 と 2 は時刻が重なり、1 はどちらとも重ならない
+    await create_meeting(client)
+    for seq in range(3):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+
+    async def merged(starts: dict[int, int]) -> list[str]:
+        async with ctx.db.write() as conn:
+            conn.execute("DELETE FROM transcript_segments")
+            chunks = repo.list_chunks(conn, "m-1")
+            for seq, start in starts.items():
+                conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
+                             "VALUES (?,'m-1',?,'mic',0,?,?,'来週までに対応します',0.5,0)", (f"s{seq}", chunks[seq].id, start, start + 3000))
+            version = run_merge(conn, "m-1", ctx.settings.thresholds).transcript_version
+            return [s.id for s in repo.list_segments(conn, "m-1", merged_version=version)]
+    # Act / Assert
+    assert await merged({0: 27000, 1: 90000, 2: 27200}) == ["s0", "s2", "s1"]
+    assert await merged({0: 27000, 1: 27200, 2: 90000}) == ["s0", "s2"]             # 隣り合う組は従来どおり
+
+
 @pytest.mark.parametrize(("later_confidence", "kept"), [(0.5, "from-chunk-0"), (0.9, "from-chunk-1")])
 async def test_equal_confidence_keeps_the_preceding_chunk_even_if_it_starts_later(client: httpx.AsyncClient, ctx: AppContext,
                                                                                   later_confidence: float, kept: str) -> None:

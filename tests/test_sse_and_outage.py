@@ -10,9 +10,10 @@ from minutes_local.api.sse import format_event
 from minutes_local.db import repo
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.events import EventBroker
-from minutes_local.jobs.retry import ProviderUnreachableError
+from minutes_local.jobs.retry import InvalidAudioError, ProviderUnreachableError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
+from minutes_local.stt.fake_provider import FakeSTTProvider
 from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm, valid_summary_response
 
 
@@ -103,6 +104,78 @@ async def test_created_merge_job_is_published_while_pending(client: httpx.AsyncC
     # Assert: 作った時点の pending から流れる（流さないと、lease されるまで UI は待ちの merge を知らない）
     merges = [e["job"]["status"] for e in published if e.get("type") == "job" and e["job"]["job_type"] == "merge_transcript"]
     assert merges[0] == "pending" and "completed" in merges
+
+
+async def test_created_summary_job_is_published_while_pending(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """merge が作った要約ジョブも、lease される前（pending）に流す。流すのは merge のコミットの後（§13）。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    published: list[tuple[str, str]] = []
+
+    def record(_meeting_id: str, event: dict) -> None:  # type: ignore[type-arg]
+        if event["type"] == "transcript_version":
+            published.append(("transcript_version", ""))
+        elif event["type"] == "job" and event["job"]["job_type"] == "synthesize_minutes":
+            with ctx.db.read() as conn:
+                assert repo.get_job(conn, event["job"]["id"]) is not None      # コミットした内容だけが見える接続
+            published.append(("job", event["job"]["status"]))
+    monkeypatch.setattr(ctx.events, "publish", record)
+    # Act
+    await runner.run_until_idle()
+    # Assert
+    assert published[:2] == [("transcript_version", ""), ("job", "pending")] and published[-1] == ("job", "completed")
+
+
+async def _meeting_with_a_failed_chunk(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider,
+                                       monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[dict]]:  # type: ignore[type-arg]
+    """transcribe が 1 件 failed の会議を作り、以後に流れた job を記録する（流した時点でコミット済みの状態と一致すること）。"""
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(30))
+    await finalize(client, "m-1", mic=2)
+    stt_provider.fail_first = InvalidAudioError("corrupt")
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        [failed] = [j.id for j in repo.list_jobs(conn, "m-1") if j.status == "failed"]
+        conn.execute("UPDATE processing_jobs SET updated_at = 1 WHERE id = ?", (failed,))
+    published: list[dict] = []  # type: ignore[type-arg]
+
+    def record(_meeting_id: str, event: dict) -> None:  # type: ignore[type-arg]
+        if event["type"] == "job":
+            with ctx.db.read() as conn:
+                assert repo.get_job(conn, event["job"]["id"]).status == event["job"]["status"]
+            published.append(event["job"])
+    monkeypatch.setattr(ctx.events, "publish", record)
+    return failed, published
+
+
+async def test_retry_publishes_the_pending_job(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """再試行は、ワーカーが拾うのを待たずに pending を流す。流さないと、別の画面は（ほかのジョブが走っている間）failed のまま。"""
+    # Arrange
+    failed, published = await _meeting_with_a_failed_chunk(client, ctx, runner, stt_provider, monkeypatch)
+    # Act
+    assert (await client.post(f"/v1/jobs/{failed}/retry")).status_code == 200
+    refused = await client.post(f"/v1/jobs/{failed}/retry")
+    # Assert: 断った再試行では流さない
+    assert refused.status_code == 422
+    assert [(j["id"], j["status"]) for j in published] == [(failed, "pending")]
+
+
+async def test_exclude_failed_publishes_every_changed_job(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                         stt_provider: FakeSTTProvider, monkeypatch: pytest.MonkeyPatch) -> None:
+    """除外は、cancelled にしたジョブと、それで作った merge を流す。cancelled の updated_at も進める（画面は古い行を捨てる）。"""
+    # Arrange
+    failed, published = await _meeting_with_a_failed_chunk(client, ctx, runner, stt_provider, monkeypatch)
+    # Act
+    r = await client.post("/v1/meetings/m-1/jobs/exclude-failed")
+    # Assert
+    assert r.json() == {"meetingId": "m-1", "excluded": 1}
+    assert [(j["job_type"], j["status"]) for j in published] == [("transcribe_chunk", "cancelled"), ("merge_transcript", "pending")]
+    assert published[0]["id"] == failed and published[0]["updated_at"] > 1
 
 
 async def test_ollama_outage_leaves_transcribed_then_completes(client: httpx.AsyncClient, ctx: AppContext,

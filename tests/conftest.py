@@ -145,4 +145,10 @@ async def finalize(client: httpx.AsyncClient, meeting_id: str, mic: int, system:
                              json={"expectedChunkCounts": {"mic": mic, "system": system}, "endedAtEpochMs": 1, "totalAudioFrames": mic * 480000})
 
 
+async def delete_meeting(client: httpx.AsyncClient, meeting_id: str = "m-1") -> httpx.Response:
+    """画面と同じく、会議の詳細で読んだ世代を付けて削除する（§21.3）。"""
+    generation = (await client.get(f"/v1/meetings/{meeting_id}")).json().get("generation", "")
+    return await client.delete(f"/v1/meetings/{meeting_id}", headers={"If-Match": generation})
+
+
 ChunkFactory = Callable[[float], bytes]

@@ -1271,6 +1271,36 @@ async def test_transcribe_does_not_mark_chunk_missing_after_repair(client: httpx
     assert after.stt_status == "completed"
 
 
+@pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
+@pytest.mark.parametrize("repaired", [True, False])
+async def test_os_error_while_reading_audio_goes_through_the_repair_recheck(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                           monkeypatch: pytest.MonkeyPatch, job_type: str, repaired: bool) -> None:
+    """音声の読み取りの OSError（権限・I/O エラー）も、欠損・破損と同じ扱いにする。確かめ直して読めれば続け、読めなければ missing にする。
+    そのまま上げると INTERNAL として回数切れまで再試行し、Chunk は無事と記録されたまま（ブラウザの再送で直せることが分からない）。"""
+    # Arrange: 最初の読み取りが OSError になる。repaired なら確かめ直しでは読める
+    await _seed(client, 1)
+    job = await _lease_reader_job(ctx, runner, job_type)
+    real_read, reads = handlers.read_pcm, 0
+
+    def failing_read(*args: Any) -> bytes:
+        nonlocal reads
+        reads += 1
+        if reads == 1 or not repaired:
+            raise PermissionError(13, "Permission denied")
+        return real_read(*args)
+    monkeypatch.setattr(handlers, "read_pcm", failing_read)
+    # Act
+    if repaired:
+        await handlers.HANDLERS[job_type](ctx, job)
+    else:
+        with pytest.raises(InvalidAudioError):
+            await handlers.HANDLERS[job_type](ctx, job)
+    # Assert
+    with ctx.db.read() as conn:
+        after = repo.get_chunk(conn, job.chunk_id or "")
+    assert after is not None and (after.save_status == "missing") is not repaired and reads == 2
+
+
 async def test_transcribe_with_unreadable_previous_chunk_runs_without_overlap(client: httpx.AsyncClient, ctx: AppContext,
                                                                               stt_provider: FakeSTTProvider) -> None:
     """Overlap に使う前の Chunk が読めなくても、今の Chunk は missing にせず Overlap なしで STT する。前の Chunk もここでは missing にしない。"""

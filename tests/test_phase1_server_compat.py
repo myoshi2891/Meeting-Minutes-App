@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
-import itertools
 import json
 import logging
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -41,7 +41,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.storage.files import build_wav, sha256_hex, write_atomic
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import BASE, CPU_HW, TOKEN, finalize, put_chunk, recording_dir, sine_pcm
+from tests.conftest import BASE, CPU_HW, TOKEN, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MEETING = {"meetingId": "m-1", "title": "定例", "sessionStartEpochMs": 1000, "nativeSampleRate": 48000, "consentConfirmedAt": 900}
@@ -355,19 +355,82 @@ async def test_resend_does_not_recreate_files_of_meeting_deleted_during_check(cl
     assert not rec.exists()
 
 
+async def test_resend_clears_a_missing_mark_when_the_file_is_intact(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """録音が一時的に読めず missing と記録された Chunk は、ファイルが無事なら、再送で registered に戻る（書き戻さない）。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    written_at = path.stat().st_mtime_ns
+    async with ctx.db.write() as conn:
+        repo.update_chunk(conn, repo.get_chunk_by_key(conn, "m-1", "mic", 0).id, save_status="missing")
+    # Act
+    r = await _raw_put(client)
+    # Assert
+    assert r.status_code == 200 and r.json()["registered"] is True
+    with ctx.db.read() as conn:
+        assert repo.get_chunk_by_key(conn, "m-1", "mic", 0).save_status == "registered"
+    assert path.stat().st_mtime_ns == written_at
+
+
+@pytest.mark.parametrize("outcome", ["deleted", "recreated", "half-removed"])
+async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                    monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    """再送の照合が「無事」と分かった後・応答の前に会議が削除されたら、登録済みと返さない。ブラウザは 200 を見て手元の録音を消しうる。"""
+    # Arrange: 照合を終えたところで止める
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    loop, checked, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    owner, name = (routes_phase1, "_stored_chunk_intact") if hasattr(routes_phase1, "_stored_chunk_intact") else (pipeline, "chunk_file_intact")
+    real_check = getattr(owner, name)
+
+    def paused_check(*args: object) -> bool:
+        intact = real_check(*args)
+        loop.call_soon_threadsafe(checked.set)
+        resume.wait(timeout=5)
+        return intact
+
+    def half_removed(path: Path) -> None:
+        (path / "mic/000000.wav").unlink()
+        raise PermissionError(13, "in use", str(path))
+    with monkeypatch.context() as m:
+        m.setattr(owner, name, paused_check)
+        resending = asyncio.create_task(_raw_put(client))
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        m.setattr(owner, name, real_check)
+        # Act: 照合の後・応答の前に削除する（完了・作り直し・途中で失敗）
+        if outcome == "half-removed":
+            m.setattr(shutil, "rmtree", half_removed)
+            assert (await delete_meeting(client, "m-1")).status_code == 500
+        else:
+            assert (await delete_meeting(client, "m-1")).status_code == 204
+        if outcome == "recreated":
+            assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
+            assert (await _raw_put(client)).status_code == 201
+        resume.set()
+        r = await resending
+    # Assert: 会議が残っていれば書き戻してから 200。消えていれば（作り直した会議も別の会議）404
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    if outcome == "half-removed":
+        assert r.status_code == 200 and sha256_hex(path.read_bytes()) == r.json()["sha256"]
+    else:
+        assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
+        assert path.exists() is (outcome == "recreated")
+
+
 async def test_put_does_not_store_audio_in_a_meeting_recreated_while_the_body_arrives(client: httpx.AsyncClient, ctx: AppContext,
                                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     """本文を受け取る間に削除・作り直された会議に、前の録音を登録しない。登録すると、作り直した会議の本来の音声が 409 で断られる。"""
-    # Arrange: 会議の作成時刻は必ず進める（同じミリ秒に作り直した形にしない）
+    # Arrange: 作成時刻では見分けられない形にする（同じミリ秒の作り直し・時計の巻き戻し）
     from minutes_local.api import routes_phase1
-    ticks = itertools.count(1_000)
-    monkeypatch.setattr(routes_phase1, "now_ms", lambda: next(ticks))
+    monkeypatch.setattr(routes_phase1, "now_ms", lambda: 1_000)
     await client.post("/v1/meetings", json=MEETING)
     old = build_wav(sine_pcm(1, freq=880.0))
 
     async def body() -> AsyncIterator[bytes]:
         yield old[:100]
-        assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+        assert (await delete_meeting(client, "m-1")).status_code == 204
         assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
         yield old[100:]
     # Act
@@ -406,10 +469,9 @@ async def test_finalize_returns_404_when_meeting_is_deleted_during_file_check(cl
 async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """照合の間に削除され、同じ ID・同じ件数で作り直された会議は、照合した会議ではない。確定せず、作り直した会議は録音を続けられる。"""
-    # Arrange: 照合を終えたところで止める。会議の作成時刻は必ず進める（同じミリ秒に作り直した形にしない）
+    # Arrange: 照合を終えたところで止める。作成時刻では見分けられない形にする（同じミリ秒の作り直し・時計の巻き戻し）
     from minutes_local.api import routes_phase1
-    ticks = itertools.count(1_000)
-    monkeypatch.setattr(routes_phase1, "now_ms", lambda: next(ticks))
+    monkeypatch.setattr(routes_phase1, "now_ms", lambda: 1_000)
     await client.post("/v1/meetings", json=MEETING)
     assert (await _raw_put(client)).status_code == 201
     loop, checked, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
@@ -424,7 +486,7 @@ async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(c
     finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
     await asyncio.wait_for(checked.wait(), timeout=5)
     # Act: 照合の後・確定の前に、削除して同じ ID で録音をやり直す
-    assert (await client.delete("/v1/meetings/m-1")).status_code == 204
+    assert (await delete_meeting(client, "m-1")).status_code == 204
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
     assert (await _raw_put(client)).status_code == 201
     resume.set()
@@ -461,7 +523,7 @@ async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_che
         finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
         await asyncio.wait_for(checked.wait(), timeout=5)
         # Act: 照合の後・確定の前に、削除が録音を 1 つ消してから失敗する
-        assert (await client.delete("/v1/meetings/m-1")).status_code == 500
+        assert (await delete_meeting(client, "m-1")).status_code == 500
         resume.set()
         r = await finalizing
     # Assert: 確定しない。ブラウザの再送で直り、確定できる
@@ -491,7 +553,7 @@ async def test_finalize_binds_to_the_verified_rows(client: httpx.AsyncClient, ct
         meeting = repo.get_meeting(conn, "m-1")
         if replaced == "meeting":
             repo.delete_meeting(conn, "m-1")
-            assert repo.insert_meeting(conn, meeting.model_copy(update={"created_at": meeting.created_at + 1}))
+            assert repo.insert_meeting(conn, meeting)               # 控えた行をそのまま入れ直しても、別の会議として扱う
         else:
             chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
             conn.execute("DELETE FROM audio_chunks WHERE id = ?", (chunk.id,))
@@ -616,14 +678,17 @@ async def test_competing_puts_of_same_key_keep_file_and_row_consistent(client: h
     assert (await finalize(client, "m-1", mic=1)).status_code == 200
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["file-present", "file-missing"])
 async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempotent(client: httpx.AsyncClient, ctx: AppContext,
-                                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
-    """書き込みロックを待つ間に、同じ内容が登録されて会議が確定しても、冪等な再送として 200 を返す（登録済みの録音を「確定済み」の失敗にしない）。"""
+                                                                                   monkeypatch: pytest.MonkeyPatch, stored: bool) -> None:
+    """書き込みロックを待つ間に、同じ内容が登録されて会議が確定しても、冪等な再送として 200 を返す（登録済みの録音を「確定済み」の失敗にしない）。
+    200 を返すのは録音がディスクにあるときだけ。登録された行のファイルが無ければ、受け取った本文で書き戻す（ブラウザは 200 を見て手元の録音を消しうる）。"""
     # Arrange
     await client.post("/v1/meetings", json=MEETING)
     wav = build_wav(sine_pcm(1))
     registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
-                            duration_ms=1000, sample_count=16000, local_path="recordings/x.wav", size_bytes=len(wav),
+                            duration_ms=1000, sample_count=16000, size_bytes=len(wav),
+                            local_path=(recording_dir(ctx, "m-1") / "mic/000000.wav").relative_to(ctx.settings.data_dir).as_posix(),
                             sha256=sha256_hex(wav), created_at=0)
     reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
     async with ctx.db.write() as conn:
@@ -631,10 +696,14 @@ async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempote
         await _wait_until(lambda: reads[0] >= 1)
         repo.upsert_chunk(conn, registered)
         repo.set_meeting_status(conn, "m-1", "transcribing")
+        if stored:
+            write_atomic(ctx.settings.data_dir, registered.local_path, wav)
     # Act
     r = await putting
-    # Assert
+    # Assert: 応答のパスに、送った内容の録音がある
     assert r.status_code == 200 and r.json()["sha256"] == registered.sha256
+    assert r.json()["path"] == registered.local_path
+    assert sha256_hex((ctx.settings.data_dir / r.json()["path"]).read_bytes()) == sha256_hex(wav)
 
 
 async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
@@ -653,6 +722,53 @@ async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(cli
     # Assert
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
     assert not recording_dir(ctx, "m-1").exists()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+def test_atomic_write_syncs_the_directories_after_the_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """rename とディレクトリの作成は、親ディレクトリを同期するまで電源断で失われうる。成功を返す前に、データディレクトリまでの全段を同期する。
+    作ったディレクトリだけを同期すると、同期に失敗した後のやり直し（ディレクトリは既にある）が、同期しないまま成功を返す。"""
+    # Arrange: os.replace と、ディレクトリの os.fsync の順序を記録する
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def recording_fsync(fd: int) -> None:
+        inode = os.fstat(fd).st_ino
+        events.extend(d for d in (".", "recordings", "recordings/m-1", "recordings/m-1/mic") if (tmp_path / d).stat().st_ino == inode)
+        real_fsync(fd)
+
+    def recording_replace(src: str, dst: str | Path) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "replace", recording_replace)
+    for _ in range(2):          # 2 回目はディレクトリが既にある
+        events.clear()
+        # Act
+        write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
+        # Assert
+        assert events == ["replace", "recordings/m-1/mic", "recordings/m-1", "recordings", "."]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize(("code", "raises"), [(errno.EIO, True), (errno.EINVAL, False)], ids=["io-error", "unsupported-filesystem"])
+def test_atomic_write_propagates_directory_sync_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, raises: bool) -> None:
+    """ディレクトリの同期の失敗は、保存の失敗として上げる。同期の仕組みが無いファイルシステム（EINVAL）でだけ、同期せずに続ける。"""
+    # Arrange
+    real_fsync = os.fsync
+
+    def failing_for_directories(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, os.strerror(code))
+        real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", failing_for_directories)
+    # Act / Assert
+    if raises:
+        with pytest.raises(OSError) as e:
+            write_atomic(tmp_path, "recordings/m-1/meeting.json", b"x")
+        assert e.value.errno == code
+    else:
+        assert write_atomic(tmp_path, "recordings/m-1/meeting.json", b"x").read_bytes() == b"x"
 
 
 def test_concurrent_atomic_writes_to_same_path_do_not_share_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

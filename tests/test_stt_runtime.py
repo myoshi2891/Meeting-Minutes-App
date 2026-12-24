@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 import sys
 import types
 from collections.abc import AsyncIterator
@@ -285,6 +287,54 @@ async def test_pool_is_rebuilt_after_a_worker_crash() -> None:
         ex.shutdown()
 
 
+@pytest.mark.parametrize("pinned_by", ["job", "meeting"])
+@pytest.mark.parametrize("stt_status", ["pending", "processing"])
+async def test_overlap_follows_the_model_the_job_will_load(ctx: AppContext, pinned_by: str, stt_status: str) -> None:
+    """STT と要約を重ねてよいかは、選定中のモデルではなく、ジョブが実際に読むモデルの目安で決める。再実行の sttModel と、前のモデルのままの会議は
+    選定と違うモデルで走る。large-v3（3 GiB）と 8B 級（5 GiB）は 6 GiB に載らない。"""
+    # Arrange: 選定は small（0.5 GiB）なので、選定だけを見れば重ねられる
+    ctx.hardware = _cuda(6)
+    ctx.models.tier, ctx.models.llm = tiers.classify(ctx.hardware), "llama3.1:8b"
+    ctx.models.stt = tiers.select_stt(ctx.models.tier, {"small"}, None, "small", "cuda")
+    ctx.models.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(ctx.models.tier, ctx.hardware, ctx.models.stt, 5 * GIB)
+    assert ctx.models.allow_concurrent_stt_and_llm
+    runner = JobRunner(ctx, {})
+
+    async def seed(model: str) -> None:
+        by_job, by_meeting = (model, None) if pinned_by == "job" else (None, model)
+        async with ctx.db.write() as conn:
+            conn.execute("DELETE FROM meetings")
+            for mid, used in (("m-stt", by_meeting), ("m-llm", None)):
+                conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,stt_model_used,created_at,updated_at) "
+                             "VALUES (?,'t','transcribing',0,16000,1,?,1,1)", (mid, used))
+            conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,model_name,created_at,updated_at) VALUES ('stt','m-stt','transcribe_chunk',?,?,1,1)",
+                         (stt_status, by_job))
+            if stt_status == "pending":       # 要約の途中で STT を始めてよいか。processing は、STT の途中で要約を始めてよいか
+                conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m-llm','synthesize_minutes','processing',1,1)")
+    blocked = "transcribe_chunk" if stt_status == "pending" else "synthesize_minutes"
+    # Act / Assert: 選定と同じ small なら従来どおり重ねる
+    await seed("small")
+    assert blocked in runner.allowed_types()
+    await seed("large-v3")
+    assert blocked not in runner.allowed_types()
+
+
+async def test_waiting_job_does_not_block_overlap_before_it_can_run(ctx: AppContext) -> None:
+    """まだ実行時刻の来ていない再試行待ち（モデル未配置の待機など）は、いま重ねてよいかに関わらない。"""
+    # Arrange
+    ctx.hardware = _cuda(6)
+    ctx.models.tier, ctx.models.llm, ctx.models.allow_concurrent_stt_and_llm = tiers.classify(ctx.hardware), "llama3.1:8b", True
+    async with ctx.db.write() as conn:
+        for mid in ("m-wait", "m-llm"):
+            conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                         "VALUES (?,'t','transcribing',0,16000,1,1,1)", (mid,))
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,model_name,next_run_at,created_at,updated_at) "
+                     "VALUES ('stt','m-wait','transcribe_chunk','retrying','large-v3',?,1,1)", (now_ms() + 300_000,))
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m-llm','synthesize_minutes','processing',1,1)")
+    # Act / Assert
+    assert "transcribe_chunk" in JobRunner(ctx, {}).allowed_types()
+
+
 # ---- ダウングレード（基本設計 §7.3） ----
 
 async def _two_leased_transcribe_jobs(client: httpx.AsyncClient, ctx: AppContext) -> tuple[JobRunner, JobRunner, list]:  # type: ignore[type-arg]
@@ -308,6 +358,21 @@ async def test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once(client
     await r2._on_failure(j2, OOMError("out of memory"), 0)            # small で走っていた。base の失敗ではない
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").stt_model_used == "base"  # tiny まで 2 段落とさない
+        # 2 件目の再試行も落とした後のモデルで走る。small のままだと OOM を繰り返し、回数切れで merge を止める
+        assert [(j.status, j.model_name) for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"] == [("retrying", "base")] * 2
+
+
+async def test_oom_on_a_smaller_model_does_not_move_the_retry_to_a_larger_one(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """会議のモデルがジョブのモデルより大きい（落とした後ではない）なら、OOM したジョブを大きいモデルに替えない。"""
+    # Arrange: ジョブは small で作られ、会議のモデルは medium
+    r1, _, (j1, _j2) = await _two_leased_transcribe_jobs(client, ctx)
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="medium")
+    # Act
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j1.id).model_name == "small" and repo.get_meeting(conn, "m-1").stt_model_used == "medium"
 
 
 async def test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once(client: httpx.AsyncClient, ctx: AppContext,
@@ -465,6 +530,54 @@ def test_download_follows_the_hf_cdn_redirect(tmp_path: Path) -> None:
     dest = models_dir.download_file(src, tmp_path / "model.bin", client=client)
     assert dest.read_bytes() == b"weights" and seen == ["huggingface.co", "us.aws.cdn.hf.co"]
     assert not (tmp_path / "model.bin.part").exists()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+def test_download_is_synced_before_and_after_it_is_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """取得したファイルは、内容を同期してから置き換え、置き換えの後にディレクトリを root まで同期する。配置済みの判定は model.bin の有無だけなので、
+    先に取ったファイルが電源断で欠けたまま model.bin だけが残ると、壊れたモデルを配置済みとみなす。"""
+    # Arrange: 内容の同期・置き換え・ディレクトリの同期の順序を記録する
+    root = tmp_path / "data"
+    root.mkdir()
+    dest = root / "models/whisper/tiny/config.json"
+    src = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/main/config.json"
+    client = _mock_client({src: httpx.Response(200, content=b"weights")}, [])
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, Path.replace
+
+    def recording_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        events.append(f"file:{st.st_size}" if stat.S_ISREG(st.st_mode) else "dir")
+        real_fsync(fd)
+
+    def recording_replace(self: Path, target: Path) -> Path:
+        events.append("replace")
+        return real_replace(self, target)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(Path, "replace", recording_replace)
+    # Act
+    models_dir.download_file(src, dest, client=client, root=root)
+    # Assert: tiny・whisper・models・data の 4 段
+    assert events == ["file:7", "replace", "dir", "dir", "dir", "dir"]
+
+
+def test_failed_download_sync_leaves_nothing_published_and_can_be_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """内容を同期できなければ置き換えず、.part も残さない。もう一度取得すれば配置できる。"""
+    # Arrange
+    src = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/main/model.bin"
+    dest = tmp_path / "model.bin"
+
+    def failing(_fd: int) -> None:
+        raise OSError(5, "Input/output error")
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", failing)
+        with pytest.raises(OSError):
+            models_dir.download_file(src, dest, client=_mock_client({src: httpx.Response(200, content=b"weights")}, []))
+    # Assert
+    assert list(tmp_path.iterdir()) == []
+    models_dir.download_file(src, dest, client=_mock_client({src: httpx.Response(200, content=b"weights")}, []))
+    assert dest.read_bytes() == b"weights"
 
 
 async def test_download_result_is_visible_and_reselects_the_model(client: httpx.AsyncClient, ctx: AppContext,
