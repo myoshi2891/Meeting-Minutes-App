@@ -147,7 +147,10 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
         failed = await _sync_stored(ctx, rel)
         if failed is not None:
             return failed
-    body = {"meetingId": current.id, "status": current.status, "dataPath": f"recordings/{current.id}"}
+    # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
+    # （transcribing など）をそのまま返すと、壊れた応答として扱われて確定の再送に届かず、「確定待ち」のまま止まる。今の状態は GET /meetings/{id} が返す
+    status = current.status if current.status in OPEN_STATUSES else "finalized"
+    body = {"meetingId": current.id, "status": status, "dataPath": f"recordings/{current.id}"}
     return JSONResponse(body, status_code=201 if created else 200)
 
 

@@ -32,7 +32,7 @@ def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
     """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
 
     1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
-    先に入れた「消した」が落ちる
+    接続を閉じてつなぎ直すことになる
     """
     return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
 

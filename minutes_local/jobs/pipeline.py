@@ -8,6 +8,7 @@ from pathlib import Path
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job
+from ..hw.tiers import is_smaller_stt
 from ..storage.files import sha256_file
 
 BLOCKING_STT = ("pending", "queued", "processing")
@@ -115,6 +116,25 @@ def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
     elif job.job_type == "merge_transcript":
         return rerun_merge_for_staged(conn, job)
     return None
+
+
+def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | None, next_run_at: int) -> Job | None:
+    """回数切れで failed にした STT のジョブを、会議のモデルが使ったモデル（ran_with）より小さければ、そのモデルの再試行に戻す。
+
+    戻り値は戻した行（戻さなければ None）。Runner（再試行できる失敗）と Sweeper（lease 切れ）が、on_job_failed の前に同じトランザクションで呼ぶ。
+    会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
+    一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
+    試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    """
+    if job.job_type != "transcribe_chunk" or ran_with is None:
+        return None
+    meeting = repo.get_meeting(conn, job.meeting_id)
+    if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
+        return None
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+                 (meeting.stt_model_used, next_run_at, now_ms(), job.id))
+    return repo.get_job(conn, job.id)
 
 
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:

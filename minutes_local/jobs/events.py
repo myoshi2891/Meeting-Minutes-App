@@ -7,32 +7,43 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 
+EventQueue = asyncio.Queue[dict[str, Any] | None]
+"""購読のキュー。None は購読の終わり（あふれたので外した）の印で、以後は何も届かない。受け取ったら読むのをやめる。"""
+
+
 class EventBroker:
     def __init__(self, max_queue: int = 256) -> None:
-        self._subs: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._subs: dict[str, set[EventQueue]] = {}
         self._max_queue = max_queue
 
     def publish(self, meeting_id: str, event: dict[str, Any]) -> None:
         for q in list(self._subs.get(meeting_id, ())):
             if q.full():
-                # 遅い購読者は古いイベントを落とす。再接続時に GET /jobs で補完する（基本設計 §14）。
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            q.put_nowait(event)
+                self._end(meeting_id, q)
+            else:
+                q.put_nowait(event)
 
-    def attach(self, meeting_id: str) -> asyncio.Queue[dict[str, Any]]:
-        """購読を始め、イベントが届くキューを返す。使い終わったら必ず detach() する。
+    def _end(self, meeting_id: str, q: EventQueue) -> None:
+        """読み取りの遅い購読を終わらせる。SSE は接続を閉じ、画面はつなぎ直して GET /jobs などで補完する（基本設計 §14）。
+
+        古いイベントだけを落として続けると、接続は開いたままなので補完が走らず、画面は欠けたことに気づかないまま古い状態を出し続ける。
+        印は 1 件落とした場所に入れる（キューの上限は超えない。落とした分も補完で戻る）
+        """
+        self.detach(meeting_id, q)
+        q.get_nowait()
+        q.put_nowait(None)
+
+    def attach(self, meeting_id: str) -> EventQueue:
+        """購読を始め、イベントが届くキューを返す。None が届いたら終わり（EventQueue）。使い終わったら必ず detach() する。
 
         タイムアウト付きで待つ側（SSE の keepalive）はこちらを使う。`wait_for(q.get())` はキャンセルしても
         キューが残るが、subscribe() の `__anext__()` をキャンセルするとジェネレータごと終わる。
         """
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(self._max_queue)
+        q: EventQueue = asyncio.Queue(self._max_queue)
         self._subs.setdefault(meeting_id, set()).add(q)
         return q
 
-    def detach(self, meeting_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
+    def detach(self, meeting_id: str, q: EventQueue) -> None:
         subs = self._subs.get(meeting_id)
         if subs is None:
             return
@@ -41,11 +52,11 @@ class EventBroker:
             del self._subs[meeting_id]   # 開いた会議の数だけ空の集合が残らないようにする
 
     async def subscribe(self, meeting_id: str) -> AsyncIterator[dict[str, Any]]:
-        """タイムアウトなしで順に受け取る用（テスト・内部利用）。`__anext__()` を wait_for で包まないこと。"""
+        """タイムアウトなしで順に受け取る用（テスト・内部利用）。あふれたら終わる。`__anext__()` を wait_for で包まないこと。"""
         q = self.attach(meeting_id)
         try:
-            while True:
-                yield await q.get()
+            while (event := await q.get()) is not None:
+                yield event
         finally:
             self.detach(meeting_id, q)
 

@@ -13,10 +13,10 @@ from typing import Any
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import Job
-from ..hw.tiers import downgrade_stt, is_smaller_stt
+from ..hw.tiers import STT_DOWNGRADE_ORDER, downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import AppContext
-from .retry import JobError, decide, normalize_exception
+from .retry import JobError, backoff_ms, decide, normalize_exception
 from .selection import may_overlap
 
 log = logging.getLogger(__name__)
@@ -182,15 +182,11 @@ class JobRunner:
                     return  # 旧ワーカーの報告は無視（基本設計 §9.3）
                 if not d.consume_attempt:
                     conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
+                ran_with = err.stt_model or job.model_name
                 if err.error_class == "OOM" and job.job_type == "transcribe_chunk":
-                    self._downgrade_stt(conn, job, err.stt_model or job.model_name)
+                    self._downgrade_stt(conn, job, ran_with)
                 if d.next_status == "failed":
-                    # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
-                    failed_row = repo.get_job(conn, job.id)
-                    followup = pipeline.on_job_failed(conn, job)
-                    if repo.get_job(conn, job.id) is None:
-                        removed = failed_row
+                    followup, removed = self._settle_failed(conn, job, err, ran_with, now)
                 elif job.job_type == "synthesize_minutes":
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
@@ -201,6 +197,21 @@ class JobRunner:
                 events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
         self._publish(events)
+
+    @staticmethod
+    def _settle_failed(conn, job: Job, err: JobError, ran_with: str | None, now: int) -> tuple[str | None, Job | None]:  # type: ignore[no-untyped-def]
+        """failed と記録したジョブの後続処理。_on_failure の書き込みトランザクションの中で、モデルを落とした後（_downgrade_stt）に呼ぶ。
+
+        戻り値は（後続処理で作ったジョブの id, 後続処理が消した failed の行の控え）。流すのは呼び出し側がコミットの後に行う。
+        再試行できる失敗の回数切れで、会議のモデルが使ったモデル（ran_with）より小さければ、failed にせずにそのモデルで続ける
+        """
+        if err.retryable and pipeline.retry_on_smaller_model(conn, job, ran_with, now + backoff_ms(job.attempts)) is not None:
+            return None, None
+        # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
+        # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
+        failed_row = repo.get_job(conn, job.id)
+        followup = pipeline.on_job_failed(conn, job)
+        return followup, failed_row if repo.get_job(conn, job.id) is None else None
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -217,11 +228,12 @@ class JobRunner:
         落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
         2 件目は既に落とした後なので会議のモデルを変えない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
         ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
+        会議のモデルが未記録なら ran_with から落とす。今の設定で選んだモデルは、ジョブを作った後に変わっていることがある。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
         meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
-        current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
+        current = (m.stt_model_used if m else None) or ran_with or (self.ctx.models.stt.name if self.ctx.models.stt else None)
         if current is None:
             return
         if ran_with is not None and ran_with != current:
@@ -234,9 +246,12 @@ class JobRunner:
         if nxt is None:
             return
         repo.update_meeting(conn, meeting_id, stt_model_used=nxt)
+        # 落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、大きい方へ変えない
+        larger = STT_DOWNGRADE_ORDER[:STT_DOWNGRADE_ORDER.index(nxt)]
         conn.execute(
-            "UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')",
-            (nxt, meeting_id),
+            f"""UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')
+                AND (model_name IS NULL OR model_name IN ({','.join('?' for _ in larger)}))""",
+            (nxt, meeting_id, *larger),
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 

@@ -282,7 +282,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     try:
         result = await ctx.stt.transcribe(req, timeout_s)
     except asyncio.TimeoutError as e:
-        raise JobTimeoutError(f"stt timeout after {timeout_s:.0f}s") from e
+        timed_out = JobTimeoutError(f"stt timeout after {timeout_s:.0f}s")
+        timed_out.stt_model = model_name       # 回数切れなら、Runner がこれより小さいモデルで続けられるかを決める（下と同じく、行からは読めない）
+        raise timed_out from e
     except Exception as exc:
         # 推論に使ったモデルを失敗に付けて投げる。手動 STT のジョブは model_name が無く、Runner はどのモデルの失敗かを行から読めない
         # （OOM で落とすのはモデル 1 つにつき 1 段。_downgrade_stt）

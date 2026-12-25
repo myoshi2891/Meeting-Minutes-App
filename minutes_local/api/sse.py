@@ -36,6 +36,8 @@ async def events(meeting_id: str, request: Request) -> StreamingResponse:
                 except asyncio.TimeoutError:
                     yield b": keepalive\n\n"
                     continue
+                if ev is None:
+                    break       # 購読があふれた。接続を閉じ、画面につなぎ直させて補完させる（EventBroker._end）
                 yield format_event(ev).encode("utf-8")
         finally:
             ctx.events.detach(meeting_id, q)

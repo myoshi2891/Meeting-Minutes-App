@@ -243,10 +243,9 @@ async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int
         # 要約は自動では作り直さない（会議は transcribed に戻る。利用者が再生成を選ぶ）
         repo.delete_finished_job(conn, meeting_id, "merge_transcript")
         repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
-        events = job_events(conn, [job_id])
-    # コミットの後に流す（retry と同じ。流さないと、ジョブは lease されるまでイベントに出ない）
-    for target, event in events:
-        ctx.events.publish(target, event)
+        replaced = jobs_event(conn, meeting_id)
+    # コミットの後に、今の全件を流す（rerun と同じ）。作ったジョブだけを流すと、消した merge の行が画面に残る（この STT が失敗すれば作り直されない）
+    ctx.events.publish(meeting_id, replaced)
     return {"jobId": job_id}
 
 

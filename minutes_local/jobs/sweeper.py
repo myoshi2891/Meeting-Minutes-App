@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from pathlib import Path
 
 from ..db import repo
@@ -53,8 +54,24 @@ def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
     return all(pipeline.chunk_file_intact(data_dir, c) for c in chunks)
 
 
+def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:
+    """lease が切れ、試行回数も使い切ったジョブを failed にする。戻り値は（failed にしたもの, 落とした後のモデルの再試行に戻したもの）。
+
+    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）
+    """
+    failed: list[Job] = []
+    resumed: list[Job] = []
+    for job in repo.fail_exhausted_expired(conn, now):
+        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name, now)
+        if waiting is None:
+            failed.append(job)
+        else:
+            resumed.append(waiting)
+    return failed, resumed
+
+
 async def sweep_once(db: Database, events: EventBroker) -> int:
-    """lease が切れたジョブを回収する。戻り値は回収した件数（pending に戻した数 + 回数切れで failed にした数）。"""
+    """lease が切れたジョブを回収する。戻り値は回収した件数（待機に戻した数 + 回数切れで failed にした数）。"""
     async with db.write() as conn:
         now = now_ms()
         # 要約は、合成に使った版（handle_summary が控える）から transcript が進んでいれば古い版に対する試行なので、回数切れでも
@@ -68,20 +85,20 @@ async def sweep_once(db: Database, events: EventBroker) -> int:
                 if requeued_job is not None:
                     stale.append(requeued_job)
         # 回数を使い切ったものは pending に戻さず failed にする（落ち続けるジョブを永久に実行しない。§8 fail_exhausted_expired）
-        exhausted = repo.fail_exhausted_expired(conn, now)
+        exhausted, downgraded = _fail_exhausted(conn, now)
         followups: list[Job] = []   # on_job_failed が作ったジョブ（Phase 3 の分離の失敗で作る merge）。行はトランザクションの中で読む
         for job in exhausted:
             followup_id = pipeline.on_job_failed(conn, job)
             followup = repo.get_job(conn, followup_id) if followup_id is not None else None
             if followup is not None:
                 followups.append(followup)
-        requeued = stale + repo.sweep_expired(conn, now)
+        requeued = stale + downgraded + repo.sweep_expired(conn, now)
         if requeued or exhausted:
             repo.record_metric(conn, "lease_expired", len(requeued) + len(exhausted))
         if exhausted:
             repo.record_metric(conn, "lease_expired_exhausted", len(exhausted))
         # 流す内容はトランザクションの中で確定させる。コミット後に読み直すと、読み取りの失敗でイベントが失われ、
-        # 次の周は回収済みのジョブを選ばないので二度と流れない。ジョブは RETURNING の行（on_job_failed は回収したジョブの行を変えない）と、
+        # 次の周は回収済みのジョブを選ばないので二度と流れない。ジョブは更新した後の行（on_job_failed は回収したジョブの行を変えない）と、
         # on_job_failed が作ったジョブ（流さないと lease されるまで pending の行がイベントに出ない）
         jobs = exhausted + requeued + followups
         meetings = {j.meeting_id: repo.get_meeting(conn, j.meeting_id) for j in jobs}

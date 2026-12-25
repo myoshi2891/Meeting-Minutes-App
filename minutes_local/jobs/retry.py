@@ -14,7 +14,8 @@ class JobError(Exception):
     counts_attempt: bool = True   # False = attempts を消費しない（無期限 retry）
     # ハンドラが入力にした transcript の版（handle_summary が付ける）。Runner の _on_failure が記録と同じトランザクションで今の版と比べる
     input_transcript_version: int | None = None
-    # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使う
+    # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使い、
+    # 回数切れの後に、会議のモデルの方が小さいかを比べる（pipeline.retry_on_smaller_model）
     stt_model: str | None = None
 
     def __init__(self, message: str) -> None:
