@@ -6,7 +6,7 @@
 **配置:** `docs/design-local-phase2-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。
 **実装状態:** 2026-12-23 に `__main__.py` 以外を `minutes_local/`・`tests/` へ並置した（§1.2 の 1・2）。動いているサーバーは今も Phase 1 の `phase1.py`。本書のコードブロックを変えたらリポジトリのファイルにも同じ変更を当てる（照合は `design-doc-sync` スキルのスクリプトに本書を渡す）。
-**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 567 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-25、§23）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
+**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 585 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-25、§23）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
 
 ---
 
@@ -2124,7 +2124,8 @@ class JobError(Exception):
     counts_attempt: bool = True   # False = attempts を消費しない（無期限 retry）
     # ハンドラが入力にした transcript の版（handle_summary が付ける）。Runner の _on_failure が記録と同じトランザクションで今の版と比べる
     input_transcript_version: int | None = None
-    # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使う
+    # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使い、
+    # 回数切れの後に、会議のモデルの方が小さいかを比べる（pipeline.retry_on_smaller_model）
     stt_model: str | None = None
 
     def __init__(self, message: str) -> None:
@@ -2246,6 +2247,7 @@ from pathlib import Path
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job
+from ..hw.tiers import is_smaller_stt
 from ..storage.files import sha256_file
 
 BLOCKING_STT = ("pending", "queued", "processing")
@@ -2353,6 +2355,25 @@ def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
     elif job.job_type == "merge_transcript":
         return rerun_merge_for_staged(conn, job)
     return None
+
+
+def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | None, next_run_at: int) -> Job | None:
+    """回数切れで failed にした STT のジョブを、会議のモデルが使ったモデル（ran_with）より小さければ、そのモデルの再試行に戻す。
+
+    戻り値は戻した行（戻さなければ None）。Runner（再試行できる失敗）と Sweeper（lease 切れ）が、on_job_failed の前に同じトランザクションで呼ぶ。
+    会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
+    一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
+    試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    """
+    if job.job_type != "transcribe_chunk" or ran_with is None:
+        return None
+    meeting = repo.get_meeting(conn, job.meeting_id)
+    if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
+        return None
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+                 (meeting.stt_model_used, next_run_at, now_ms(), job.id))
+    return repo.get_job(conn, job.id)
 
 
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
@@ -2538,32 +2559,43 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 
+EventQueue = asyncio.Queue[dict[str, Any] | None]
+"""購読のキュー。None は購読の終わり（あふれたので外した）の印で、以後は何も届かない。受け取ったら読むのをやめる。"""
+
+
 class EventBroker:
     def __init__(self, max_queue: int = 256) -> None:
-        self._subs: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._subs: dict[str, set[EventQueue]] = {}
         self._max_queue = max_queue
 
     def publish(self, meeting_id: str, event: dict[str, Any]) -> None:
         for q in list(self._subs.get(meeting_id, ())):
             if q.full():
-                # 遅い購読者は古いイベントを落とす。再接続時に GET /jobs で補完する（基本設計 §14）。
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            q.put_nowait(event)
+                self._end(meeting_id, q)
+            else:
+                q.put_nowait(event)
 
-    def attach(self, meeting_id: str) -> asyncio.Queue[dict[str, Any]]:
-        """購読を始め、イベントが届くキューを返す。使い終わったら必ず detach() する。
+    def _end(self, meeting_id: str, q: EventQueue) -> None:
+        """読み取りの遅い購読を終わらせる。SSE は接続を閉じ、画面はつなぎ直して GET /jobs などで補完する（基本設計 §14）。
+
+        古いイベントだけを落として続けると、接続は開いたままなので補完が走らず、画面は欠けたことに気づかないまま古い状態を出し続ける。
+        印は 1 件落とした場所に入れる（キューの上限は超えない。落とした分も補完で戻る）
+        """
+        self.detach(meeting_id, q)
+        q.get_nowait()
+        q.put_nowait(None)
+
+    def attach(self, meeting_id: str) -> EventQueue:
+        """購読を始め、イベントが届くキューを返す。None が届いたら終わり（EventQueue）。使い終わったら必ず detach() する。
 
         タイムアウト付きで待つ側（SSE の keepalive）はこちらを使う。`wait_for(q.get())` はキャンセルしても
         キューが残るが、subscribe() の `__anext__()` をキャンセルするとジェネレータごと終わる。
         """
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(self._max_queue)
+        q: EventQueue = asyncio.Queue(self._max_queue)
         self._subs.setdefault(meeting_id, set()).add(q)
         return q
 
-    def detach(self, meeting_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
+    def detach(self, meeting_id: str, q: EventQueue) -> None:
         subs = self._subs.get(meeting_id)
         if subs is None:
             return
@@ -2572,17 +2604,19 @@ class EventBroker:
             del self._subs[meeting_id]   # 開いた会議の数だけ空の集合が残らないようにする
 
     async def subscribe(self, meeting_id: str) -> AsyncIterator[dict[str, Any]]:
-        """タイムアウトなしで順に受け取る用（テスト・内部利用）。`__anext__()` を wait_for で包まないこと。"""
+        """タイムアウトなしで順に受け取る用（テスト・内部利用）。あふれたら終わる。`__anext__()` を wait_for で包まないこと。"""
         q = self.attach(meeting_id)
         try:
-            while True:
-                yield await q.get()
+            while (event := await q.get()) is not None:
+                yield event
         finally:
             self.detach(meeting_id, q)
 
     def subscriber_count(self, meeting_id: str) -> int:
         return len(self._subs.get(meeting_id, ()))
 ```
+
+購読のキュー（`EventBroker`）は上限（256 件）を持つ。読み取りの遅い購読があふれたら、最後に終わりの印（`None`）を入れて購読を外し、SSE（§21.5）は接続を閉じる。画面はつなぎ直し、`open` のたびの補完（ブラウザ側 §8）で状態とジョブの全件を取り直す。古いイベントだけを落として接続を続けると、補完が走らず、画面は欠けたことに気づかないまま古い状態を出し続ける。
 
 `ModelSelection` は起動時に 1 回作るだけでは足りない。サーバーの起動後に変わるもの（後から起動した Ollama、後から配置・取得した Whisper モデル、`PUT /v1/settings` の変更）を選び直す関数を `jobs/selection.py` に置く。呼ぶ場所は次のとおり。
 
@@ -2689,10 +2723,10 @@ from typing import Any
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import Job
-from ..hw.tiers import downgrade_stt, is_smaller_stt
+from ..hw.tiers import STT_DOWNGRADE_ORDER, downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import AppContext
-from .retry import JobError, decide, normalize_exception
+from .retry import JobError, backoff_ms, decide, normalize_exception
 from .selection import may_overlap
 
 log = logging.getLogger(__name__)
@@ -2858,15 +2892,11 @@ class JobRunner:
                     return  # 旧ワーカーの報告は無視（基本設計 §9.3）
                 if not d.consume_attempt:
                     conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
+                ran_with = err.stt_model or job.model_name
                 if err.error_class == "OOM" and job.job_type == "transcribe_chunk":
-                    self._downgrade_stt(conn, job, err.stt_model or job.model_name)
+                    self._downgrade_stt(conn, job, ran_with)
                 if d.next_status == "failed":
-                    # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
-                    failed_row = repo.get_job(conn, job.id)
-                    followup = pipeline.on_job_failed(conn, job)
-                    if repo.get_job(conn, job.id) is None:
-                        removed = failed_row
+                    followup, removed = self._settle_failed(conn, job, err, ran_with, now)
                 elif job.job_type == "synthesize_minutes":
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
@@ -2877,6 +2907,21 @@ class JobRunner:
                 events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
         self._publish(events)
+
+    @staticmethod
+    def _settle_failed(conn, job: Job, err: JobError, ran_with: str | None, now: int) -> tuple[str | None, Job | None]:  # type: ignore[no-untyped-def]
+        """failed と記録したジョブの後続処理。_on_failure の書き込みトランザクションの中で、モデルを落とした後（_downgrade_stt）に呼ぶ。
+
+        戻り値は（後続処理で作ったジョブの id, 後続処理が消した failed の行の控え）。流すのは呼び出し側がコミットの後に行う。
+        再試行できる失敗の回数切れで、会議のモデルが使ったモデル（ran_with）より小さければ、failed にせずにそのモデルで続ける
+        """
+        if err.retryable and pipeline.retry_on_smaller_model(conn, job, ran_with, now + backoff_ms(job.attempts)) is not None:
+            return None, None
+        # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
+        # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
+        failed_row = repo.get_job(conn, job.id)
+        followup = pipeline.on_job_failed(conn, job)
+        return followup, failed_row if repo.get_job(conn, job.id) is None else None
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -2893,11 +2938,12 @@ class JobRunner:
         落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
         2 件目は既に落とした後なので会議のモデルを変えない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
         ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
+        会議のモデルが未記録なら ran_with から落とす。今の設定で選んだモデルは、ジョブを作った後に変わっていることがある。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
         meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
-        current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
+        current = (m.stt_model_used if m else None) or ran_with or (self.ctx.models.stt.name if self.ctx.models.stt else None)
         if current is None:
             return
         if ran_with is not None and ran_with != current:
@@ -2910,9 +2956,12 @@ class JobRunner:
         if nxt is None:
             return
         repo.update_meeting(conn, meeting_id, stt_model_used=nxt)
+        # 落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、大きい方へ変えない
+        larger = STT_DOWNGRADE_ORDER[:STT_DOWNGRADE_ORDER.index(nxt)]
         conn.execute(
-            "UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')",
-            (nxt, meeting_id),
+            f"""UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')
+                AND (model_name IS NULL OR model_name IN ({','.join('?' for _ in larger)}))""",
+            (nxt, meeting_id, *larger),
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 
@@ -2982,6 +3031,8 @@ class JobRunner:
 
 `run_once` は、lease した STT のジョブのモデルを、同じトランザクションの中で会議のモデルに合わせる（`_follow_downgrade`）。OOM で会議のモデルを落としたとき（§15）、一括更新が変えるのは待機中の行だけで、そのとき実行中・`failed` だったジョブの行には前のモデルが残る。その行は、lease 切れの回収（§14）・OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使う側の 1 か所で合わせる。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。
 
+回数切れの判定（`retry.decide`・`repo.fail_exhausted_expired`）は会議のモデルを見ないので、最後の試行の間に会議のモデルが落とされると、落とした後のモデルを一度も試さないまま `failed` になり、次の lease が無いので `_follow_downgrade` にも届かない。そこで、再試行できる失敗の回数切れ（Runner の `_settle_failed`）と lease 切れの回数切れ（§14）は、後続処理の前に `pipeline.retry_on_smaller_model` を通す。会議のモデルが、その試行のモデルより小さければ、そのモデルの `retrying` に戻す。続けるたびにモデルは必ず小さくなるので、モデルの段数を超えては続かない。試行回数は戻さない（`attempts` は旧ワーカーを見分ける番号でもある）。使ったモデルが分からないとき（`model_name` の無い手動 STT のジョブの、lease 切れと、推論の前の失敗）は戻さず、`failed` にして利用者の再試行を待つ。
+
 Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は要約のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
 
 ---
@@ -2994,7 +3045,7 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | --- | --- | --- |
 | 要約（`synthesize_minutes`）で、試行が控えた版（`input_transcript_version`）が今の会議の `transcript_version` と違う | 回数を問わず `pending` に戻し、試行回数も戻す（`repo.list_expired_stale_summaries` → `repo.requeue_job`。下の 2 つより先に、lease を外す前に行う） | 合成の途中でワーカーが落ちた間に merge が版を進めていれば、古い版に対する試行である（§12.7。Runner `_on_failure` の版の比較と同じ）。回数切れで `failed` にすると会議も `failed` になり、新しい版の要約は利用者が再試行するまで作られない。版は `handle_summary` が合成の前に控え、`lease_job` が消す。控える前に落ちた試行（`NULL`）は比べず、下の規則で回数を数える（前の試行の版で比べると、落ち続ける試行を回数を戻して際限なく繰り返す）。要約をコミットした試行は対象外：`handle_summary` は要約と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`。lease は Runner の `finish_job` が外す）ので、`finish_job` の前に落ちても、この行と下の 2 つのどれにも当たらない（戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る） |
 | `attempts < max_attempts` | `pending` に戻す（`repo.sweep_expired`） | ワーカーが落ちた・固まった。別のワーカーがやり直す |
-| `attempts >= max_attempts` | `failed`（`error_class = INTERNAL`）にし、`pipeline.on_job_failed()` を呼ぶ（`repo.fail_exhausted_expired`） | lease 切れは Runner の失敗処理（`retry.decide` の回数判定）を通らない。回数を見ずに戻すと、実行するたびにプロセスごと落とすジョブが、サーバーを起動し直すたびに永久に実行される。`attempts` は lease のたびに進むので、上限と比べられる |
+| `attempts >= max_attempts` | `failed`（`error_class = INTERNAL`）にし、`pipeline.on_job_failed()` を呼ぶ（`repo.fail_exhausted_expired`）。STT で、会議のモデルが行の `model_name` より小さければ、その前にそのモデルの `retrying` に戻す（`pipeline.retry_on_smaller_model`。§13.2） | lease 切れは Runner の失敗処理（`retry.decide` の回数判定）を通らない。回数を見ずに戻すと、実行するたびにプロセスごと落とすジョブが、サーバーを起動し直すたびに永久に実行される。`attempts` は lease のたびに進むので、上限と比べられる |
 
 `failed` になったジョブの後続処理は、ハンドラが失敗した場合（Runner の `_on_failure`）と同じ `pipeline.on_job_failed()` を通る。ジョブ種別ごとの状態は次のとおり。
 
@@ -3025,6 +3076,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from pathlib import Path
 
 from ..db import repo
@@ -3074,8 +3126,24 @@ def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
     return all(pipeline.chunk_file_intact(data_dir, c) for c in chunks)
 
 
+def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:
+    """lease が切れ、試行回数も使い切ったジョブを failed にする。戻り値は（failed にしたもの, 落とした後のモデルの再試行に戻したもの）。
+
+    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）
+    """
+    failed: list[Job] = []
+    resumed: list[Job] = []
+    for job in repo.fail_exhausted_expired(conn, now):
+        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name, now)
+        if waiting is None:
+            failed.append(job)
+        else:
+            resumed.append(waiting)
+    return failed, resumed
+
+
 async def sweep_once(db: Database, events: EventBroker) -> int:
-    """lease が切れたジョブを回収する。戻り値は回収した件数（pending に戻した数 + 回数切れで failed にした数）。"""
+    """lease が切れたジョブを回収する。戻り値は回収した件数（待機に戻した数 + 回数切れで failed にした数）。"""
     async with db.write() as conn:
         now = now_ms()
         # 要約は、合成に使った版（handle_summary が控える）から transcript が進んでいれば古い版に対する試行なので、回数切れでも
@@ -3089,20 +3157,20 @@ async def sweep_once(db: Database, events: EventBroker) -> int:
                 if requeued_job is not None:
                     stale.append(requeued_job)
         # 回数を使い切ったものは pending に戻さず failed にする（落ち続けるジョブを永久に実行しない。§8 fail_exhausted_expired）
-        exhausted = repo.fail_exhausted_expired(conn, now)
+        exhausted, downgraded = _fail_exhausted(conn, now)
         followups: list[Job] = []   # on_job_failed が作ったジョブ（Phase 3 の分離の失敗で作る merge）。行はトランザクションの中で読む
         for job in exhausted:
             followup_id = pipeline.on_job_failed(conn, job)
             followup = repo.get_job(conn, followup_id) if followup_id is not None else None
             if followup is not None:
                 followups.append(followup)
-        requeued = stale + repo.sweep_expired(conn, now)
+        requeued = stale + downgraded + repo.sweep_expired(conn, now)
         if requeued or exhausted:
             repo.record_metric(conn, "lease_expired", len(requeued) + len(exhausted))
         if exhausted:
             repo.record_metric(conn, "lease_expired_exhausted", len(exhausted))
         # 流す内容はトランザクションの中で確定させる。コミット後に読み直すと、読み取りの失敗でイベントが失われ、
-        # 次の周は回収済みのジョブを選ばないので二度と流れない。ジョブは RETURNING の行（on_job_failed は回収したジョブの行を変えない）と、
+        # 次の周は回収済みのジョブを選ばないので二度と流れない。ジョブは更新した後の行（on_job_failed は回収したジョブの行を変えない）と、
         # on_job_failed が作ったジョブ（流さないと lease されるまで pending の行がイベントに出ない）
         jobs = exhausted + requeued + followups
         meetings = {j.meeting_id: repo.get_meeting(conn, j.meeting_id) for j in jobs}
@@ -3145,9 +3213,10 @@ stateDiagram-v2
     pending --> leased : repo.lease_job（UPDATE ... RETURNING）
     leased --> processing : repo.mark_processing
     processing --> completed : repo.finish_job(status=completed)
-    processing --> retrying : retry.decide → retrying
+    processing --> retrying : retry.decide → retrying。STT の回数切れで会議のモデルの方が小さければ pipeline.retry_on_smaller_model（sweeper.sweep_once も同じ）
     processing --> failed : retry.decide → failed
     retrying --> pending : lease_job の next_run_at <= now 条件で再取得（状態列は retrying のまま lease される）
+    leased --> retrying : sweeper.sweep_once（STT の回数切れで会議のモデルの方が小さい。pipeline.retry_on_smaller_model）
     leased --> pending : sweeper.sweep_once（attempts < max_attempts）
     processing --> pending : sweeper.sweep_once（attempts < max_attempts）
     processing --> pending : handlers.handle_summary → repo.requeue_job（合成の間に transcript の版が進んだ）。合成・検証の失敗で版が進んでいれば runner._on_failure → repo.requeue_job
@@ -3164,10 +3233,11 @@ stateDiagram-v2
 | 遷移 | 実装 | 補足 |
 | --- | --- | --- |
 | `retrying → pending` | 明示的な UPDATE はない。`lease_job` が `status IN ('pending','retrying') AND next_run_at <= now` で直接 `leased` にする | 基本設計 §9.1 の `retrying → pending` は論理遷移。DB 上は `retrying → leased` |
-| `OOM` 時のダウングレード | `JobRunner._downgrade_stt` | `meetings.stt_model_used` と、未実行 `transcribe_chunk` の `model_name` を一括更新。落とす前から走っていたジョブの完了（`handle_transcribe`）は、会議のモデルを書き込みトランザクションの中で読み直し、未記録のときだけ記録する（STT の前に読んだ値で決めると、落としたモデルを元に戻す）。落とす前のモデルは、`handle_transcribe` が失敗に付けた、推論に使ったモデル（`JobError.stt_model`）で決める。手動 STT のジョブは `model_name` が無く、行だけを見ると、並行した 2 件の OOM で 2 段落ちる。並行した 2 件目は会議のモデルを変えないが、そのジョブの行には落とす前のモデルが残っている（一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。合わせないと前のモデルで OOM を繰り返し、回数切れで `failed` になって merge を止める。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。OOM 以外で待機に戻ったジョブ（lease 切れの回収・時間切れ・利用者の再試行）は、次の lease で合わせる（§13 `_follow_downgrade`） |
+| `OOM` 時のダウングレード | `JobRunner._downgrade_stt` | `meetings.stt_model_used` と、未実行 `transcribe_chunk` の `model_name` を一括更新。落とす前から走っていたジョブの完了（`handle_transcribe`）は、会議のモデルを書き込みトランザクションの中で読み直し、未記録のときだけ記録する（STT の前に読んだ値で決めると、落としたモデルを元に戻す）。落とす前のモデルは、`handle_transcribe` が失敗に付けた、推論に使ったモデル（`JobError.stt_model`）で決める。会議のモデルが未記録のときも同じで、今の設定で選んだモデルからは決めない（ジョブを作った後に大きいモデルへ変えていると、1 段も落とさずに同じモデルで OOM を繰り返す）。一括更新は、落とした後のモデルより小さいモデルで待っているジョブを変えない。手動 STT のジョブは `model_name` が無く、行だけを見ると、並行した 2 件の OOM で 2 段落ちる。並行した 2 件目は会議のモデルを変えないが、そのジョブの行には落とす前のモデルが残っている（一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。合わせないと前のモデルで OOM を繰り返し、回数切れで `failed` になって merge を止める。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。OOM 以外で待機に戻ったジョブ（lease 切れの回収・時間切れ・利用者の再試行）は、次の lease で合わせる（§13 `_follow_downgrade`） |
 | `MODEL_MISSING` / `PROVIDER_UNREACHABLE` | `retry.decide` が `consume_attempt=False`。Runner が `attempts` を戻す | 無期限 retry。5 分間隔 |
 | 音声の読み取りの枠が無い（`ReadSlotBusyError`。`TIMEOUT` として記録） | 同上（`JobTimeoutError` の子で `counts_attempt = False`） | 無期限 retry。5 分間隔。読み取りを始めていないので、ファイルが無事かは分からない。回数を使うと、止まった読み取りが枠を占める間に無事なファイルのジョブまで回数切れの `failed` になる。STT が Overlap に使う前の Chunk の読み取りは例外で、再試行にせず Overlap なしで続ける（`handle_transcribe` が `JobTimeoutError` として捕まえる） |
 | 旧ワーカーの完了報告 | `repo.finish_job` の `lease_owner` + `attempts` 条件が 0 行 | Sweeper で回収後の二重完了を防ぐ |
+| STT の回数切れで、会議のモデルの方が小さい | `pipeline.retry_on_smaller_model`（Runner の `_settle_failed` と `sweeper.sweep_once` が、`on_job_failed` の前に呼ぶ） | 落とした後のモデルを試さないまま Chunk が `failed` になり、merge を止める（§13.2）。再試行しない失敗（`INVALID_AUDIO`）は対象外 |
 | lease 切れで回数切れ | `repo.fail_exhausted_expired` → `pipeline.on_job_failed` | `failed` の後続処理（Chunk を `failed` にする、会議を `failed` にする）は Runner の `_on_failure` と同じ関数を通る（§14） |
 | 旧ワーカーの結果書き込み | `repo.insert_segments` が `lease_is_current` で弾く | 失効した結果が UNIQUE 行を先取りし、正規の再試行の結果が捨てられるのを防ぐ |
 | 旧ワーカーの VAD 書き込み | `handlers.handle_vad` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば Chunk も `on_vad_completed` も書かない（モデル未配置の分岐も同じ） | 回数切れで `failed` になった vad ジョブを残したまま Chunk が進む |
@@ -5311,7 +5381,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     try:
         result = await ctx.stt.transcribe(req, timeout_s)
     except asyncio.TimeoutError as e:
-        raise JobTimeoutError(f"stt timeout after {timeout_s:.0f}s") from e
+        timed_out = JobTimeoutError(f"stt timeout after {timeout_s:.0f}s")
+        timed_out.stt_model = model_name       # 回数切れなら、Runner がこれより小さいモデルで続けられるかを決める（下と同じく、行からは読めない）
+        raise timed_out from e
     except Exception as exc:
         # 推論に使ったモデルを失敗に付けて投げる。手動 STT のジョブは model_name が無く、Runner はどのモデルの失敗かを行から読めない
         # （OOM で落とすのはモデル 1 つにつき 1 段。_downgrade_stt）
@@ -5666,6 +5738,7 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | 対象 | 規則 | 違反時 |
 | --- | --- | --- |
 | `meetingId`（作成の本文、PUT・一覧・確定の URL） | `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` に完全一致 | `422 VALIDATION`。**ファイルパスに使う値**なので、`..` を通すと `DELETE /v1/meetings/{id}`（§21.3）の `rmtree` がデータディレクトリの外側に届く |
+| 作成の応答の `status` | Phase 1 の契約の値（`created` / `recording` / `finalizing` / `finalized`）だけを返す。確定後の会議は、処理がどこまで進んでいても（`transcribing`〜`failed`）`finalized`。今の状態は `GET /meetings/{id}` が返す | ―。確定の応答を受け取れなかった（応答の喪失・`meeting.json` の書き出しの失敗）ブラウザは、会議の登録からやり直して確定を再送する（Phase 1 §22）。起動時の回収（`resume_finalized`）が進めた会議も同じ。処理の状態をそのまま返すと、ブラウザは壊れた応答として扱い、冪等な確定の再送に届かないまま「確定待ち」で止まる |
 | 作成の `meetingId` の重なり | 大文字小文字だけが違う ID の会議と、録音のディレクトリが同じ実体にならない（`_shares_recordings`。`DELETE` と同じ `samefile` で見る。同じ ID の再送は冪等） | `422 VALIDATION`。大文字小文字を区別しないファイルシステム（macOS・Windows の既定）では録音のディレクトリが同じになり、片方の `DELETE` がもう片方の録音を消す。区別するファイルシステムでは別のディレクトリなので、Phase 1 と同じく作れる |
 | 作成の数値 | `sessionStartEpochMs` ≥ 0、`nativeSampleRate` > 0、`consentConfirmedAt` ≥ 0 | `422 VALIDATION` |
 | PUT の URL | `source` は `mic` / `system`、`sequenceNo` ≥ 0 | `422 VALIDATION` |
@@ -5834,7 +5907,10 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
         failed = await _sync_stored(ctx, rel)
         if failed is not None:
             return failed
-    body = {"meetingId": current.id, "status": current.status, "dataPath": f"recordings/{current.id}"}
+    # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
+    # （transcribing など）をそのまま返すと、壊れた応答として扱われて確定の再送に届かず、「確定待ち」のまま止まる。今の状態は GET /meetings/{id} が返す
+    status = current.status if current.status in OPEN_STATUSES else "finalized"
+    body = {"meetingId": current.id, "status": status, "dataPath": f"recordings/{current.id}"}
     return JSONResponse(body, status_code=201 if created else 200)
 
 
@@ -6139,7 +6215,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 | エンドポイント | 前提 | 満たさないとき | 理由 |
 | --- | --- | --- | --- |
 | `POST …/transcript/rerun` | 会議が確定後（`transcribing`〜`failed`）。`sttModel` は `null` か配置済みのモデル | 422 `VALIDATION` | 確定前に通すと会議が `transcribing` に進み、以後の Chunk の PUT が 409 になる（録音の保存が止まる）。未配置のモデルは、全 Chunk が `MODEL_MISSING` の待機に入り、前の版のまま transcript が進まない。受け付けたら、作り直したジョブの全件（`jobs`。§21.4）と、戻した状態（`transcribing`。`meeting_status`）を、この順でコミットの後に流す |
-| `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る。作ったジョブはコミットの後に `job` で流す |
+| `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る。今のジョブの全件（作った transcribe を含み、消した merge を含まない）を、コミットの後に `jobs` で流す（§21.4） |
 | `PUT /v1/settings` | `language` は `ja` / `en` / `auto`、`sttModel` は Whisper のモデル名、`vadSamplingRatio` は 0〜1（`common.clean_settings`） | 422 `VALIDATION`。1 つも保存しない | `sttModel` / `llmModel` の空文字は「指定を外して自動選定に戻す」。変更したら `refresh_stt` / `refresh_llm` で選定をやり直す（§13.1） |
 | `POST …/jobs/exclude-failed`（§21.4） | 会議が存在し、確定後（`transcribing`〜`failed`） | 404 `NOT_FOUND`。確定前は 422 `VALIDATION` | 会議を確かめないと外部キー違反で 500 になる。確定前に通すと、Chunk がまだ 1 件も無い録音中の会議に merge が作られて `transcribed` に進み、以後の Chunk の PUT が 409 になる。0 件で確定した会議の merge は `on_finalized` が作る（§12） |
 | `DELETE /v1/meetings/{id}` | `If-Match` に会議の世代（`GET /meetings`・`GET /meetings/{id}` の `generation`）。会議が存在し、世代が同じ。録音（`recordings/{id}/`）を、大文字小文字だけが違う ID の別の会議と共有していない。録音を消せる | `If-Match` が無ければ 428 `VALIDATION`。会議が無い・世代が違えば 404 `NOT_FOUND`。共有していれば 422 `VALIDATION`。録音を消せなければ 500 `INTERNAL` で、会議は残る | 会議 ID だけで受けると、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す。世代が違えば指した会議はもう無い（削除は済んでいる）ので 404 を返し、途中で失敗した削除は行と世代が残るので同じ要求でやり直せる。録音を消してから会議の行を消し、どちらも同じ書き込みロックの中で行う。行を先に消すと、録音の削除に失敗した・途中で落ちたときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。行が残っていれば、もう一度の削除でやり直せる。録音が既に無いときは消せたものとして扱う（前の削除が録音を消した後に落ちた）。消せなかった理由はサーバーのログに残る（§21.1）。ディレクトリの共有は、作成時に断る（§21.2）ので、その検査より前からある行だけに起こる。実体が同じか（`samefile`）で見るので、大文字小文字を区別するファイルシステムでは断らない。作成の応答（Phase 1 §12 の契約）には世代を足さない |
@@ -6391,10 +6467,9 @@ async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int
         # 要約は自動では作り直さない（会議は transcribed に戻る。利用者が再生成を選ぶ）
         repo.delete_finished_job(conn, meeting_id, "merge_transcript")
         repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
-        events = job_events(conn, [job_id])
-    # コミットの後に流す（retry と同じ。流さないと、ジョブは lease されるまでイベントに出ない）
-    for target, event in events:
-        ctx.events.publish(target, event)
+        replaced = jobs_event(conn, meeting_id)
+    # コミットの後に、今の全件を流す（rerun と同じ）。作ったジョブだけを流すと、消した merge の行が画面に残る（この STT が失敗すれば作り直されない）
+    ctx.events.publish(meeting_id, replaced)
     return {"jobId": job_id}
 
 
@@ -6422,7 +6497,7 @@ async def put_settings(req: SettingsPutRequest, request: Request) -> Any:
 
 `retry` と `exclude-failed` は、変えたジョブを `job` イベントで流す（`retry` は `pending` に戻した行、`exclude-failed` は `cancelled` にした行と、それで作った merge）。流す行は書き込みトランザクションの中で読んで確定し、コミットの後に流す（§13 と同じ）。流さないと、別の画面は、ワーカーが拾うまで（ほかのジョブが走っている間）`failed` のままになる。`exclude-failed` は `updated_at` も進める（画面は `updatedAt` の古い行を捨てる）。要約の再生成（`pending` に戻した行）と無音 Chunk の手動 STT（作った行。どちらも §21.3）も、同じ `job_events` で流す。
 
-STT の再実行（§21.3）はジョブを行ごと作り直し、前の id が消える。`job` イベントは 1 件の今の状態しか伝えないので、会議の今のジョブの全件を `jobs` イベント（`jobs_event`。各行は `job` と同じ形）で流し、画面のジョブを置き換えさせる。1 つのイベントにまとめるのは、「消した」と 1 件ずつの `job` に分けると、長い会議（2 時間・2 系統で約 480 件）では購読のキューの上限（256 件。§13 `EventBroker`）を超え、先に入れた「消した」が落ちるため。merge・要約の 1 行だけを消して作り直す経路（`repo.delete_finished_job`。手動 STT・撮り直しの後の merge）では流さない。会議単位のジョブは種別ごとに 1 行だけなので、画面は作り直した行を受けたときに前の行と入れ替える（ブラウザ側 §11 `putJob`）。既知の制限：作り直すまでの間（手動 STT の実行中など）は、消した merge の行が画面に残る。それが `failed` の行なら、画面からの再試行は 422 になる（作り直した行が届くか、つなぎ直すと消える）。
+STT の再実行（§21.3）はジョブを行ごと作り直し、無音 Chunk の手動 STT（§21.3）は完了済みの merge を消すので、どちらも前の id が消える。`job` イベントは 1 件の今の状態しか伝えないので、会議の今のジョブの全件を `jobs` イベント（`jobs_event`。各行は `job` と同じ形）で流し、画面のジョブを置き換えさせる。1 つのイベントにまとめるのは、「消した」と 1 件ずつの `job` に分けると、長い会議（2 時間・2 系統で約 480 件）ででは購読のキューの上限（256 件。§13 `EventBroker`）を超え、接続を閉じてつなぎ直すことになるため。merge・要約の 1 行だけを消して作り直す経路（`repo.delete_finished_job`。撮り直しの完了の後の merge など）では流さない。会議単位のジョブは種別ごとに 1 行だけなので、画面は作り直した行を受けたときに前の行と入れ替える（ブラウザ側 §11 `putJob`）。既知の制限：撮り直しの完了で merge を消したが、ほかの Chunk が終わっていないので作り直せない間は、消した merge の行が画面に残る。それが `failed` の行なら、画面からの再試行は 422 になる（作り直した行が届くか、つなぎ直すと消える）。
 
 ```python
 # minutes_local/api/routes_jobs.py
@@ -6459,7 +6534,7 @@ def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
     """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
 
     1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
-    先に入れた「消した」が落ちる
+    接続を閉じてつなぎ直すことになる
     """
     return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
 
@@ -6626,6 +6701,8 @@ async def events(meeting_id: str, request: Request) -> StreamingResponse:
                 except asyncio.TimeoutError:
                     yield b": keepalive\n\n"
                     continue
+                if ev is None:
+                    break       # 購読があふれた。接続を閉じ、画面につなぎ直させて補完させる（EventBroker._end）
                 yield format_event(ev).encode("utf-8")
         finally:
             ctx.events.detach(meeting_id, q)
@@ -8518,6 +8595,34 @@ async def test_first_finalize_wins_and_resend_does_not_republish_status(client: 
         assert repo.get_meeting(conn, "m-1").ended_at == 2000
     statuses = [ev["status"] for ev in published if ev.get("type") == "meeting_status"]
     assert statuses == ["transcribing"]                                              # 再送では流さない
+
+
+@pytest.mark.parametrize("status", ["transcribing", "transcribed", "summarizing", "completed", "failed"])
+async def test_reregistering_a_finalized_meeting_answers_finalized(client: httpx.AsyncClient, ctx: AppContext, status: str) -> None:
+    """確定の応答が失われると、ブラウザは会議の登録からやり直す（Finalizer → MeetingRegistrar）。登録の応答は Phase 1 の契約の値だけで返す。
+    処理の状態をそのまま返すと、ブラウザは壊れた応答として扱い、確定の再送まで進めずに「確定待ち」のまま止まる。"""
+    # Arrange: サーバーは確定済みで、処理が status まで進んでいる
+    await client.post("/v1/meetings", json=MEETING)
+    await _raw_put(client)
+    assert (await finalize(client, "m-1", mic=1)).status_code == 200
+    async with ctx.db.write() as conn:
+        repo.set_meeting_status(conn, "m-1", status)  # type: ignore[arg-type]
+    with ctx.db.read() as conn:
+        jobs = repo.list_jobs(conn, "m-1")
+    # Act
+    registered = await client.post("/v1/meetings", json=MEETING)
+    finalized = await finalize(client, "m-1", mic=1)
+    # Assert: 確定済みとして受け取れ、処理は巻き戻らない
+    assert (registered.status_code, registered.json()["status"]) == (200, "finalized")
+    assert (finalized.status_code, finalized.json()["status"]) == (200, "finalized")
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == status and repo.list_jobs(conn, "m-1") == jobs
+
+
+async def test_reregistering_an_open_meeting_keeps_its_status(client: httpx.AsyncClient) -> None:
+    """確定前の会議を「確定済み」と返さない。"""
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await client.post("/v1/meetings", json=MEETING)).json()["status"] == "recording"
 
 
 async def test_meeting_without_chunks_completes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
@@ -12650,6 +12755,8 @@ async def test_reduce_response_of_the_helper_keeps_evidence_and_passes_validatio
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
@@ -12665,7 +12772,29 @@ from minutes_local.stt.fake_provider import FakeSTTProvider
 from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm, valid_summary_response
 
 
-async def test_event_broker_delivers_and_drops_when_full() -> None:
+async def _rest(stream: AsyncIterator[Any]) -> list[Any]:
+    """終わるまでの残り。終わらない不具合でテストが止まらないよう、呼び出し側で wait_for を付ける。"""
+    return [item async for item in stream]
+
+
+async def test_event_broker_ends_the_subscription_when_the_queue_overflows() -> None:
+    """あふれた購読は終わらせる。古いイベントだけを落として続けると、受け手は欠けたことに気づかない。上限は超えない。"""
+    # Arrange: 遅い購読者（slow）と、同じ会議を見ている普通の購読者（other）
+    broker = EventBroker(max_queue=2)
+    slow, other = broker.attach("m"), broker.attach("m")
+    # Act
+    for n in (1, 2, 3, 4):
+        broker.publish("m", {"type": "job", "n": n})
+        assert other.get_nowait() == {"type": "job", "n": n}              # ほかの購読には影響しない
+    # Assert: 入っていた分の後に終わりの印が来て、以後のイベントは入らない
+    assert slow.qsize() == 2
+    assert slow.get_nowait() == {"type": "job", "n": 2} and slow.get_nowait() is None
+    assert broker.subscriber_count("m") == 1
+    broker.detach("m", slow)                                              # SSE の後始末。2 回目でも構わない
+    assert broker.subscriber_count("m") == 1
+
+
+async def test_event_broker_subscribe_delivers_and_stops_after_overflow() -> None:
     broker = EventBroker(max_queue=2)
     gen = broker.subscribe("m")
     task = asyncio.create_task(gen.__anext__())
@@ -12674,10 +12803,34 @@ async def test_event_broker_delivers_and_drops_when_full() -> None:
     assert (await task)["n"] == 1
     for n in (2, 3, 4):
         broker.publish("m", {"type": "job", "n": n})
-    assert (await gen.__anext__())["n"] == 3                              # 古い 2 は落ちる
-    assert (await gen.__anext__())["n"] == 4
-    await gen.aclose()
+    assert [ev["n"] for ev in await asyncio.wait_for(_rest(gen), 1)] == [3]   # あふれたら終わる（待ち続けない）
     assert broker.subscriber_count("m") == 0
+
+
+async def test_sse_stream_closes_when_the_subscriber_falls_behind(ctx: AppContext) -> None:
+    """購読があふれたら接続を閉じる。開いたままだと、画面はつなぎ直さず（open が来ず）、落ちたイベントを補完で取り戻せない。"""
+    # Arrange: 読み取りの遅い画面
+    from types import SimpleNamespace
+
+    from minutes_local.api import sse
+
+    async def is_disconnected() -> bool:
+        return False
+
+    ctx.events = EventBroker(max_queue=2)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(ctx=ctx)), is_disconnected=is_disconnected)
+    body = (await sse.events("m-1", request)).body_iterator  # type: ignore[arg-type]
+    first = asyncio.create_task(body.__anext__())
+    await asyncio.sleep(0)
+    ctx.events.publish("m-1", {"type": "job", "n": 0})
+    await asyncio.wait_for(first, 1)
+    # Act: 読まれないうちに上限を超える
+    for n in (1, 2, 3):
+        ctx.events.publish("m-1", {"type": "job", "n": n})
+    rest = await asyncio.wait_for(_rest(body), 1)
+    # Assert: ストリームが終わり、購読も残らない
+    assert rest == [format_event({"type": "job", "n": 2}).encode()]
+    assert ctx.events.subscriber_count("m-1") == 0
 
 
 async def test_sse_stream_survives_keepalive(ctx: AppContext, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -12987,6 +13140,7 @@ import pytest
 
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
+from minutes_local.db.models import Job
 from minutes_local.hw import tiers
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
@@ -13466,6 +13620,157 @@ async def test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once
         assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
 
 
+@pytest.mark.parametrize("selected", ["medium", "tiny"])
+async def test_downgrade_starts_from_the_model_that_ran_out_of_memory(client: httpx.AsyncClient, ctx: AppContext, selected: str) -> None:
+    """会議のモデルが未記録なら、落とす前のモデルは OOM になったジョブが使ったモデル。今の設定で選んだモデルで決めると、ジョブを作った後に設定を
+    変えた会議で落とす段を誤る（大きいモデルに変えていれば 1 段も落とさず、同じモデルで OOM を繰り返す）。"""
+    # Arrange: small で走っている間に、利用者が設定のモデルを変えた
+    r1, _, (j1, _j2) = await _two_leased_transcribe_jobs(client, ctx)
+    ctx.models.installed_stt = {"medium", "small", "base", "tiny"}
+    ctx.models.stt = tiers.stt_candidate(ctx.models.tier, selected, None)
+    # Act
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    # Assert: small の 1 段下
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
+        assert (repo.get_job(conn, j1.id).status, repo.get_job(conn, j1.id).model_name) == ("retrying", "base")
+
+
+async def test_downgrade_does_not_move_waiting_jobs_to_a_larger_model(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、そのままのモデルで走らせる。"""
+    # Arrange: 2 件目は tiny で待っている
+    r1, _, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'pending', model_name = 'tiny', lease_owner = NULL, lease_until = NULL WHERE id = ?", (j2.id,))
+    # Act
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base" and repo.get_job(conn, j2.id).model_name == "tiny"
+
+
+async def _on_last_attempt(ctx: AppContext, job: Job) -> Job:
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = attempts WHERE id = ?", (job.id,))
+        last = repo.get_job(conn, job.id)
+    assert last is not None
+    return last
+
+
+@pytest.mark.parametrize("ended_by", ["oom", "timeout", "lease-expired"])
+async def test_last_attempt_still_tries_the_smaller_model_a_peer_selected(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider,
+                                                                          monkeypatch: pytest.MonkeyPatch, ended_by: str) -> None:
+    """最後の試行の間に、並行したジョブの OOM で会議のモデルが落とされていれば、回数切れでも落とした後のモデルで続ける。failed にすると、
+    会議が選んだモデルを一度も試さないまま、その Chunk が merge を止める。"""
+    # Arrange: 2 件目は small の最後の試行。その間に 1 件目の OOM で会議を base に落とす
+    r1, r2, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    j2 = await _on_last_attempt(ctx, j2)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    published: list[dict] = []  # type: ignore[type-arg]
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    # Act
+    if ended_by == "lease-expired":
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (j2.id,))
+        assert await sweep_once(ctx.db, ctx.events) == 1
+    else:
+        await r2._on_failure(j2, OOMError("out of memory") if ended_by == "oom" else JobTimeoutError("stt timeout"), 0)
+    # Assert: 待機に戻り、Chunk は failed にならない。戻した行を流す
+    with ctx.db.read() as conn:
+        waiting = repo.get_job(conn, j2.id)
+        assert (waiting.status, waiting.model_name, waiting.lease_owner) == ("retrying", "base", None)
+        assert repo.get_chunk(conn, j2.chunk_id).stt_status != "failed"
+    assert [(e["job"]["id"], e["job"]["status"], e["job"]["model_name"]) for e in published if e["type"] == "job"] == [(j2.id, "retrying", "base")]
+    # Act / Assert: 次の実行は base で、会議は最後まで進む。試行回数（fencing token）は戻さない
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    await r2.run_until_idle()
+    assert {c.model_name for c in stt_provider.calls} == {"base"}
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).attempts == j2.attempts + 1
+        assert repo.get_meeting(conn, "m-1").status == "completed"
+
+
+async def test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """手動 STT のジョブは行に model_name が無い。推論が時間切れになったときも、使ったモデルを失敗に付けて、小さいモデルがあるかを決められるようにする。"""
+    # Arrange: 最後の試行（small）の間に、会議のモデルが base に落とされる
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    runner = JobRunner(ctx, HANDLERS)
+    await runner.run_until_idle()
+    job_id = (await client.post("/v1/meetings/m-1/chunks/mic/0/transcribe")).json()["jobId"]
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = 1 WHERE id = ?", (job_id,))
+
+    async def timed_out(req: STTRequest, timeout_s: float) -> STTResult:
+        assert req.model_name == "small"
+        async with ctx.db.write() as conn:
+            repo.update_meeting(conn, "m-1", stt_model_used="base")
+        raise asyncio.TimeoutError
+    monkeypatch.setattr(ctx.stt, "transcribe", timed_out)
+    # Act
+    assert await runner.run_once()
+    # Assert
+    with ctx.db.read() as conn:
+        job = repo.get_job(conn, job_id)
+    assert (job.status, job.error_class, job.model_name) == ("retrying", "TIMEOUT", "base")
+
+
+async def test_exhausted_job_fails_once_there_is_no_smaller_model_left(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回数切れの後に続けるのは、使ったモデルより小さいモデルがある間だけ。どのモデルでも OOM になるジョブを、いつまでも実行しない。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    runner = JobRunner(ctx, HANDLERS)
+    assert await runner.run_once()                                    # vad → transcribe（small）
+    used: list[str] = []
+
+    async def out_of_memory(req: STTRequest, timeout_s: float) -> STTResult:
+        used.append(req.model_name)
+        raise OOMError("out of memory")
+    monkeypatch.setattr(ctx.stt, "transcribe", out_of_memory)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = 1 WHERE job_type = 'transcribe_chunk'")
+    # Act
+    for _ in range(6):
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+        await runner.run_until_idle()
+    # Assert
+    assert used == ["small", "base", "tiny"]
+    with ctx.db.read() as conn:
+        assert [j.status for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"] == ["failed"]
+        assert repo.get_chunk_by_key(conn, "m-1", "mic", 0).stt_status == "failed"
+
+
+async def test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """落とした後のモデルでもワーカーごと落ちるジョブは、もう一度は戻さない。"""
+    # Arrange: 会議は base に落ちていて、2 件目は base で最後の試行をしている
+    r1, _, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    await _on_last_attempt(ctx, j2)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET model_name = 'base', lease_until = 0 WHERE id = ?", (j2.id,))
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).status == "failed" and repo.get_chunk(conn, j2.chunk_id).stt_status == "failed"
+
+
+async def test_unreadable_audio_is_not_retried_on_a_smaller_model(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """再試行しない失敗（音声が読めない）は、会議のモデルが落ちていても failed のまま。モデルを替えても直らない。"""
+    r1, r2, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    await r2._on_failure(j2, InvalidAudioError("unreadable"), 0)
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).status == "failed" and repo.get_chunk(conn, j2.chunk_id).stt_status == "failed"
+
+
 async def test_downgrade_skips_models_that_are_not_installed(client: httpx.AsyncClient, ctx: AppContext) -> None:
     ctx.models.installed_stt = {"small", "tiny"}                     # base は未配置
     r1, _, (j1, _j2) = await _two_leased_transcribe_jobs(client, ctx)
@@ -13837,19 +14142,24 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
 
 
-async def test_manual_transcribe_publishes_the_queued_job_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
-                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    """無音 Chunk の手動 STT は、作ったジョブを lease を待たずに流す。"""
+async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """無音 Chunk の手動 STT は、作ったジョブを lease を待たずに流し、消した merge が無くなったことも伝える。作ったジョブだけを流すと、
+    この STT が失敗して merge を作り直せない間、もう無い merge の行が開いている画面に残る。"""
     # Arrange
     await _all_skipped_meeting(client, ctx, runner)
+    with ctx.db.read() as conn:
+        merge = next(j.id for j in repo.list_jobs(conn, "m-1") if j.job_type == "merge_transcript")
     published = _record_events(ctx, monkeypatch)
     # Act
     r = await client.post("/v1/meetings/m-1/chunks/mic/1/transcribe")
-    # Assert
+    # Assert: 今のジョブの全件。作った transcribe を含み、消した merge を含まない
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
-    assert (event["job"]["job_type"], event["job"]["status"]) == ("transcribe_chunk", "pending")
+    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == committed
+    assert merge not in committed
+    created = next(j for j in event["jobs"] if j["id"] == r.json()["jobId"])
+    assert (created["job_type"], created["status"]) == ("transcribe_chunk", "pending")
 
 
 async def _all_skipped_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
@@ -14206,9 +14516,10 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
 | 基本設計 §26 の項目 | テスト |
 | --- | --- |
 | faster-whisper 正常処理 | `test_full_pipeline_with_silent_chunk` |
-| GPU OOM retry + ダウングレード | `test_oom_downgrades_model_per_meeting`、`test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once`、`test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once`（`model_name` の無い手動 STT）、`test_oom_on_a_smaller_model_does_not_move_the_retry_to_a_larger_one`、`test_downgrade_skips_models_that_are_not_installed`、`test_provider_loads_on_the_requested_device_and_keeps_one_model`、OOM 以外で待機に戻ったジョブも落とした後のモデルで走ることは `test_job_running_during_a_downgrade_uses_the_smaller_model_next_time`・`test_leasing_does_not_move_a_job_to_a_larger_model`、落とす前から走っていたジョブの完了が元に戻さないことは `test_finished_job_does_not_undo_a_downgrade_made_while_it_ran` |
+| GPU OOM retry + ダウングレード | `test_oom_downgrades_model_per_meeting`、`test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once`、`test_downgrade_starts_from_the_model_that_ran_out_of_memory`、`test_downgrade_does_not_move_waiting_jobs_to_a_larger_model`、`test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once`（`model_name` の無い手動 STT）、`test_oom_on_a_smaller_model_does_not_move_the_retry_to_a_larger_one`、`test_downgrade_skips_models_that_are_not_installed`、`test_provider_loads_on_the_requested_device_and_keeps_one_model`、OOM 以外で待機に戻ったジョブも落とした後のモデルで走ることは `test_job_running_during_a_downgrade_uses_the_smaller_model_next_time`・`test_leasing_does_not_move_a_job_to_a_larger_model`、落とす前から走っていたジョブの完了が元に戻さないことは `test_finished_job_does_not_undo_a_downgrade_made_while_it_ran` |
 | ワーカークラッシュ → Sweeper → 再 lease | `test_sweeper_recovers_expired_lease_and_ignores_stale_owner`、`test_pool_is_rebuilt_after_a_worker_crash`、`test_pool_is_rebuilt_after_a_timeout` |
 | 落ち続けるジョブを永久に実行しない（lease 切れの回数上限） | `test_sweeper_fails_job_whose_lease_keeps_expiring` |
+| 回数切れでも、会議が落とした後のモデルをまだ試していなければ続ける。小さいモデルが無くなれば `failed`（§13.2・§14） | `test_last_attempt_still_tries_the_smaller_model_a_peer_selected`、`test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model`、`test_exhausted_job_fails_once_there_is_no_smaller_model_left`、`test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job`、`test_unreadable_audio_is_not_retried_on_a_smaller_model` |
 | 合成の途中で落ちた要約は、控えた版から transcript が進んでいれば回数切れでも failed にせず戻す。版が同じ・控える前に落ちたときは回数を数える（§14・§12.7） | `test_sweep_requeues_expired_summary_only_when_transcript_advanced` |
 | 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired`、完了のイベントは `test_committed_summary_publishes_completion_even_when_finish_job_raises` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。書き込みの前に落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
@@ -14232,6 +14543,7 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
 | モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost` |
 | 保存とモデルの取得は、内容とディレクトリを同期してから成功を返す（やり直しも同じ。§10・§21.2） | `test_atomic_write_syncs_the_directories_after_the_rename`、`test_atomic_write_propagates_directory_sync_failures`、`test_download_is_synced_before_and_after_it_is_published`、`test_failed_download_sync_leaves_nothing_published_and_can_be_retried`、`test_download_whose_directory_sync_fails_is_not_shown_as_installed`、`test_resend_does_not_succeed_until_the_directories_are_synced`、`test_put_of_a_chunk_registered_while_waiting_syncs_before_success` |
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
+| 購読のキューがあふれたら接続を閉じ、つなぎ直しの補完に任せる（§13.1・§21.5） | `test_event_broker_ends_the_subscription_when_the_queue_overflows`、`test_event_broker_subscribe_delivers_and_stops_after_overflow`、`test_sse_stream_closes_when_the_subscriber_falls_behind` |
 | ハンドラ・完了処理で作った transcribe・merge・要約と、再試行・除外・要約の再生成・手動 STT で変えたジョブを、コミットの後に流す。STT の再実行では、作り直したジョブの全件と戻した会議の状態を流す | `test_runner_publishes_job_events`、`test_created_merge_job_is_published_while_pending`、`test_vad_publishes_the_transcribe_job_it_creates`、`test_created_summary_job_is_published_while_pending`、`test_retry_publishes_the_pending_job`、`test_exclude_failed_publishes_every_changed_job`、`test_regenerate_publishes_the_queued_summary_after_commit`、`test_manual_transcribe_publishes_the_queued_job_after_commit`、`test_rerun_publishes_the_replaced_jobs_and_the_new_status_after_commit` |
 | Runner と Sweeper は流す job・meeting_status を書き込みトランザクションの中で確定し、コミットの後に読み直さない（読み直しの失敗でハンドラが止まらず、イベントも落ちない。§13・§14） | `test_runner_publishes_job_events_without_reading_after_commit`、`test_sweeper_publishes_recovered_jobs_without_reading_after_commit` |
 | VAD false negative の手動 STT（merge の実行中に受け付け・完了しても、作り直した merge が入れる） | `test_manual_transcribe_of_skipped_chunk_reaches_the_transcript`、`test_manual_transcribe_is_refused_unless_the_chunk_is_skipped`、`test_manual_transcribe_is_refused_before_the_transcript_exists`、`test_manual_stt_committed_during_merge_schedules_followup_merge`、`test_manual_stt_finishing_after_running_merge_remerges` |
@@ -14257,7 +14569,7 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
 | Phase 1 のテスト | 引き継いだテスト |
 | --- | --- |
 | `test_health_auth_cors_and_persistent_restart` | `test_preflight_is_answered_without_token_for_dev_origin_only`、`test_error_responses_carry_cors_headers_and_api_error_body`、`test_rotate_token_changes_value_and_keeps_owner_only_permission`、§23.3 の `test_health_without_token_has_no_capabilities`・`test_health_with_token` |
-| `test_put_validation_idempotency_and_finalize` | `test_put_to_unknown_meeting_is_404`、`test_finalize_returns_404_when_meeting_is_deleted_during_file_check`、`test_first_finalize_wins_and_resend_does_not_republish_status`、§23.3 の `test_create_meeting_idempotent`・`test_put_chunk_idempotent_and_conflict`・`test_put_chunk_rejects_invalid_wav_and_bad_hash`・`test_list_and_finalize` |
+| `test_put_validation_idempotency_and_finalize` | `test_put_to_unknown_meeting_is_404`、`test_finalize_returns_404_when_meeting_is_deleted_during_file_check`、`test_first_finalize_wins_and_resend_does_not_republish_status`、`test_reregistering_a_finalized_meeting_answers_finalized`、§23.3 の `test_create_meeting_idempotent`・`test_put_chunk_idempotent_and_conflict`・`test_put_chunk_rejects_invalid_wav_and_bad_hash`・`test_list_and_finalize` |
 | `test_parallel_put_same_key` | `test_parallel_put_of_same_key_registers_once`、内容の違う PUT・確定・削除と重なる場合は `test_competing_puts_of_same_key_keep_file_and_row_consistent`・`test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempotent`・`test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting` |
 | `test_hash_integrity_cors_and_storage_full` | `test_put_chunk_rejects_bad_key_and_headers`、`test_disk_full_returns_507_and_leaves_no_row`、`test_corrupt_file_blocks_finalize_until_resend_repairs_it`、`test_resend_repairs_unreadable_chunk_file_instead_of_500` |
 | `test_put_rejects_new_chunk_after_finalize_but_allows_retry_and_repair` | `test_after_finalize_new_chunk_is_rejected_but_resend_and_repair_pass` |

@@ -278,7 +278,7 @@ Apple Silicon は統合メモリのため `tier` は物理メモリで判定す�
 
 ## 7.3 ダウングレード
 
-GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も、lease 切れ・時間切れ・利用者の再試行で待機に戻ったジョブも含む。会議のモデルをもう 1 段落とすことはしない）。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
+GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も、lease 切れ・時間切れ・利用者の再試行で待機に戻ったジョブも含む。会議のモデルをもう 1 段落とすことはしない）。最初に落とすときは、OOM になったジョブが使ったモデルの 1 段下にする（ジョブを作った後に設定のモデルが変わっていても、今の設定からは決めない）。試行回数を使い切っていても、落とした後のモデルをまだ試していなければ `failed` にせず、そのモデルで続ける（会議が選んだモデルを試さないまま、その Chunk が merge を止めないため。続けるたびにモデルは小さくなるので、段数を超えては続かない）。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
 
 ## 7.4 モデルファイルの配置と取得 ── Zero External Data Egress の唯一の例外
 
@@ -631,8 +631,10 @@ stateDiagram-v2
     leased --> processing : ワーカーが実行開始（heartbeat で lease 延長）
     processing --> completed : 成功（要約は保存と同じトランザクションで completed にし、lease は Runner が外す。§12.7）
     processing --> retrying : retryable エラー かつ attempts < max_attempts
+    processing --> retrying : STT が回数切れになったが、会議のモデルが使ったモデルより小さい（落とした後のモデルで続ける。§7.3。Sweeper の回収も同じ）
     processing --> failed : non-retryable エラー または attempts >= max_attempts
     retrying --> pending : next_run_at 到達（backoff）
+    leased --> retrying : Sweeper が回数切れの lease 期限切れを検出したが、会議のモデルの方が小さい（STT だけ。§7.3）
     leased --> pending : Sweeper が lease 期限切れを検出（attempts < max_attempts）
     processing --> pending : Sweeper が lease 期限切れを検出（ワーカークラッシュ、attempts < max_attempts）
     processing --> pending : 要約の合成の間に transcript の版が進んだ（要約は保存しない。§12.7）
@@ -676,7 +678,7 @@ RETURNING id, meeting_id, chunk_id, job_type, attempts, model_name;
 | 仕組み | 内容 |
 | --- | --- |
 | heartbeat | `processing` 中のワーカーは 60 秒ごとに `UPDATE ... SET lease_until = now + 300000 WHERE id = ? AND lease_owner = ?` を発行する。STT 1 Chunk は通常 5 分未満だが、CPU-only の large モデルなど長時間の場合に備える。延長の書き込みが失敗しても（DB のロック・ディスク満杯）記録して次の周で続ける（1 回の失敗でやめると、走っているジョブの lease が切れて二重に実行される） |
-| Sweeper | 30 秒ごとに `status IN ('leased','processing') AND lease_until < now` を `pending` に戻し、`last_error = 'lease expired'` を記録する。起動時にも 1 回実行する（§5.3）。**先に、lease の切れた要約（`synthesize_minutes`）のうち、合成に使った transcript の版（ハンドラが控えた入力の版）が今の版より古いものを、回数を見ずに `pending` に戻し、その試行の回数を返す**（古い版に対する試行なので数えない。`failed` にすると会議も `failed` になり、新しい版の要約が利用者の再試行まで作られない。Runner の失敗時の版の比較と同じ。詳細設計 server `sweeper.sweep_once`・§12.7）。**この例外に当たらず `attempts >= max_attempts` のものは `pending` に戻さず `failed`（`error_class = INTERNAL`）にし、ハンドラの失敗と同じ後続処理を行う**。lease 切れはワーカーがジョブを抱えたまま落ちたことを意味し、Runner の回数判定を通らない。回数を見ずに戻すと、実行するたびにプロセスを落とすジョブ（メモリ不足で OS に止められる等）が再起動のたびに永久に実行される |
+| Sweeper | 30 秒ごとに `status IN ('leased','processing') AND lease_until < now` を `pending` に戻し、`last_error = 'lease expired'` を記録する。起動時にも 1 回実行する（§5.3）。**先に、lease の切れた要約（`synthesize_minutes`）のうち、合成に使った transcript の版（ハンドラが控えた入力の版）が今の版より古いものを、回数を見ずに `pending` に戻し、その試行の回数を返す**（古い版に対する試行なので数えない。`failed` にすると会議も `failed` になり、新しい版の要約が利用者の再試行まで作られない。Runner の失敗時の版の比較と同じ。詳細設計 server `sweeper.sweep_once`・§12.7）。**この例外に当たらず `attempts >= max_attempts` のものは `pending` に戻さず `failed`（`error_class = INTERNAL`）にし、ハンドラの失敗と同じ後続処理を行う**（会議のモデルが、その試行のモデルより小さく落とされていた STT は、落とした後のモデルで続ける。§7.3）。lease 切れはワーカーがジョブを抱えたまま落ちたことを意味し、Runner の回数判定を通らない。回数を見ずに戻すと、実行するたびにプロセスを落とすジョブ（メモリ不足で OS に止められる等）が再起動のたびに永久に実行される |
 | 二重実行 | Sweeper で戻された後に旧ワーカーが完了報告を送ってきた場合、`UPDATE ... WHERE id = :id AND lease_owner = :owner AND attempts = :attempts` が 0 行になるため無視される。§9.2 の `RETURNING` が返す `attempts` を fencing token としてワーカーが持ち回り、完了報告と結果の書き込みの両方に付ける |
 | 結果の書き込み | 結果の書き込みと完了報告は別のトランザクションである。ハンドラは 1 つの書き込みトランザクションで、先に `SELECT 1 FROM processing_jobs WHERE id = :id AND lease_owner = :owner AND attempts = :attempts AND status IN ('leased','processing')` を検証し、0 行なら何も書かずに結果を破棄する（lease した直後の `leased` も、`mark_processing` の後の `processing` も正規の実行中として通す。失効した旧ワーカーは状態ではなく `lease_owner` と `attempts` で弾く。詳細設計 server `repo.lease_is_current`）。通れば、その Chunk の `transcript_segments` を新しい結果で置き換え、Chunk を `completed` にする。Chunk がまだ `completed` でなく、merge を通った行（STT 再実行が残した前の結果。§10.5）も無く、会議に実行中（`leased` / `processing`）の merge も無ければ消してから入れる。既に `completed`、または merge を通った行があれば、前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（§8.6。merge が失敗しても公開中の版は欠けない）。初めて完了する Chunk（手動 STT の無音 Chunk）でも、実行中の merge があれば同じく `staged_segments` に置く。その merge が版を書いた後に直接 `transcript_segments` へコミットすると版に入らず、merge ジョブも一意制約で作り直せないため、結果が transcript から漏れる。staged に置いた結果は、Runner が merge の完了を記録するときに入れ替え待ち（`segment_replacements` の行）を見て、残っていれば merge を作り直し、その merge が入れ替えて版を上げる（詳細設計 server §14）。完了報告（ジョブの `completed`）はその後に Runner が上記の fencing 付き UPDATE で行う。検証によって、lease 失効後の旧ワーカーが `INSERT OR IGNORE` で `UNIQUE (chunk_id, segment_index)` を先に埋め、正規の再試行（`attempts` が進んだ側）の結果が無視される事態を防ぐ。同一 attempt の重複報告は `UNIQUE` + `INSERT OR IGNORE` で冪等のまま（Invariant 5）。2 つのトランザクションの間で lease が切れると、Sweeper が回数に応じてジョブを `pending` に戻すか `failed` にする（Chunk は `completed` のまま）。どちらでも、やり直した attempt が segments を置き換えるので前の結果と混ざらない。`failed` なら再試行か除外で収束し、除外しても Chunk は `completed` なので gap にならない。前の結果で merge が終わっていた場合は、置き場への書き込みと同じトランザクションで完了済みの merge ジョブを消して作り直し、その merge が入れ替えて transcript の版を上げる（詳細設計 §14） |
 
@@ -695,7 +697,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
 | `INTERNAL` | その他例外 | yes | backoff |
 
-バックオフは Phase 1 §9.3 と同じ系列（2s, 5s, 10s, 30s, 60s …）に ±20% ジッター。`max_attempts` 既定 5。上限到達は `failed` とし、v4.0 §52〜§53 の DLQ に相当する扱い（UI に「文字起こしに失敗しました [再試行]」）。DLQ という別キューは作らない。`failed` 行そのものが DLQ である。
+バックオフは Phase 1 §9.3 と同じ系列（2s, 5s, 10s, 30s, 60s …）に ±20% ジッター。`max_attempts` 既定 5。上限到達は `failed`（STT で、落とした後のモデルをまだ試していなければ続ける。§7.3）とし、v4.0 §52〜§53 の DLQ に相当する扱い（UI に「文字起こしに失敗しました [再試行]」）。DLQ という別キューは作らない。`failed` 行そのものが DLQ である。
 
 ## 9.5 ジョブの生成順序と依存関係
 
@@ -1096,7 +1098,7 @@ Phase 1 §12 のエンドポイントは変更しない。以下を追加する�
 | `GET` | `/v1/meetings/{id}/notes` | BlockNote JSON | `200 NotesResponse` |
 | `PUT` | `/v1/meetings/{id}/notes` | 保存。`If-Match: <revision>` 必須（無ければ `428`、revision として読めなければ `422`。無条件の上書きにしない）。ノートがまだ無いときも `GET` の `revision` を付ける（ふつうは 0。同じ ID の会議を前に削除していれば 0 ではない） | `200` / `409` |
 | `POST` | `/v1/meetings/{id}/chunks/{source}/{seq}/transcribe` | `has_voice=0` の Chunk を手動で STT（§13.2） | `202` |
-| `GET` | `/v1/meetings/{id}/events` | SSE。ジョブ状態変化・進捗。STT 再実行はジョブを作り直すので、全件（`jobs`）を流して画面のジョブを置き換えさせる | `text/event-stream` |
+| `GET` | `/v1/meetings/{id}/events` | SSE。ジョブ状態変化・進捗。STT 再実行と無音 Chunk の手動 STT はジョブを消して作り直すので、全件（`jobs`）を流して画面のジョブを置き換えさせる。読み取りが遅れて購読のキューがあふれたら、サーバーから接続を閉じる（画面はつなぎ直して補完する） | `text/event-stream` |
 
 ```typescript
 // src/api/contracts-phase2.ts（続き）
@@ -1201,7 +1203,7 @@ export type MeetingEvent =
 
 SSE を選ぶ理由：進捗はサーバー → ブラウザの一方向で十分であり、WebSocket より CSP と実装が単純。`connect-src` に既に `127.0.0.1:43117` が含まれるため追加設定は不要。
 
-ただしブラウザ標準の `EventSource` は使わず、`fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンを IndexedDB に置く本設計（Phase 1 §4.3 の `Set-Cookie` は任意扱い）では `Authorization: Bearer` を送れないためである。Phase 3 のマルチユーザーは利用者ごとに別トークンを持つため、Cookie 1 本での代替も成立しない。`EventSource` の自動再接続が失われるぶんは指数バックオフ（1s → 最大 30s）を自前で持つ。切断中の取りこぼしは、再接続時に `GET /meetings/{id}`（`status` と `transcriptVersion` / `latestSummaryVersion`）と `GET /jobs` で埋める。transcript / summary の本文は取りに行かず版だけを反映し、UI が必要とした時点で取得する。
+ただしブラウザ標準の `EventSource` は使わず、`fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンを IndexedDB に置く本設計（Phase 1 §4.3 の `Set-Cookie` は任意扱い）では `Authorization: Bearer` を送れないためである。Phase 3 のマルチユーザーは利用者ごとに別トークンを持つため、Cookie 1 本での代替も成立しない。`EventSource` の自動再接続が失われるぶんは指数バックオフ（1s → 最大 30s）を自前で持つ。切断中の取りこぼしと、読み取りが遅れて購読のキューからあふれた分（サーバーが接続を閉じる。詳細設計 server §13.1 `EventBroker`）は、再接続時に `GET /meetings/{id}`（`status` と `transcriptVersion` / `latestSummaryVersion`）と `GET /jobs` で埋める。transcript / summary の本文は取りに行かず版だけを反映し、UI が必要とした時点で取得する。
 
 ---
 

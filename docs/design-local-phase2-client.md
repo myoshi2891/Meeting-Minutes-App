@@ -5,7 +5,7 @@
 **対となる文書:** Phase 2 詳細設計書 ── サーバー側（`docs/design-local-phase2-server.md`）。API 契約はそちらの §21 と 1 対 1。
 **配置:** `docs/design-local-phase2-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** ブラウザ標準 API（`MediaStream` / `AudioContext` / `AudioWorklet` / `IndexedDB` / `fetch` / `EventSource`）と TypeScript のみ。UI フレームワークは本書で選定せず、状態モデル（§11）をフレームワーク非依存の reducer として定義する。
-**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 699 件が全件通過することを確認している（2026-12-25）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
+**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 706 件が全件通過することを確認している（2026-12-25）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
 
 ---
 
@@ -42,7 +42,7 @@ Phase 2 のブラウザ側の責務は次の 3 つである。
 
 ## 1.2 検証状態
 
-本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-25 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 699 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
+本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-25 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 706 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
 
 Phase 1 のファイルを全文で載せているブロック（`recording-controller.ts`・`finalizer.ts`・`types/recording.ts`）は、**Phase 1 の現行ソースに Phase 2 の差分を当てたもの**である。Phase 1 側を直したら、同じ修正を本書のブロックにも当てて上の検証をやり直す（CLAUDE.md ルール 3）。
 
@@ -701,28 +701,29 @@ export function decodeUpdated(value: unknown): { updated: string[] } | null {
   return updated.length === value.updated.length ? { updated } : null;
 }
 
-/** サーバー側 §13.2：JobRunner が publish する job は snake_case の DB 行なので、ここで camelCase に変換する。 */
+/**
+ * サーバー側 §13.2：JobRunner が publish する job は snake_case の DB 行なので、ここで camelCase に変換する。
+ * REST の応答（decodeJobList）と同じ isJobSummary で検査し、形の違う行は null にする。値は既定値で補わずに検査へ渡す
+ * （補うと検査を通り、壊れた行が今の行を上書きする）
+ */
 export function jobFromServerRow(row: Record<string, unknown>): JobSummary | null {
-  const id = row.id ?? row.jobId;
-  const jobType = row.job_type ?? row.jobType;
-  const status = row.status;
-  if (typeof id !== "string" || typeof jobType !== "string" || typeof status !== "string") return null;
-  return {
-    jobId: id,
-    jobType: jobType as JobType,
-    status: status as JobStatus,
-    chunkId: typeof row.chunk_id === "string" ? row.chunk_id : typeof row.chunkId === "string" ? row.chunkId : null,
-    attempts: typeof row.attempts === "number" ? row.attempts : 0,
-    errorClass: (row.error_class ?? row.errorClass ?? null) as JobErrorClass | null,
-    lastError: (row.last_error ?? row.lastError ?? null) as string | null,
-    modelName: (row.model_name ?? row.modelName ?? null) as string | null,
-    durationMs: (row.duration_ms ?? row.durationMs ?? null) as number | null,
-    updatedAt: typeof row.updated_at === "number" ? row.updated_at : typeof row.updatedAt === "number" ? row.updatedAt : 0,
+  const job = {
+    jobId: row.id ?? row.jobId,
+    jobType: row.job_type ?? row.jobType,
+    status: row.status,
+    chunkId: row.chunk_id ?? row.chunkId ?? null,
+    attempts: row.attempts,
+    errorClass: row.error_class ?? row.errorClass ?? null,
+    lastError: row.last_error ?? row.lastError ?? null,
+    modelName: row.model_name ?? row.modelName ?? null,
+    durationMs: row.duration_ms ?? row.durationMs ?? null,
+    updatedAt: row.updated_at ?? row.updatedAt,
   };
+  return isJobSummary(job) ? job : null;
 }
 ```
 
-サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し（全件を流す `jobs` イベントの各行も同じ形。サーバー §21.4 `jobs_event`）、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
+サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し（全件を流す `jobs` イベントの各行も同じ形。サーバー §21.4 `jobs_event`）、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する（変換した行は REST と同じ `isJobSummary` で検査し、形の違う行は捨てる。全件の `jobs` に 1 行でも混ざれば、一覧ごと捨てる。Phase 3 の `events.ts` も同じ関数を使う）。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
 
 ---
 
@@ -3916,6 +3917,11 @@ export interface UiState {
   readonly transcript: TranscriptResponse | null;
   readonly summary: SummaryResponse | null;
   readonly jobs: ReadonlyMap<string, JobSummary>;
+  /**
+   * ジョブの全件（jobs イベント）で jobs を置き換えた回数。一覧（GET /jobs）を要求する時点の値を控え、応答の jobs_loaded に付ける。
+   * 会議を切り替えても 0 に戻さない（戻すと、前に同じ会議を開いていたときの要求と重なる）
+   */
+  readonly jobsGeneration: number;
   readonly progress: Readonly<Partial<Record<JobType, { done: number; total: number }>>>;
   readonly backend: LocalBackendHealth | null;
   readonly showRejected: boolean;
@@ -3926,7 +3932,7 @@ export interface UiState {
 }
 
 export const INITIAL_UI_STATE: UiState = {
-  meeting: null, status: null, transcript: null, summary: null, jobs: new Map(), progress: {},
+  meeting: null, status: null, transcript: null, summary: null, jobs: new Map(), jobsGeneration: 0, progress: {},
   backend: null, showRejected: false, staleTranscriptVersion: null, staleSummaryVersion: null, confidenceDimBelow: 0.4,
 };
 
@@ -3934,8 +3940,11 @@ export type UiAction =
   | { readonly type: "meeting_loaded"; readonly meeting: MeetingDetailResponse }
   | { readonly type: "transcript_loaded"; readonly transcript: TranscriptResponse }
   | { readonly type: "summary_loaded"; readonly summary: SummaryResponse }
-  /** meetingId は一覧を取得した会議（JobListResponse.meetingId）。表示中の会議と違えば捨てる */
-  | { readonly type: "jobs_loaded"; readonly meetingId: string; readonly jobs: ReadonlyArray<JobSummary> }
+  /**
+   * meetingId は一覧を取得した会議（JobListResponse.meetingId）。表示中の会議と違えば捨てる。
+   * jobsGeneration は一覧を要求した時点の UiState.jobsGeneration（応答を受けた時点ではない）。今の値と違えば捨てる
+   */
+  | { readonly type: "jobs_loaded"; readonly meetingId: string; readonly jobsGeneration: number; readonly jobs: ReadonlyArray<JobSummary> }
   | { readonly type: "backend"; readonly backend: LocalBackendHealth }
   | { readonly type: "event"; readonly event: MeetingEvent }
   | { readonly type: "toggle_rejected" };
@@ -3944,12 +3953,12 @@ export function reduce(state: UiState, action: UiAction): UiState {
   switch (action.type) {
     case "meeting_loaded":
       // 別の会議を開いたら会議ごとの状態を捨てる（前の会議の transcript・jobs を表示しない。版の比較も持ち越さない）。
-      // 表示設定（backend・showRejected・confidenceDimBelow）は残す。同じ会議の読み直しは会議ごとの状態を保つ
+      // 表示設定（backend・showRejected・confidenceDimBelow）と jobsGeneration は残す。同じ会議の読み直しは会議ごとの状態を保つ
       if (state.meeting !== null && state.meeting.meetingId !== action.meeting.meetingId) {
         return {
           ...INITIAL_UI_STATE,
           backend: state.backend, showRejected: state.showRejected, confidenceDimBelow: state.confidenceDimBelow,
-          meeting: action.meeting, status: action.meeting.status,
+          jobsGeneration: state.jobsGeneration, meeting: action.meeting, status: action.meeting.status,
         };
       }
       return { ...state, meeting: action.meeting, status: action.meeting.status };
@@ -3977,6 +3986,9 @@ export function reduce(state: UiState, action: UiAction): UiState {
     case "jobs_loaded": {
       // transcript_loaded と同じく、会議の切り替え前に出した要求の後着は捨てる（前の会議の jobs を混ぜない）
       if (state.meeting !== null && action.meetingId !== state.meeting.meetingId) return state;
+      // 要求の後に全件の置き換え（jobs イベント）を受けていれば捨てる。応答は置き換えより前の一覧かもしれず、足すと消えたジョブが戻る。
+      // 今のジョブは、置き換えた一覧とその後の job イベントがそろえている
+      if (action.jobsGeneration !== state.jobsGeneration) return state;
       // applyEvent の job と同じ updatedAt 比較をかける。無条件に上書きすると、
       // SSE で先に届いた新しい状態を、後から解決した一覧取得の古い行が巻き戻す。
       const jobs = new Map(state.jobs);
@@ -3996,7 +4008,7 @@ export function reduce(state: UiState, action: UiAction): UiState {
 /**
  * job を jobs に入れる。古い行（補完・一覧の取得の後着）なら入れずに false を返す。
  * サーバーのジョブは種別と Chunk の組（merge・要約は種別）ごとに 1 行だけ（サーバー §6 の一意制約）で、作り直すと id が変わる
- * （手動 STT・撮り直しの後の merge）。前の行が消えたことは知らされないので、作り直した行を受けたときに入れ替える。
+ * （撮り直しの後の merge など）。1 件ずつの job イベントでは前の行が消えたことは知らされないので、作り直した行を受けたときに入れ替える。
  * 残すと、件数が合わず、作り直す前の失敗が再試行できないまま失敗の一覧に残る
  */
 function putJob(jobs: Map<string, JobSummary>, job: JobSummary): boolean {
@@ -4017,6 +4029,7 @@ function applyEvent(state: UiState, event: MeetingEvent): UiState {
     case "jobs":
       return {
         ...state,
+        jobsGeneration: state.jobsGeneration + 1,
         jobs: new Map(event.jobs.map((j) => {
           const current = state.jobs.get(j.jobId);
           return [j.jobId, current !== undefined && current.updatedAt > j.updatedAt ? current : j] as const;
@@ -4547,6 +4560,20 @@ describe("MeetingEventsClient", () => {
     expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, null] })).toBeNull();
     expect(normalizeEvent({ type: "jobs", jobs: { j1: serverJobRow } })).toBeNull();
     expect(normalizeEvent({ type: "jobs" })).toBeNull();
+  });
+
+  it.each([
+    ["知らない status", { status: "exploded" }],
+    ["文字列でない chunk_id", { chunk_id: 7 }],
+    ["数でない attempts", { attempts: "1" }],
+    ["文字列でない error_class", { error_class: { code: "OOM" } }],
+    ["数でない updated_at", { updated_at: "10" }],
+    ["updated_at が無い", { updated_at: undefined }],
+  ])("形の違うジョブの行は、既定値で補わずに捨てる（%s）", (_name, broken) => {
+    // 補って通すと、壊れた行が今の行を上書きし、全件（jobs）なら一覧ごと置き換える
+    const row = { ...serverJobRow, ...broken };
+    expect(normalizeEvent({ type: "job", job: row })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, row] })).toBeNull();
   });
 
   it("種別ごとの必須フィールドが欠けたペイロードは捨てる", () => {
@@ -9282,7 +9309,7 @@ const job = (id: string, status: JobSummary["status"], updatedAt = 1): JobSummar
 
 describe("UI reducer", () => {
   it("job イベントは updatedAt が新しいものだけ採用する", () => {
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "processing", 5)] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [job("j1", "processing", 5)] });
     s = reduce(s, { type: "event", event: { type: "job", job: job("j1", "completed", 3) } });
     expect(s.jobs.get("j1")?.status).toBe("processing");
     s = reduce(s, { type: "event", event: { type: "job", job: job("j1", "completed", 6) } });
@@ -9293,11 +9320,11 @@ describe("UI reducer", () => {
   it("jobs_loaded も updatedAt が古い行では上書きしない", () => {
     // SSE の completed が先に届き、遅れて解決した一覧取得が古い processing を運んでくる状況
     let s = reduce(INITIAL_UI_STATE, { type: "event", event: { type: "job", job: job("j1", "completed", 9) } });
-    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "processing", 4), job("j2", "pending", 1)] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "processing", 4), job("j2", "pending", 1)] });
     expect(s.jobs.get("j1")?.status).toBe("completed");
     expect(s.jobs.get("j2")?.status).toBe("pending");
     // 新しい行なら採用する
-    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "failed", 12)] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "failed", 12)] });
     expect(s.jobs.get("j1")?.status).toBe("failed");
   });
 
@@ -9305,7 +9332,7 @@ describe("UI reducer", () => {
     // Arrange: 前の実行の vad・transcribe・merge が完了している
     const vad = (id: string, chunkId: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "vad_chunk", chunkId });
     const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [vad("v1", "c1", "completed", 5), job("t1", "completed", 6), merge("g1", "completed", 7)] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [vad("v1", "c1", "completed", 5), job("t1", "completed", 6), merge("g1", "completed", 7)] });
     // Act: STT の再実行がジョブを作り直した
     s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("v2", "c1", "pending", 20)] } });
     // Assert: 前の id は残らず、件数も今のジョブだけを数える
@@ -9318,10 +9345,28 @@ describe("UI reducer", () => {
     expect(s.jobs.get("v2")?.status).toBe("completed");
   });
 
+  it("一覧を要求した後にジョブの全件（jobs）を受けたら、その一覧の応答は捨てる", () => {
+    // Arrange: 完了した会議で一覧を要求した。サーバーは、STT の再実行より前のジョブを読んでいる
+    const vad = (status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job("v2", status, updatedAt), jobType: "vad_chunk", chunkId: "c1" });
+    const merge: JobSummary = { ...job("g1", "completed", 7), jobType: "merge_transcript", chunkId: null };
+    let s = INITIAL_UI_STATE;
+    const requested = s.jobsGeneration;
+    // Act: 応答より先に、再実行で作り直した全件が届く
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("pending", 20)] } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: requested, jobs: [job("t1", "completed", 6), merge] });
+    // Assert: 消えたジョブを戻さない
+    expect([...s.jobs.keys()]).toEqual(["v2"]);
+    // 置き換えの後に要求した一覧は採る。その要求の後に作られたジョブは消さない
+    const again = s.jobsGeneration;
+    s = reduce(s, { type: "event", event: { type: "job", job: job("t2", "pending", 25) } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: again, jobs: [vad("completed", 22)] });
+    expect([...s.jobs.values()].map((j) => [j.jobId, j.status]).sort()).toEqual([["t2", "pending"], ["v2", "completed"]]);
+  });
+
   it("作り直されたジョブを受けたら、同じ種別・同じ Chunk の前のジョブと入れ替える", () => {
-    // Arrange: 手動 STT・撮り直しは、サーバーで merge の行だけを消して作り直す（全件のイベントは流れない）
+    // Arrange: 撮り直しの完了は、サーバーで merge の行だけを消して作り直す（全件のイベントは流れない）
     const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [merge("g1", "failed", 7), job("t1", "completed", 6), job("t2", "completed", 6)] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [merge("g1", "failed", 7), job("t1", "completed", 6), job("t2", "completed", 6)] });
     // Act
     s = reduce(s, { type: "event", event: { type: "job", job: merge("g2", "pending", 9) } });
     // Assert: 前の merge（失敗）は残らない。別の Chunk のジョブには触らない
@@ -9329,7 +9374,7 @@ describe("UI reducer", () => {
     expect(failedJobs(s)).toEqual([]);
     // 遅れて届いた前の行（live・一覧の取得）で、作り直したジョブを戻さない
     s = reduce(s, { type: "event", event: { type: "job", job: merge("g1", "failed", 7) } });
-    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [merge("g1", "failed", 7)] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [merge("g1", "failed", 7)] });
     expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
   });
 
@@ -9374,7 +9419,7 @@ describe("UI reducer", () => {
     const trOf = (id: string, v: number): TranscriptResponse => ({ meetingId: id, transcriptVersion: v, segments: [], gaps: [] });
     let s = reduce(INITIAL_UI_STATE, { type: "meeting_loaded", meeting: meetingOf("a") });
     s = reduce(s, { type: "transcript_loaded", transcript: trOf("a", 3) });
-    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobs: [job("j1", "completed")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "completed")] });
     s = reduce(s, { type: "event", event: { type: "summary_version", version: 2 } });
     s = reduce(s, { type: "toggle_rejected" });
     // 同じ会議の読み直しは会議ごとの状態を保つ
@@ -9393,10 +9438,21 @@ describe("UI reducer", () => {
     s = reduce(s, { type: "transcript_loaded", transcript: trOf("a", 4) });
     expect(s.transcript).toEqual(trOf("b", 1));
     // jobs も同じ。切り替え前に出した A の一覧取得の後着は混ぜず、B の一覧は採る
-    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobs: [job("j1", "completed")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "completed")] });
     expect(s.jobs.size).toBe(0);
-    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobs: [job("j2", "pending")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobsGeneration: s.jobsGeneration, jobs: [job("j2", "pending")] });
     expect([...s.jobs.keys()]).toEqual(["j2"]);
+    // 全件を受けた回数は会議を切り替えても引き継ぐ。0 に戻すと、前に A を開いていたときの要求が、開き直した A の要求と重なる
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("a") });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [job("j3", "completed")] } });
+    const requested = s.jobsGeneration;
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("b") });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobsGeneration: requested, jobs: [job("j2", "pending")] });
+    expect([...s.jobs.keys()]).toEqual(["j2"]);                // 会議の詳細と並行して（切り替わる前に）要求した B の一覧は採る
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("a") });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [job("j4", "pending")] } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: requested, jobs: [job("j3", "completed")] });
+    expect([...s.jobs.keys()]).toEqual(["j4"]);
   });
 
   it("未取得のまま古い版の通知が後から届いても、stale の印を戻さない", () => {
@@ -9480,7 +9536,7 @@ describe("UI reducer", () => {
   });
 
   it("失敗ジョブとバナー", () => {
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "failed"), job("j2", "completed")] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [job("j1", "failed"), job("j2", "completed")] });
     expect(failedJobs(s).map((j) => j.jobId)).toEqual(["j1"]);
     expect(backendBanner(s)).toBeNull();
     s = reduce(s, { type: "backend", backend: { status: "UNREACHABLE", lastCheckedAt: 0, lastHealthyAt: null, latencyMs: null, consecutiveFailures: 3, capabilities: null, unauthorized: false } });
@@ -9516,7 +9572,7 @@ describe("UI reducer", () => {
 | 2 AI failure ≠ Transcript loss | §11 `summary_loaded` は `transcript` を触らない。`staleSummaryVersion` は通知のみ |
 | 3 STT failure ≠ Recording loss | §11 `TranscriptResponse.gaps` を失敗区間として表示するだけ。IndexedDB の Chunk は Phase 1 §26 の保持期間まで残る |
 | 4 Queue failure ≠ Job metadata loss | §8 接続・再接続時の補完は `GET /meetings/{id}`（status と各版）と `GET /jobs`（SQLite）から復元。ブラウザは進捗を SSE だけに依存しない |
-| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て（`putJob`）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない |
+| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て（`putJob`）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない。置き換えより前に要求した一覧の応答は `jobsGeneration` の比較で捨て、消えたジョブを戻さない |
 | 6 AI regeneration ≠ Manual note overwrite | §10 `NotesStore` は AI 出力を書かない。`409` は `conflict` にして自動上書きしない |
 | 7 VAD false negative ≠ Original audio loss | §9 `transcribeSilentChunk` で無音判定 Chunk を手動 STT できる。Chunk は削除されない |
 | 8 Browser tab hidden ≠ timer-based recording failure | §4 は Phase 1 と同じくフレーム基準。§6 `sampleDrift` はタイマーではなく Chunk 生成イベントで呼ぶ。§10 の debounce タイマーは保存の遅延にしか影響しない |
