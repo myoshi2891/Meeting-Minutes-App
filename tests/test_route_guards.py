@@ -101,19 +101,24 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
 
 
-async def test_manual_transcribe_publishes_the_queued_job_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
-                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    """無音 Chunk の手動 STT は、作ったジョブを lease を待たずに流す。"""
+async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """無音 Chunk の手動 STT は、作ったジョブを lease を待たずに流し、消した merge が無くなったことも伝える。作ったジョブだけを流すと、
+    この STT が失敗して merge を作り直せない間、もう無い merge の行が開いている画面に残る。"""
     # Arrange
     await _all_skipped_meeting(client, ctx, runner)
+    with ctx.db.read() as conn:
+        merge = next(j.id for j in repo.list_jobs(conn, "m-1") if j.job_type == "merge_transcript")
     published = _record_events(ctx, monkeypatch)
     # Act
     r = await client.post("/v1/meetings/m-1/chunks/mic/1/transcribe")
-    # Assert
+    # Assert: 今のジョブの全件。作った transcribe を含み、消した merge を含まない
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
-    assert (event["job"]["job_type"], event["job"]["status"]) == ("transcribe_chunk", "pending")
+    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == committed
+    assert merge not in committed
+    created = next(j for j in event["jobs"] if j["id"] == r.json()["jobId"])
+    assert (created["job_type"], created["status"]) == ("transcribe_chunk", "pending")
 
 
 async def _all_skipped_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:

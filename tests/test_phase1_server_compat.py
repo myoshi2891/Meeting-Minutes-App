@@ -616,6 +616,34 @@ async def test_first_finalize_wins_and_resend_does_not_republish_status(client: 
     assert statuses == ["transcribing"]                                              # 再送では流さない
 
 
+@pytest.mark.parametrize("status", ["transcribing", "transcribed", "summarizing", "completed", "failed"])
+async def test_reregistering_a_finalized_meeting_answers_finalized(client: httpx.AsyncClient, ctx: AppContext, status: str) -> None:
+    """確定の応答が失われると、ブラウザは会議の登録からやり直す（Finalizer → MeetingRegistrar）。登録の応答は Phase 1 の契約の値だけで返す。
+    処理の状態をそのまま返すと、ブラウザは壊れた応答として扱い、確定の再送まで進めずに「確定待ち」のまま止まる。"""
+    # Arrange: サーバーは確定済みで、処理が status まで進んでいる
+    await client.post("/v1/meetings", json=MEETING)
+    await _raw_put(client)
+    assert (await finalize(client, "m-1", mic=1)).status_code == 200
+    async with ctx.db.write() as conn:
+        repo.set_meeting_status(conn, "m-1", status)  # type: ignore[arg-type]
+    with ctx.db.read() as conn:
+        jobs = repo.list_jobs(conn, "m-1")
+    # Act
+    registered = await client.post("/v1/meetings", json=MEETING)
+    finalized = await finalize(client, "m-1", mic=1)
+    # Assert: 確定済みとして受け取れ、処理は巻き戻らない
+    assert (registered.status_code, registered.json()["status"]) == (200, "finalized")
+    assert (finalized.status_code, finalized.json()["status"]) == (200, "finalized")
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == status and repo.list_jobs(conn, "m-1") == jobs
+
+
+async def test_reregistering_an_open_meeting_keeps_its_status(client: httpx.AsyncClient) -> None:
+    """確定前の会議を「確定済み」と返さない。"""
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await client.post("/v1/meetings", json=MEETING)).json()["status"] == "recording"
+
+
 async def test_meeting_without_chunks_completes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
     """開始直後に停止した会議（Chunk 0 件）。Phase 1 のクライアントはこれも確定する。"""
     await client.post("/v1/meetings", json=MEETING)

@@ -17,6 +17,7 @@ import pytest
 
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
+from minutes_local.db.models import Job
 from minutes_local.hw import tiers
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
@@ -494,6 +495,157 @@ async def test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once
     assert used == ["small", "small"]
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
+
+
+@pytest.mark.parametrize("selected", ["medium", "tiny"])
+async def test_downgrade_starts_from_the_model_that_ran_out_of_memory(client: httpx.AsyncClient, ctx: AppContext, selected: str) -> None:
+    """会議のモデルが未記録なら、落とす前のモデルは OOM になったジョブが使ったモデル。今の設定で選んだモデルで決めると、ジョブを作った後に設定を
+    変えた会議で落とす段を誤る（大きいモデルに変えていれば 1 段も落とさず、同じモデルで OOM を繰り返す）。"""
+    # Arrange: small で走っている間に、利用者が設定のモデルを変えた
+    r1, _, (j1, _j2) = await _two_leased_transcribe_jobs(client, ctx)
+    ctx.models.installed_stt = {"medium", "small", "base", "tiny"}
+    ctx.models.stt = tiers.stt_candidate(ctx.models.tier, selected, None)
+    # Act
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    # Assert: small の 1 段下
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base"
+        assert (repo.get_job(conn, j1.id).status, repo.get_job(conn, j1.id).model_name) == ("retrying", "base")
+
+
+async def test_downgrade_does_not_move_waiting_jobs_to_a_larger_model(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、そのままのモデルで走らせる。"""
+    # Arrange: 2 件目は tiny で待っている
+    r1, _, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'pending', model_name = 'tiny', lease_owner = NULL, lease_until = NULL WHERE id = ?", (j2.id,))
+    # Act
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").stt_model_used == "base" and repo.get_job(conn, j2.id).model_name == "tiny"
+
+
+async def _on_last_attempt(ctx: AppContext, job: Job) -> Job:
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = attempts WHERE id = ?", (job.id,))
+        last = repo.get_job(conn, job.id)
+    assert last is not None
+    return last
+
+
+@pytest.mark.parametrize("ended_by", ["oom", "timeout", "lease-expired"])
+async def test_last_attempt_still_tries_the_smaller_model_a_peer_selected(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider,
+                                                                          monkeypatch: pytest.MonkeyPatch, ended_by: str) -> None:
+    """最後の試行の間に、並行したジョブの OOM で会議のモデルが落とされていれば、回数切れでも落とした後のモデルで続ける。failed にすると、
+    会議が選んだモデルを一度も試さないまま、その Chunk が merge を止める。"""
+    # Arrange: 2 件目は small の最後の試行。その間に 1 件目の OOM で会議を base に落とす
+    r1, r2, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    j2 = await _on_last_attempt(ctx, j2)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    published: list[dict] = []  # type: ignore[type-arg]
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    # Act
+    if ended_by == "lease-expired":
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (j2.id,))
+        assert await sweep_once(ctx.db, ctx.events) == 1
+    else:
+        await r2._on_failure(j2, OOMError("out of memory") if ended_by == "oom" else JobTimeoutError("stt timeout"), 0)
+    # Assert: 待機に戻り、Chunk は failed にならない。戻した行を流す
+    with ctx.db.read() as conn:
+        waiting = repo.get_job(conn, j2.id)
+        assert (waiting.status, waiting.model_name, waiting.lease_owner) == ("retrying", "base", None)
+        assert repo.get_chunk(conn, j2.chunk_id).stt_status != "failed"
+    assert [(e["job"]["id"], e["job"]["status"], e["job"]["model_name"]) for e in published if e["type"] == "job"] == [(j2.id, "retrying", "base")]
+    # Act / Assert: 次の実行は base で、会議は最後まで進む。試行回数（fencing token）は戻さない
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    await r2.run_until_idle()
+    assert {c.model_name for c in stt_provider.calls} == {"base"}
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).attempts == j2.attempts + 1
+        assert repo.get_meeting(conn, "m-1").status == "completed"
+
+
+async def test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """手動 STT のジョブは行に model_name が無い。推論が時間切れになったときも、使ったモデルを失敗に付けて、小さいモデルがあるかを決められるようにする。"""
+    # Arrange: 最後の試行（small）の間に、会議のモデルが base に落とされる
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    runner = JobRunner(ctx, HANDLERS)
+    await runner.run_until_idle()
+    job_id = (await client.post("/v1/meetings/m-1/chunks/mic/0/transcribe")).json()["jobId"]
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = 1 WHERE id = ?", (job_id,))
+
+    async def timed_out(req: STTRequest, timeout_s: float) -> STTResult:
+        assert req.model_name == "small"
+        async with ctx.db.write() as conn:
+            repo.update_meeting(conn, "m-1", stt_model_used="base")
+        raise asyncio.TimeoutError
+    monkeypatch.setattr(ctx.stt, "transcribe", timed_out)
+    # Act
+    assert await runner.run_once()
+    # Assert
+    with ctx.db.read() as conn:
+        job = repo.get_job(conn, job_id)
+    assert (job.status, job.error_class, job.model_name) == ("retrying", "TIMEOUT", "base")
+
+
+async def test_exhausted_job_fails_once_there_is_no_smaller_model_left(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回数切れの後に続けるのは、使ったモデルより小さいモデルがある間だけ。どのモデルでも OOM になるジョブを、いつまでも実行しない。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    runner = JobRunner(ctx, HANDLERS)
+    assert await runner.run_once()                                    # vad → transcribe（small）
+    used: list[str] = []
+
+    async def out_of_memory(req: STTRequest, timeout_s: float) -> STTResult:
+        used.append(req.model_name)
+        raise OOMError("out of memory")
+    monkeypatch.setattr(ctx.stt, "transcribe", out_of_memory)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = 1 WHERE job_type = 'transcribe_chunk'")
+    # Act
+    for _ in range(6):
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+        await runner.run_until_idle()
+    # Assert
+    assert used == ["small", "base", "tiny"]
+    with ctx.db.read() as conn:
+        assert [j.status for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"] == ["failed"]
+        assert repo.get_chunk_by_key(conn, "m-1", "mic", 0).stt_status == "failed"
+
+
+async def test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """落とした後のモデルでもワーカーごと落ちるジョブは、もう一度は戻さない。"""
+    # Arrange: 会議は base に落ちていて、2 件目は base で最後の試行をしている
+    r1, _, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    await _on_last_attempt(ctx, j2)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET model_name = 'base', lease_until = 0 WHERE id = ?", (j2.id,))
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).status == "failed" and repo.get_chunk(conn, j2.chunk_id).stt_status == "failed"
+
+
+async def test_unreadable_audio_is_not_retried_on_a_smaller_model(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """再試行しない失敗（音声が読めない）は、会議のモデルが落ちていても failed のまま。モデルを替えても直らない。"""
+    r1, r2, (j1, j2) = await _two_leased_transcribe_jobs(client, ctx)
+    await r1._on_failure(j1, OOMError("out of memory"), 0)
+    await r2._on_failure(j2, InvalidAudioError("unreadable"), 0)
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, j2.id).status == "failed" and repo.get_chunk(conn, j2.chunk_id).stt_status == "failed"
 
 
 async def test_downgrade_skips_models_that_are_not_installed(client: httpx.AsyncClient, ctx: AppContext) -> None:

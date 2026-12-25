@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
@@ -17,7 +19,29 @@ from minutes_local.stt.fake_provider import FakeSTTProvider
 from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm, valid_summary_response
 
 
-async def test_event_broker_delivers_and_drops_when_full() -> None:
+async def _rest(stream: AsyncIterator[Any]) -> list[Any]:
+    """終わるまでの残り。終わらない不具合でテストが止まらないよう、呼び出し側で wait_for を付ける。"""
+    return [item async for item in stream]
+
+
+async def test_event_broker_ends_the_subscription_when_the_queue_overflows() -> None:
+    """あふれた購読は終わらせる。古いイベントだけを落として続けると、受け手は欠けたことに気づかない。上限は超えない。"""
+    # Arrange: 遅い購読者（slow）と、同じ会議を見ている普通の購読者（other）
+    broker = EventBroker(max_queue=2)
+    slow, other = broker.attach("m"), broker.attach("m")
+    # Act
+    for n in (1, 2, 3, 4):
+        broker.publish("m", {"type": "job", "n": n})
+        assert other.get_nowait() == {"type": "job", "n": n}              # ほかの購読には影響しない
+    # Assert: 入っていた分の後に終わりの印が来て、以後のイベントは入らない
+    assert slow.qsize() == 2
+    assert slow.get_nowait() == {"type": "job", "n": 2} and slow.get_nowait() is None
+    assert broker.subscriber_count("m") == 1
+    broker.detach("m", slow)                                              # SSE の後始末。2 回目でも構わない
+    assert broker.subscriber_count("m") == 1
+
+
+async def test_event_broker_subscribe_delivers_and_stops_after_overflow() -> None:
     broker = EventBroker(max_queue=2)
     gen = broker.subscribe("m")
     task = asyncio.create_task(gen.__anext__())
@@ -26,10 +50,34 @@ async def test_event_broker_delivers_and_drops_when_full() -> None:
     assert (await task)["n"] == 1
     for n in (2, 3, 4):
         broker.publish("m", {"type": "job", "n": n})
-    assert (await gen.__anext__())["n"] == 3                              # 古い 2 は落ちる
-    assert (await gen.__anext__())["n"] == 4
-    await gen.aclose()
+    assert [ev["n"] for ev in await asyncio.wait_for(_rest(gen), 1)] == [3]   # あふれたら終わる（待ち続けない）
     assert broker.subscriber_count("m") == 0
+
+
+async def test_sse_stream_closes_when_the_subscriber_falls_behind(ctx: AppContext) -> None:
+    """購読があふれたら接続を閉じる。開いたままだと、画面はつなぎ直さず（open が来ず）、落ちたイベントを補完で取り戻せない。"""
+    # Arrange: 読み取りの遅い画面
+    from types import SimpleNamespace
+
+    from minutes_local.api import sse
+
+    async def is_disconnected() -> bool:
+        return False
+
+    ctx.events = EventBroker(max_queue=2)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(ctx=ctx)), is_disconnected=is_disconnected)
+    body = (await sse.events("m-1", request)).body_iterator  # type: ignore[arg-type]
+    first = asyncio.create_task(body.__anext__())
+    await asyncio.sleep(0)
+    ctx.events.publish("m-1", {"type": "job", "n": 0})
+    await asyncio.wait_for(first, 1)
+    # Act: 読まれないうちに上限を超える
+    for n in (1, 2, 3):
+        ctx.events.publish("m-1", {"type": "job", "n": n})
+    rest = await asyncio.wait_for(_rest(body), 1)
+    # Assert: ストリームが終わり、購読も残らない
+    assert rest == [format_event({"type": "job", "n": 2}).encode()]
+    assert ctx.events.subscriber_count("m-1") == 0
 
 
 async def test_sse_stream_survives_keepalive(ctx: AppContext, monkeypatch) -> None:  # type: ignore[no-untyped-def]
