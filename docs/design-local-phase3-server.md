@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 450 個。うち Phase 2 から引き継ぐ 12 ファイルに 311 個、本書で足す 6 ファイルに 139 個。pytest が展開して集めるのは 746 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-25、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 461 個。うち Phase 2 から引き継ぐ 12 ファイルに 322 個、本書で足す 6 ファイルに 139 個。pytest が展開して集めるのは 764 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-25、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -1090,6 +1090,7 @@ from pathlib import Path
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job
+from ..hw.tiers import is_smaller_stt
 from ..storage.files import sha256_file
 
 BLOCKING_STT = ("pending", "queued", "processing")
@@ -1210,6 +1211,25 @@ def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
         return on_diarize_finished(conn, job.meeting_id)
     # live_transcribe_chunk / compress_chunk の失敗は後続に影響しない
     return None
+
+
+def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | None, next_run_at: int) -> Job | None:
+    """回数切れで failed にした STT のジョブを、会議のモデルが使ったモデル（ran_with）より小さければ、そのモデルの再試行に戻す。
+
+    戻り値は戻した行（戻さなければ None）。Runner（再試行できる失敗）と Sweeper（lease 切れ）が、on_job_failed の前に同じトランザクションで呼ぶ。
+    会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
+    一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
+    試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    """
+    if job.job_type != "transcribe_chunk" or ran_with is None:
+        return None
+    meeting = repo.get_meeting(conn, job.meeting_id)
+    if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
+        return None
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+                 (meeting.stt_model_used, next_run_at, now_ms(), job.id))
+    return repo.get_job(conn, job.id)
 
 
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
@@ -1379,10 +1399,10 @@ from typing import Any
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..db.models import Job
-from ..hw.tiers import downgrade_stt, is_smaller_stt
+from ..hw.tiers import STT_DOWNGRADE_ORDER, downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import MAX_CONCURRENT_DIARIZE, STT_TYPES, AppContext, count_running_stt
-from .retry import JobError, RetryDecision, decide, normalize_exception
+from .retry import JobError, RetryDecision, backoff_ms, decide, normalize_exception
 from .selection import may_overlap
 
 log = logging.getLogger(__name__)
@@ -1607,15 +1627,11 @@ class JobRunner:
                     return  # 旧ワーカーの報告は無視（基本設計 §9.3）
                 if not d.consume_attempt:
                     conn.execute("UPDATE processing_jobs SET attempts = attempts - 1 WHERE id = ?", (job.id,))
+                ran_with = err.stt_model or job.model_name
                 if err.error_class == "OOM" and job.job_type in GPU_HEAVY and job.job_type != "diarize_meeting":
-                    self._downgrade_stt(conn, job, err.stt_model or job.model_name)
+                    self._downgrade_stt(conn, job, ran_with)
                 if d.next_status == "failed":
-                    # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
-                    # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
-                    failed_row = repo.get_job(conn, job.id)
-                    followup = pipeline.on_job_failed(conn, job)
-                    if repo.get_job(conn, job.id) is None:
-                        removed = failed_row
+                    followup, removed = self._settle_failed(conn, job, err, ran_with, now)
                 elif job.job_type == "synthesize_minutes":
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
@@ -1626,6 +1642,21 @@ class JobRunner:
                 events += self._job_events(conn, followup)
         # 完了時と同じく、どちらもコミットの後に流す
         self._publish(events)
+
+    @staticmethod
+    def _settle_failed(conn, job: Job, err: JobError, ran_with: str | None, now: int) -> tuple[str | None, Job | None]:  # type: ignore[no-untyped-def]
+        """failed と記録したジョブの後続処理。_on_failure の書き込みトランザクションの中で、モデルを落とした後（_downgrade_stt）に呼ぶ。
+
+        戻り値は（後続処理で作ったジョブの id, 後続処理が消した failed の行の控え）。流すのは呼び出し側がコミットの後に行う。
+        再試行できる失敗の回数切れで、会議のモデルが使ったモデル（ran_with）より小さければ、failed にせずにそのモデルで続ける
+        """
+        if err.retryable and pipeline.retry_on_smaller_model(conn, job, ran_with, now + backoff_ms(job.attempts)) is not None:
+            return None, None
+        # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
+        # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
+        failed_row = repo.get_job(conn, job.id)
+        followup = pipeline.on_job_failed(conn, job)
+        return followup, failed_row if repo.get_job(conn, job.id) is None else None
 
     @staticmethod
     def _input_advanced(conn, job: Job, err: JobError) -> bool:  # type: ignore[no-untyped-def]
@@ -1642,11 +1673,12 @@ class JobRunner:
         落とすのは「モデル 1 つにつき 1 段」。同じモデルで並行して走っていた 2 件がどちらも OOM になっても、
         2 件目は既に落とした後なので会議のモデルを変えない（失敗 1 件につき 1 段にすると small → tiny まで落ちる）。
         ただし 2 件目のジョブの行には前のモデルが残っている（1 件目の一括更新のときは実行中だった）ので、落とした後のモデルに合わせる。
+        会議のモデルが未記録なら ran_with から落とす。今の設定で選んだモデルは、ジョブを作った後に変わっていることがある。
         落とす先は配置済みのモデルに限る（未配置の段を選ぶと MODEL_MISSING で待ち続ける）。
         """
         meeting_id = job.meeting_id
         m = repo.get_meeting(conn, meeting_id)
-        current = (m.stt_model_used if m and m.stt_model_used else (self.ctx.models.stt.name if self.ctx.models.stt else None))
+        current = (m.stt_model_used if m else None) or ran_with or (self.ctx.models.stt.name if self.ctx.models.stt else None)
         if current is None:
             return
         if ran_with is not None and ran_with != current:
@@ -1659,9 +1691,12 @@ class JobRunner:
         if nxt is None:
             return
         repo.update_meeting(conn, meeting_id, stt_model_used=nxt)
+        # 落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、大きい方へ変えない
+        larger = STT_DOWNGRADE_ORDER[:STT_DOWNGRADE_ORDER.index(nxt)]
         conn.execute(
-            "UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type IN ('transcribe_chunk','live_transcribe_chunk') AND status IN ('pending','retrying')",
-            (nxt, meeting_id),
+            f"""UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type IN ('transcribe_chunk','live_transcribe_chunk') AND status IN ('pending','retrying')
+                AND (model_name IS NULL OR model_name IN ({','.join('?' for _ in larger)}))""",
+            (nxt, meeting_id, *larger),
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 
@@ -1727,7 +1762,7 @@ class JobRunner:
 
 流す `job` / `meeting_status` を書き込みトランザクションの中で確定し、コミットの後に読み直さない扱い（`_job_events`・`_publish`）は Phase 2 §13 と同じ。分離の完了で作った merge（`on_diarize_finished`）も、後続のジョブとして同じトランザクションの中で読む。
 
-lease した STT のジョブを落とした後のモデルに合わせる `_follow_downgrade`（Phase 2 §13）は、ライブ STT（`live_transcribe_chunk`）にも掛ける（`STT_TYPES`）。
+lease した STT のジョブを落とした後のモデルに合わせる `_follow_downgrade`（Phase 2 §13）は、ライブ STT（`live_transcribe_chunk`）にも掛ける（`STT_TYPES`）。回数切れの後に落とした後のモデルで続ける `pipeline.retry_on_smaller_model`（Phase 2 §13.2）は、確定 STT（`transcribe_chunk`）だけに掛ける。ライブ STT の失敗は後続を止めず、その Chunk は確定後の STT が処理する。
 
 ---
 
@@ -3807,7 +3842,10 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
         failed = await _sync_stored(ctx, rel)
         if failed is not None:
             return failed
-    body = {"meetingId": current.id, "status": current.status, "dataPath": meeting_dir(current.id, current.local_user_id)}
+    # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
+    # （transcribing など）をそのまま返すと、壊れた応答として扱われて確定の再送に届かず、「確定待ち」のまま止まる。今の状態は GET /meetings/{id} が返す
+    status = current.status if current.status in OPEN_STATUSES else "finalized"
+    body = {"meetingId": current.id, "status": status, "dataPath": meeting_dir(current.id, current.local_user_id)}
     return JSONResponse(body, status_code=201 if created else 200)
 
 
@@ -4396,9 +4434,9 @@ async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int
         # 分離が先に終わっても、on_diarize_finished はこの Chunk が終端になるまで merge を作らない
         repo.delete_finished_job(conn, meeting_id, "diarize_meeting")
         repo.record_metric(conn, "vad_manual_transcribe", 1, meeting_id=meeting_id)
-        events = job_events(conn, [job_id])
-    for target, event in events:        # コミットの後に流す（Phase 2 §21.3 と同じ）
-        ctx.events.publish(target, event)
+        replaced = jobs_event(conn, meeting_id)
+    # コミットの後に、今の全件を流す（Phase 2 §21.3 と同じ）。作ったジョブだけを流すと、消した merge・分離の行が画面に残る
+    ctx.events.publish(meeting_id, replaced)
     return {"jobId": job_id}
 
 
@@ -4569,7 +4607,7 @@ def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
     """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
 
     1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
-    先に入れた「消した」が落ちる
+    接続を閉じてつなぎ直すことになる
     """
     return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
 
@@ -5012,7 +5050,9 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     try:
         result = await asyncio.shield(work)
     except asyncio.TimeoutError as e:
-        raise JobTimeoutError(f"stt timeout after {timeout_s:.0f}s") from e
+        timed_out = JobTimeoutError(f"stt timeout after {timeout_s:.0f}s")
+        timed_out.stt_model = model_name       # 回数切れなら、Runner がこれより小さいモデルで続けられるかを決める（下と同じく、行からは読めない）
+        raise timed_out from e
     except asyncio.CancelledError:
         if not work.done():
             _hold_stt_until_done(ctx, work)
