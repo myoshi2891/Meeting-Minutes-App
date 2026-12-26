@@ -46,7 +46,9 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 現れることを求める（期限の表現を含まない deadline と同じ扱い）。部品として切り出すと、「end of month」が「end of the week」の
 # 「end of」に、「next weekend」が「next week」に通り、別々の句の部品を寄せ集めて「end of next week」も通る。
 # 「day after tomorrow」も 1 つの表現にする（「明後日」と同じ）。「tomorrow」だけを切り出すと、quote の「the day after tomorrow」が
-# deadline の「tomorrow」を裏付けてしまう。findall は左から切り出すので、「day」の位置で長い方が当たり、中の「tomorrow」は残らない
+# deadline の「tomorrow」を裏付けてしまう。findall は左から切り出すので、「day」の位置で長い方が当たり、中の「tomorrow」は残らない。
+# 「today」「yesterday」「day before yesterday」も同じく 1 つの表現にする。切り出さないと「today 5pm」が「5pm」だけに縮み、quote の
+# 「yesterday at 5pm」が裏付けてしまう
 _WEEKDAYS_JA = "月曜|火曜|水曜|木曜|金曜|土曜|日曜"
 # 時刻（「午後5時」「17時30分」「5時半」「17:00」）。日付の後に付けば日付と 1 つの表現にする（「の」は挟んでよい。_hint_key が落とす）。
 # 日付だけを切り出すと、quote の「11月20日午前9時」が deadline の「11月20日午後5時」を裏付けてしまう（時刻が落ちる）。
@@ -74,10 +76,10 @@ _TIME_OF_DAY_JA = r"(?:午前|午後)"
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
 _TIME_SUFFIX = rf"(?: ?の?(?:(?:at ?(?=\d))?(?:{_TIME_EN}(?![a-z])|{_TIME})|{_TIME_OF_DAY_JA}))?"
 _WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
-# 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
+# 英語の日（曜日・週と曜日の組・tomorrow・today・yesterday）。後ろに時刻を付けてよい
 _EN_DAY = (
     rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this|last) ?(?:{_WEEKDAYS_EN})|"
-    rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow"
+    rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow|day ?before ?yesterday|yesterday|today"
 )
 # 英語の日の後ろの時刻は、12 時間制（_TIME_EN）と 24 時間制（「17:00」）の両方を 1 つの表現にする（_TIME_EN を先に試す）。
 # 24 時間制を外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の「friday 9:00 … monday 17:00」の別の句の曜日と時刻を

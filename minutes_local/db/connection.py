@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 MIN_SQLITE_VERSION = (3, 35, 0)  # RETURNING
 
@@ -25,6 +28,25 @@ def _apply_pragmas(conn: sqlite3.Connection) -> None:
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def is_storage_full(exc: BaseException) -> bool:
+    """SQLite の書き込みがディスク満杯（SQLITE_FULL）で失敗した例外か。sqlite_errorcode は SQLite が起こした例外にだけ付く。"""
+    return isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+
+
+def _rollback(conn: sqlite3.Connection) -> None:
+    """失敗したトランザクションを巻き戻す。呼び出し側は、この後で元の例外を上げ直す。
+
+    ディスク満杯・I/O エラーなどでは SQLite が自分で巻き戻し、トランザクションはもう無い。そこで ROLLBACK を出すと別のエラーになり、
+    元の原因（SQLITE_FULL）が消える。後始末そのものの失敗も、記録だけして元の例外を置き換えない
+    """
+    if not conn.in_transaction:
+        return
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        log.exception("rollback failed")
 
 
 class Database:
@@ -66,11 +88,10 @@ class Database:
                 raise
             try:
                 yield conn
+                conn.execute("COMMIT")   # COMMIT の失敗でも巻き戻す（開いたまま残すと、以後の BEGIN がすべて失敗する）
             except BaseException:
-                conn.execute("ROLLBACK")
+                _rollback(conn)
                 raise
-            else:
-                conn.execute("COMMIT")
 
     def write_sync(self) -> "SyncWrite":
         """テストとマイグレーション用の同期版。asyncio ループ外でのみ使う。"""
@@ -86,7 +107,11 @@ class SyncWrite:
         return self._conn
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if exc_type is None:
+        if exc_type is not None:
+            _rollback(self._conn)
+            return
+        try:
             self._conn.execute("COMMIT")
-        else:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            _rollback(self._conn)
+            raise

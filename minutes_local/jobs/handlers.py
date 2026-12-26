@@ -22,7 +22,7 @@ from ..merge.normalize import normalize
 from ..stt.confidence import confidence
 from ..stt.overlap import build_input, to_absolute
 from ..stt.provider import STTRequest
-from ..storage.files import InvalidWavError, read_pcm
+from ..storage.files import InvalidWavError, read_pcm, sha256_hex
 from . import pipeline
 from .context import AppContext
 from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
@@ -53,6 +53,12 @@ _read_slots = threading.BoundedSemaphore(CHUNK_READ_MAX_WORKERS)
 _T = TypeVar("_T")
 
 
+def _sampled_for_stt(chunk: AudioChunk, ratio: float) -> bool:
+    """無音と判定した Chunk を、判定の誤りを測るために STT に回すか（設定 vad_sampling_ratio。基本設計 §13.2）。0 なら回さず、1 ならすべて回す。
+    乱数ではなく Chunk の ID で決める（VAD をやり直しても同じ結果になる）。"""
+    return int(sha256_hex(chunk.id.encode())[:8], 16) < ratio * 2**32
+
+
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
     with ctx.db.read() as conn:
         chunk = pipeline.job_of_chunk(conn, job)
@@ -66,7 +72,8 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             # lease が失効していれば書かない（基本設計 §9.3）。検査と書き込みは同じトランザクションで行う
             if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
                 return None
-            _, created = pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
+            to_stt = chunk.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
+            _, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn))
         if created is not None:
             _publish_created_job(ctx, created)
         return None
@@ -80,8 +87,10 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         # 完了済みの Chunk を queued に戻し、transcribe ジョブは既存なので作り直されず止まる
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
-        # 既に適用済み（再試行で queued / completed の Chunk に来た）なら、VAD の値も書き換えない
-        applied, created = pipeline.on_vad_completed(conn, chunk, result.has_voice, _stt_model_for(ctx, job.meeting_id, conn))
+        # 既に適用済み（再試行で queued / completed の Chunk に来た）なら、VAD の値も書き換えない。
+        # サンプリングで STT に回す無音の Chunk も、has_voice には VAD の判定（無音）を残す
+        to_stt = result.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
+        applied, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn))
         if applied:
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio,
                               vad_source="server_silero")
@@ -347,6 +356,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         repo.record_metric(conn, "stt_seconds", chunk.duration_ms / 1000, model_name=model_name, meeting_id=chunk.meeting_id)
         if result.model_load_ms:
             repo.record_metric(conn, "stt_model_load_ms", result.model_load_ms, model_name=model_name)
+        if segments and current is not None and not current.has_voice:
+            # 無音と判定した Chunk（サンプリングで STT に回したもの）に発話があった（基本設計 §13.2）
+            repo.record_metric(conn, "vad_false_negative", 1, meeting_id=chunk.meeting_id)
         created = pipeline.on_transcribe_completed(conn, chunk)
         # ジョブも同じトランザクションで completed にする（要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
         # 最後の試行の lease が切れると、Sweeper がコミット済みのジョブを failed にし、利用者が再試行か除外をするまで merge が作られない

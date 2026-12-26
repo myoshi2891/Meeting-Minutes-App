@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..db.connection import is_storage_full
 from ..jobs.context import AppContext
 from .common import error_body
 
@@ -48,7 +49,11 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
             return JSONResponse(error_body("UNAUTHORIZED", "invalid or missing token"), status_code=401)
         try:
             response = await call_next(request)
-        except Exception:
+        except Exception as e:
+            if is_storage_full(e):
+                # DB の書き込みのディスク満杯。ファイルの書き込み（ENOSPC。各ルート）と同じく 507 にする（Phase 1 §12。500 だと満杯と分からない）
+                log.error("database is full: %s %r", request.method, path)
+                return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない。
             # 原因はサーバーのログにだけ残す。書くのはメソッドとパスまで（クエリ・ヘッダは書かない。パスは %r で改行を無害にする）
             log.exception("unhandled error: %s %r", request.method, path)

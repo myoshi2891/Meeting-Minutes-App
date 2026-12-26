@@ -212,7 +212,9 @@ async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion)
+        # 反映した要約の版は、null なら消し、省略なら前の値のままにする
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion,
+                           keep_summary_version="lastAppliedSummaryVersion" not in req.model_fields_set)
     if n is None:
         return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,

@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..jobs.selection import refresh_llm, refresh_stt
-from ..storage.models_dir import WHISPER_MODELS, download_file, whisper_files, whisper_model_dir
+from ..storage.models_dir import WHISPER_MODELS, download_file, prepare_whisper_download, publish_whisper_model, whisper_files
 from .common import error_body, get_ctx
 
 router = APIRouter(prefix="/v1")
@@ -47,13 +47,15 @@ async def download(req: DownloadRequest, request: Request) -> Any:
         return JSONResponse(error_body("VALIDATION", "unknown model"), status_code=422)
     if ctx.downloads.is_running(req.name):
         return {"accepted": True, "name": req.name}     # 同じモデルを取得中。二重に走らせない（同じ .part へ書き合う）
-    dest_dir = whisper_model_dir(ctx.settings.models_dir, req.name)
+    models_dir, data_dir = ctx.settings.models_dir, ctx.settings.data_dir
 
     async def run() -> None:
         try:
+            # 作業場所に全ファイルをそろえてから、まとめて置き換える。途中で失敗しても、配置済みのモデルは前のまま残る
+            staging = await asyncio.to_thread(prepare_whisper_download, models_dir, req.name)
             for fname in whisper_files(req.name):
-                await asyncio.to_thread(download_file, WHISPER_DOWNLOAD_BASE.format(name=req.name) + fname, dest_dir / fname,
-                                        root=ctx.settings.data_dir)
+                await asyncio.to_thread(download_file, WHISPER_DOWNLOAD_BASE.format(name=req.name) + fname, staging / fname, root=data_dir)
+            await asyncio.to_thread(publish_whisper_model, models_dir, req.name, data_dir)
         except Exception as e:  # noqa: BLE001 - 失敗（許可外のホストを含む）は状態として残し、GET /v1/models で見せる
             ctx.downloads.finish(req.name, str(e) or type(e).__name__)
             return

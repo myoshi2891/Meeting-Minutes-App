@@ -594,19 +594,25 @@ def notes_revision(conn: sqlite3.Connection, meeting_id: str) -> int:
 
 
 def put_notes(conn: sqlite3.Connection, meeting_id: str, blocknote_json: str, expected_revision: int,
-              last_applied_summary_version: int | None) -> Notes | None:
-    """楽観ロック。expected_revision が現在値（notes_revision。まだ無ければ最初の番号）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。"""
+              last_applied_summary_version: int | None, *, keep_summary_version: bool = False) -> Notes | None:
+    """楽観ロック。expected_revision が現在値（notes_revision。まだ無ければ最初の番号）と一致しなければ None（呼び出し側が 409）。無条件の上書きはできない。
+
+    last_applied_summary_version の None は「要約を反映していない」で、前の値を消す。要求が省略したときは keep_summary_version=True で前の値を残す
+    """
     if expected_revision != notes_revision(conn, meeting_id):
         return None
     t = now_ms()
-    if get_notes(conn, meeting_id) is None:
+    current = get_notes(conn, meeting_id)
+    if current is None:
         conn.execute(
             "INSERT INTO meeting_notes (meeting_id, blocknote_json, revision, last_applied_summary_version, updated_at) VALUES (?,?,?,?,?)",
             (meeting_id, blocknote_json, expected_revision + 1, last_applied_summary_version, t),
         )
         return get_notes(conn, meeting_id)
+    if keep_summary_version:
+        last_applied_summary_version = current.last_applied_summary_version
     conn.execute(
-        "UPDATE meeting_notes SET blocknote_json = ?, revision = revision + 1, last_applied_summary_version = COALESCE(?, last_applied_summary_version), updated_at = ? WHERE meeting_id = ?",
+        "UPDATE meeting_notes SET blocknote_json = ?, revision = revision + 1, last_applied_summary_version = ?, updated_at = ? WHERE meeting_id = ?",
         (blocknote_json, last_applied_summary_version, t, meeting_id),
     )
     return get_notes(conn, meeting_id)

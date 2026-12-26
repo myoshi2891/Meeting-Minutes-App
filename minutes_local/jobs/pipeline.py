@@ -52,7 +52,8 @@ def on_finalized(conn: sqlite3.Connection, meeting_id: str) -> int:
 
 
 def on_vad_completed(conn: sqlite3.Connection, chunk: AudioChunk, has_voice: bool, model_name: str | None) -> tuple[bool, str | None]:
-    """has_voice なら transcribe_chunk を生成、そうでなければ skipped。戻り値は（結果を適用したか, 作った transcribe ジョブの id）。
+    """has_voice（サンプリングで STT に回す無音の Chunk も、呼び出し側が True で渡す）なら transcribe_chunk を生成、そうでなければ skipped。
+    戻り値は（結果を適用したか, 作った transcribe ジョブの id）。
     id は呼び出し側がコミット後にイベントを流すのに使う（作らなかった・既存なら None）。
 
     適用するのは Chunk が pending のときだけ。VAD の結果をコミットした後、finish_job の前に lease が切れて回数切れで
@@ -99,8 +100,8 @@ def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
     """ジョブが failed で確定した後の後続処理。Runner（ハンドラの失敗）と Sweeper（lease 切れで回数切れ）が同じ規則を使う。
 
     戻り値は後続処理で作ったジョブの id（作らなければ None）。呼び出し側がコミット後にイベントを流す（完了時の後続ジョブと同じ）。
-    Phase 2 で作るのは、入れ替え待ちの撮り直しを公開する merge だけ（rerun_merge_for_staged）。Phase 3 の差し替え版は
-    diarize_meeting の失敗でも merge を作る。
+    Phase 2 で作るのは merge だけ（入れ替え待ちの撮り直しを公開するもの（rerun_merge_for_staged）と、結果をコミットした後に failed に
+    なった VAD の後のもの）。Phase 3 の差し替え版は diarize_meeting の失敗でも merge を作る。
     状態の対応は §14 の表。vad_chunk / merge_transcript の失敗では Chunk も会議も変えない（会議の failed は
     merge 済みを意味する。§21.1 MERGED_STATUSES）。Chunk の pending（vad）と merge の未完了が後続を止めたまま、
     失敗したジョブの再試行（POST /jobs/{id}/retry）を待つ。exclude_failed の対象ではない。
@@ -111,8 +112,10 @@ def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
         on_summary_failed(conn, job.meeting_id)
     elif job.job_type == "vad_chunk":
         # Chunk の stt_status を failed にしない。failed は BLOCKING_STT に含まれず、他の Chunk の完了を契機に
-        # その Chunk を欠いたまま merge が作られる。pending のままなら ensure_merge_job が止まる
-        return None
+        # その Chunk を欠いたまま merge が作られる。pending のままなら ensure_merge_job が止まる。
+        # 結果をコミットした後・完了の記録の前に最後の試行の lease が切れたときは、Chunk は pending ではない。最後に終わった Chunk が
+        # 無音（skipped）なら、後に merge を作る完了が無いので、ここで作る（作らないと会議は transcribing のまま止まる）
+        return ensure_merge_job(conn, job.meeting_id)
     elif job.job_type == "merge_transcript":
         return rerun_merge_for_staged(conn, job)
     return None

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -20,6 +21,10 @@ from .retry import JobTimeoutError
 log = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_S = 30.0
+
+FailureHandler = Callable[[sqlite3.Connection, Job], str | None]
+"""failed で確定したジョブの後続処理。既定は pipeline.on_job_failed。Phase 3 は、話者分離が有効かを渡すために差し替える。"""
+
 # 起動時の照合（resume_finalized）の読み取りの枠。ジョブの枠（handlers._read_slots）と分け、止まった照合が VAD・STT の読み取りの枠を埋めないようにする。
 # 普段同時に読むのは 1 件だけ。2 にして、読み取りの止まるファイルが 1 つあっても、残りの会議を確かめられるようにする。
 # 記憶装置ごと止まっていれば、枠が尽きた後は読み始めない（起動が待つのは handlers.CHUNK_READ_TIMEOUT_S × この数まで）
@@ -92,7 +97,7 @@ def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list
     return failed, resumed
 
 
-async def sweep_once(db: Database, events: EventBroker) -> int:
+async def sweep_once(db: Database, events: EventBroker, on_failed: FailureHandler | None = None) -> int:
     """lease が切れたジョブを回収する。戻り値は回収した件数（待機に戻した数 + 回数切れで failed にした数）。"""
     async with db.write() as conn:
         now = now_ms()
@@ -108,9 +113,9 @@ async def sweep_once(db: Database, events: EventBroker) -> int:
                     stale.append(requeued_job)
         # 回数を使い切ったものは pending に戻さず failed にする（落ち続けるジョブを永久に実行しない。§8 fail_exhausted_expired）
         exhausted, downgraded = _fail_exhausted(conn, now)
-        followups: list[Job] = []   # on_job_failed が作ったジョブ（Phase 3 の分離の失敗で作る merge）。行はトランザクションの中で読む
+        followups: list[Job] = []   # on_job_failed が作ったジョブ（merge など）。行はトランザクションの中で読む
         for job in exhausted:
-            followup_id = pipeline.on_job_failed(conn, job)
+            followup_id = (on_failed or pipeline.on_job_failed)(conn, job)
             followup = repo.get_job(conn, followup_id) if followup_id is not None else None
             if followup is not None:
                 followups.append(followup)
@@ -138,10 +143,12 @@ def _publish(events: EventBroker, jobs: list[Job], meetings: dict[str, Meeting |
             events.publish(meeting_id, {"type": "meeting_status", "status": meeting.status})
 
 
-async def run_forever(db: Database, events: EventBroker, stop: asyncio.Event, interval_s: float = SWEEP_INTERVAL_S) -> None:
+async def run_forever(db: Database, events: EventBroker, stop: asyncio.Event, interval_s: float = SWEEP_INTERVAL_S,
+                      on_failed: FailureHandler | None = None) -> None:
+    sweep = sweep_once if on_failed is None else partial(sweep_once, on_failed=on_failed)
     while not stop.is_set():
         try:
-            await sweep_once(db, events)
+            await sweep(db, events)
         except Exception:  # noqa: BLE001
             # 1 回の失敗（DB のロックなど）でループを終わらせない。終わると、落ちたワーカーの lease が回収されなくなる
             log.exception("sweeper iteration failed; retrying")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import shutil
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +15,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from .files import sync_directories
+
+log = logging.getLogger(__name__)
 
 WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 # faster-whisper の CTranslate2 モデル配布元（Systran/faster-whisper-*）と、そのリダイレクト先。
@@ -122,6 +126,75 @@ def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
     finally:
         if own_client:
             c.close()
+
+
+def _whisper_staging_dir(models_dir: Path, name: str) -> Path:
+    """取得の作業場所。モデルの一覧（WHISPER_MODELS）に無い名前なので、配置済みには見えない。置き換えは rename なので同じ親に置く。"""
+    return models_dir / "whisper" / f".{name}.staging"
+
+
+def _whisper_previous_dir(models_dir: Path, name: str) -> Path:
+    """置き換えの間だけ、前のモデルを退けておく場所。"""
+    return models_dir / "whisper" / f".{name}.previous"
+
+
+def _discard(path: Path) -> None:
+    """ディレクトリを丸ごと消す（利用者が置いたリンクなら、リンクだけ）。無ければ何もしない。"""
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def _settle_whisper_download(models_dir: Path, name: str) -> None:
+    final, previous = whisper_model_dir(models_dir, name), _whisper_previous_dir(models_dir, name)
+    if os.path.lexists(previous) and not os.path.lexists(final):
+        previous.rename(final)      # 前のモデルを退けた後、新しいモデルを置く前に落ちた
+    _discard(previous)
+    _discard(_whisper_staging_dir(models_dir, name))
+
+
+def settle_whisper_downloads(models_dir: Path) -> None:
+    """途中で落ちた取得の後始末：退けたままの前のモデルを戻し、作業場所を消す。`serve` がデータディレクトリのロックを取った後に呼ぶ
+    （ほかのコマンドから呼ぶと、動いているサーバーが取得中のファイルを消す）。"""
+    for name in WHISPER_MODELS:
+        try:
+            _settle_whisper_download(models_dir, name)
+        except OSError:
+            log.exception("could not settle the interrupted download of %s", name)   # 起動は止めない。次の取得でもう一度片付ける
+
+
+def prepare_whisper_download(models_dir: Path, name: str) -> Path:
+    """モデル 1 つの取得を始める。前の取得の残りを片付け、ファイルを置く作業場所を返す（ディレクトリは download_file が作る）。"""
+    _settle_whisper_download(models_dir, name)
+    return _whisper_staging_dir(models_dir, name)
+
+
+def publish_whisper_model(models_dir: Path, name: str, root: Path) -> None:
+    """作業場所にそろったモデルを、ディレクトリごと配置済みの場所へ移す。全ファイルの取得（download_file。同期を含む）が成功した後に呼ぶ。
+
+    ファイルを 1 つずつ置き換えると、途中で失敗した取り直しで新しい設定と古い重みが混ざり、model.bin があるので配置済みに見える。
+    中身のあるディレクトリは rename で上書きできないので、前のモデルを退けてから置く。失敗したら前のモデルを戻して例外を上げ直す
+    （戻す前に落ちたときは settle_whisper_downloads が戻す）。root は同期するディレクトリの上端（download_file と同じ）。
+    """
+    final, staging, previous = whisper_model_dir(models_dir, name), _whisper_staging_dir(models_dir, name), _whisper_previous_dir(models_dir, name)
+    replaced = os.path.lexists(final)
+    if replaced:
+        final.rename(previous)
+    try:
+        staging.rename(final)
+        sync_directories(final.parent, root)
+    except BaseException:
+        if os.path.lexists(final):
+            final.rename(staging)
+        if replaced:
+            previous.rename(final)
+        raise
+    try:
+        _discard(previous)
+    except OSError:
+        # 新しいモデルはそろって置けている。取得を失敗にせず、残りは次の取得か起動のときに消す
+        log.exception("could not remove the previous model %s", previous)
 
 
 @dataclass

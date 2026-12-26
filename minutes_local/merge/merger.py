@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from ..config import Thresholds
 from ..db import repo
-from ..db.models import Segment
+from ..db.models import AudioChunk, Segment
 from .dedupe import Candidate, decide_pair
 from .normalize import normalize, normalize_words, segment_refs
 
@@ -20,19 +20,32 @@ class MergeReport:
     dropped: int
 
 
-def _candidates(segments: list[Segment], sequence: Mapping[str, int]) -> list[Candidate]:
+def _candidates(segments: list[Segment], chunks: Mapping[str, AudioChunk]) -> list[Candidate]:
     return [
         Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0,
-                  sequence.get(s.chunk_id, 0))
+                  chunks[s.chunk_id].sequence_no if s.chunk_id in chunks else 0)
         for s in segments
     ]
 
 
-def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[str, int] | None = None) -> dict[str, str]:
+def _near_shared_boundary(a: Candidate, b: Candidate, chunks: Mapping[str, AudioChunk], window_ms: int) -> bool:
+    """2 つの行が、続いた Chunk の境界の前後 window_ms に両方とも掛かるか（基本設計 §11.3）。
+
+    同じ音声が 2 度文字起こしされるのは、Overlap を付けた境界だけ。付けるのは、連番が隣り合い、前の Chunk の終わりが次の Chunk の始まりと
+    一致するとき（jobs/handlers.py handle_transcribe）。それ以外の行は、時刻と文面が重なっても別の発話
+    """
+    first, second = sorted((chunks[a.chunk_id], chunks[b.chunk_id]), key=lambda c: c.sequence_no)
+    if second.sequence_no - first.sequence_no != 1 or first.end_offset_ms != second.start_offset_ms:
+        return False
+    boundary = second.start_offset_ms
+    return all(s.start_ms <= boundary + window_ms and s.end_ms >= boundary - window_ms for s in (a, b))
+
+
+def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str, AudioChunk] | None = None) -> dict[str, str]:
     """1 source 分。戻り値は segment_id → merge_reason（'kept' または 'dup_of:<id>'）。
-    sequence は chunk_id → 連番。重複とみなすのは連番が隣り合う Chunk の間だけにするのと、確信度が同点のとき先行 Chunk を残すのに使う
+    chunks は chunk_id → Chunk。重複とみなすのを続いた Chunk の境界の近くだけにするのと、確信度が同点のとき先行 Chunk を残すのに使う
     （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
-    cands = sorted(_candidates(segments, sequence or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
+    cands = sorted(_candidates(segments, chunks or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
@@ -41,8 +54,7 @@ def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[st
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            # Overlap は直前の Chunk からしか付けないので、離れた Chunk の行は、時刻と文面が重なっても別の発話
-            if reason[b.id] != "kept" or abs(a.sequence_no - b.sequence_no) > 1:
+            if reason[b.id] != "kept" or (chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms)):
                 continue
             d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
                             containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
@@ -62,14 +74,14 @@ def run_merge(conn: sqlite3.Connection, meeting_id: str, th: Thresholds) -> Merg
     # 撮り直した Chunk の結果を入れ替える。版を上げるのと同じトランザクションなので、失敗すれば公開中の版が残る（§12 handle_transcribe）
     repo.promote_replacements(conn, meeting_id)
     all_segments = repo.list_segments(conn, meeting_id)
-    sequence = {c.id: c.sequence_no for c in repo.list_chunks(conn, meeting_id)}
+    chunks = {c.id: c for c in repo.list_chunks(conn, meeting_id)}
     kept = dropped = 0
     for source in ("mic", "system"):
         segs = [s for s in all_segments if s.source == source]
         for s in segs:
             if s.normalized_text is None:
                 conn.execute("UPDATE transcript_segments SET normalized_text = ? WHERE id = ?", (normalize(s.text), s.id))
-        reasons = resolve_source(segs, th, sequence)
+        reasons = resolve_source(segs, th, chunks)
         for sid, r in reasons.items():
             if r == "kept":
                 repo.set_merge_result(conn, sid, new_version, "kept")
