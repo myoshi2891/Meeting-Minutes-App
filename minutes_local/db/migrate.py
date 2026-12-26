@@ -67,7 +67,8 @@ CREATE INDEX IF NOT EXISTS idx_chunks_meeting_stt ON audio_chunks(meeting_id, st
 """),
     (4, """
 CREATE TABLE IF NOT EXISTS processing_jobs (
-  id            TEXT PRIMARY KEY,
+  creation_seq  INTEGER PRIMARY KEY AUTOINCREMENT,  -- 作った順の番号。消した行の番号も使い回さない（画面が、作り直したジョブと入れ替えるのに使う）
+  id            TEXT NOT NULL UNIQUE,
   meeting_id    TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
   chunk_id      TEXT REFERENCES audio_chunks(id) ON DELETE CASCADE,
   job_type      TEXT NOT NULL

@@ -66,6 +66,7 @@ class AudioChunk(BaseModel):
 
 
 class Job(BaseModel):
+    creation_seq: int        # 作った順の番号（DB が振る）。作り直したジョブの番号は、消した前のジョブより必ず大きい
     id: str
     meeting_id: str
     chunk_id: str | None

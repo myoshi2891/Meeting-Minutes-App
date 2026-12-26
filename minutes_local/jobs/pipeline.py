@@ -86,8 +86,8 @@ def on_transcribe_completed(conn: sqlite3.Connection, chunk: AudioChunk) -> str 
 def on_transcribe_failed(conn: sqlite3.Connection, chunk: AudioChunk) -> None:
     """failed は merge をブロックする。利用者が retry か exclude_failed を選ぶまで待つ（v4.0 §97〜§98）。
 
-    completed の Chunk は変えない。ハンドラが結果を書いた後、finish_job の前に lease が切れて Sweeper が回数切れで
-    回収すると、ここに来る。failed にすると書き込み済みの segments が gap になる（§14）。
+    completed の Chunk は変えない。failed にすると書き込み済みの segments が gap になる（§14）。ハンドラは結果と同じトランザクションで
+    ジョブも completed にする（repo.mark_job_committed）ので、結果を書いた試行はここに来ない。念のため残す
     """
     current = repo.get_chunk(conn, chunk.id)
     if current is not None and current.stt_status == "completed":
@@ -135,6 +135,47 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
                  (meeting.stt_model_used, next_run_at, now_ms(), job.id))
     return repo.get_job(conn, job.id)
+
+
+def retry_failed_job(conn: sqlite3.Connection, job_id: str) -> bool:
+    """failed のジョブを待機に戻す（試行回数も戻す）。failed でなければ何もせず False。利用者の再試行と、録音の修復の後の再開が使う。"""
+    if not repo.retry_job(conn, job_id):
+        return False
+    job = repo.get_job(conn, job_id)
+    # queued に戻すのは transcribe だけ。vad の再試行で queued にすると、VAD の結果が適用済みの Chunk
+    # （completed など）を戻してしまい、transcribe ジョブは既存なので作り直されず止まる（§14）
+    # transcribe でも completed の Chunk は戻さない。queued にすると、再試行が失敗したとき on_transcribe_failed が completed を見られず
+    # failed（書き込み済みの segments が gap）にする。再試行が成功すれば on_transcribe_completed が completed を書き直す
+    if job is not None and job.chunk_id is not None and job.job_type == "transcribe_chunk":
+        chunk = repo.get_chunk(conn, job.chunk_id)
+        if chunk is not None and chunk.stt_status != "completed":
+            repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+    return True
+
+
+def restart_unreadable_jobs(conn: sqlite3.Connection, chunk_id: str) -> list[str]:
+    """録音が無事にあると確かめた Chunk の、録音を読めずに failed になった VAD・STT を待機に戻す。戻り値は戻したジョブの id。
+
+    INVALID_AUDIO は再試行しない失敗なので、録音を書き戻すだけでは進まない。確定の再送も、確定済みの会議にはジョブを作らない。戻さないと、
+    録音は直ったのに、利用者がジョブを再試行するまで merge が止まる。除外した STT（cancelled）は利用者の判断なので戻さない。
+    呼び出し側（Chunk の PUT）が、修復と同じトランザクションで呼び、コミット後にイベントを流す
+    """
+    rows = conn.execute(
+        """SELECT id FROM processing_jobs WHERE chunk_id = ? AND job_type IN ('vad_chunk','transcribe_chunk')
+           AND status = 'failed' AND error_class = 'INVALID_AUDIO'""", (chunk_id,)
+    ).fetchall()
+    return [r["id"] for r in rows if retry_failed_job(conn, r["id"])]
+
+
+def restart_if_repaired(conn: sqlite3.Connection, job: Job) -> bool:
+    """録音を読めずに failed と記録したばかりのジョブを、録音が既に書き戻されていれば待機に戻す。戻したら True。
+
+    missing の記録（_recover_unreadable_chunk）と failed の記録（Runner._on_failure）は別のトランザクションで、確かめ直しの間ロックを待っていた
+    再 PUT はその間に入る。その PUT は、まだ failed でないジョブを戻せない（restart_unreadable_jobs）。missing の印が消えていれば修復済み。
+    missing と記録した失敗（JobError.chunk_marked_missing）だけに使う（読めた音声の失敗に使うと、印が無いので際限なく戻す）
+    """
+    chunk = job_of_chunk(conn, job)
+    return chunk.save_status != "missing" and job.id in restart_unreadable_jobs(conn, chunk.id)
 
 
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:

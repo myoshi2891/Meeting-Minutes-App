@@ -17,6 +17,9 @@ class JobError(Exception):
     # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使い、
     # 回数切れの後に、会議のモデルの方が小さいかを比べる（pipeline.retry_on_smaller_model）
     stt_model: str | None = None
+    # ハンドラが、読めなかった Chunk を missing と記録した（_recover_unreadable_chunk が付ける）。Runner の _settle_failed が、failed を記録する前に
+    # 再 PUT の修復が入ったかを見る（pipeline.restart_if_repaired）
+    chunk_marked_missing: bool = False
 
     def __init__(self, message: str) -> None:
         super().__init__(message)

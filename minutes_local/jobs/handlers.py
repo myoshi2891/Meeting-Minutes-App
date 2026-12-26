@@ -99,6 +99,7 @@ async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk
     """
     repaired: bytes | None = None
     recheck_failure: str | None = None
+    marked_missing = False
     async with ctx.db.write() as conn:
         # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
         # 確かめずに missing にすると、失効した旧ワーカーが、修復済みで再試行中の Chunk を missing にしうる
@@ -120,10 +121,13 @@ async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk
                     recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
             if repaired is None and recheck_failure is None:
                 repo.update_chunk(conn, chunk.id, save_status="missing")
+                marked_missing = True
     if recheck_failure is not None:
         raise JobTimeoutError(recheck_failure) from error
     if repaired is None:
-        raise InvalidAudioError(str(error)) from error
+        unreadable = InvalidAudioError(str(error))
+        unreadable.chunk_marked_missing = marked_missing    # この後・failed の記録の前に修復が入ったかを、Runner が見る（_settle_failed）
+        raise unreadable from error
     return repaired
 
 
@@ -262,7 +266,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # VAD と同じく、lease の確認と修復の確かめ直しを通してから missing にする（_recover_unreadable_chunk）
         pcm = await _recover_unreadable_chunk(ctx, job, chunk, e)
     prev_pcm: bytes | None = None
-    if prev is not None:
+    # Overlap は、前の Chunk の終わりが今の Chunk の始まりと一致するときだけ付ける（クライアントはどちらも同じフレームから同じ丸めで出すので、
+    # 続いた音声なら一致する）。離れた音声をつなぐと、またいだセグメントの時刻が録音の無い区間に入り、離れた発話が 1 つの文になる
+    if prev is not None and prev.end_offset_ms == chunk.start_offset_ms:
         # 前の Chunk は Overlap に使うだけ。読めなければ Overlap なしで続ける。前の Chunk の欠損はその Chunk のジョブが扱うので、
         # ここでは missing にしない（今の Chunk を missing にすると、読める音声の STT まで止まる）
         prev_chunk = prev   # lambda に渡す（mypy は外側の絞り込みを lambda の中へ持ち込まない）
@@ -309,8 +315,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 書いた件数では判定しない。無音で segments が空だと失効していても 0 件になり、旧ワーカーが Chunk を完了にしてしまう
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return model_name
-        # この Chunk の結果を置き換える。結果のコミット後に lease 切れで回収されたジョブの再試行・再実行では、前の attempt の
-        # segments が残っている。INSERT OR IGNORE だけでは、件数や区切りが変わった新しい結果と古い行が混ざる（§14）
+        # この Chunk の結果を置き換える。撮り直し（STT の再実行など）では前の結果の segments が残っている。
+        # INSERT OR IGNORE だけでは、件数や区切りが変わった新しい結果と古い行が混ざる（§14）
         current = repo.get_chunk(conn, chunk.id)
         # STT の再実行（§12 request_rerun_stt）は Chunk を pending に戻すが、前の行は消さない。merge を通った行があれば撮り直しと同じ扱い
         replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
@@ -342,6 +348,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         if result.model_load_ms:
             repo.record_metric(conn, "stt_model_load_ms", result.model_load_ms, model_name=model_name)
         created = pipeline.on_transcribe_completed(conn, chunk)
+        # ジョブも同じトランザクションで completed にする（要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
+        # 最後の試行の lease が切れると、Sweeper がコミット済みのジョブを failed にし、利用者が再試行か除外をするまで merge が作られない
+        repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
     # 作った merge はコミットの後に流す。Runner の完了処理の ensure_merge_job は既存（一意制約）で None を返すので、
     # ここで流さないと lease されるまで pending の行がイベントに出ない
     if created is not None:

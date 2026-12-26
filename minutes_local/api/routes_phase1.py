@@ -10,6 +10,7 @@ import math
 import re
 import shutil
 import sqlite3
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Request
@@ -23,6 +24,7 @@ from ..jobs import pipeline
 from ..jobs.context import AppContext
 from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, sync_directories, write_atomic
 from .common import error_body, get_ctx, same_directory
+from .routes_jobs import job_events
 
 router = APIRouter(prefix="/v1")
 
@@ -171,6 +173,19 @@ async def _sync_stored(ctx: AppContext, relative_path: str) -> JSONResponse | No
     return None
 
 
+async def _sync_chunk_directories(ctx: AppContext, chunks: list[AudioChunk]) -> JSONResponse | None:
+    """Chunk の録音を載せているディレクトリ（source ごとに 1 つ）をすべて同期する。戻り値と失敗の扱いは _sync_stored と同じ。
+
+    書き戻しの rename の後の同期に失敗した Chunk（PUT は 500）も、ファイルは見えていて、一覧では registered: true になる。ブラウザは
+    送り直さずに確定へ進み、確定の成功を見て手元の録音を消しうるので、確定の側でも同期する
+    """
+    for relative_path in {Path(c.local_path).parent: c.local_path for c in chunks}.values():
+        failed = await _sync_stored(ctx, relative_path)
+        if failed is not None:
+            return failed
+    return None
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -282,6 +297,8 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 if current.save_status == "missing":
                     # ファイルは無事（VAD・STT が読めなかったのは一時的だった・手動で戻された）。印だけ直す
                     repo.update_chunk(conn, current.id, save_status="registered")
+            restarted = job_events(conn, pipeline.restart_unreadable_jobs(conn, current.id))
+        _publish(ctx, restarted)
         return JSONResponse(_chunk_response(current), status_code=200)   # 冪等再送（基本設計 §11）
     if meeting.status not in OPEN_STATUSES:
         # 確定後の会議には新しい Chunk を足さない（登録済み Chunk の再送・修復は上で受け付け済み）
@@ -297,6 +314,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
     )
     sample = _sync_sample(meta, duration_ms, chunk.created_at)
 
+    restarted = []
     async with ctx.db.write() as conn:
         # 読み取った後に会議が削除・確定された場合と、同じ番号の PUT が先に登録した場合に備え、書き込みロック下で確かめ直す
         latest = repo.get_meeting(conn, meeting_id)
@@ -331,7 +349,16 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
         if sample is not None:
             # 冪等再送で重複しないよう INSERT OR IGNORE（UNIQUE (meeting_id, source, sequence_no)）
             repo.insert_sync_sample(conn, meeting_id, source, sequence_no, *sample)
+        if registered is not None:
+            restarted = job_events(conn, pipeline.restart_unreadable_jobs(conn, registered.id))
+    _publish(ctx, restarted)
     return JSONResponse(_chunk_response(stored), status_code=201 if stored.id == chunk.id else 200)
+
+
+def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
+    """トランザクションの中で確定した job イベント（routes_jobs.job_events）を、コミットの後に流す。"""
+    for target, event in events:
+        ctx.events.publish(target, event)
 
 
 def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:
@@ -421,6 +448,10 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         if gone:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "missing or corrupted chunks",
                                            ", ".join(f"{c.source}/{c.sequence_no}" for c in gone)), status_code=409)
+        # 見えているだけの録音を確定しない。修復も同じロックの中で書き戻すので、確かめた後に同期されていないファイルは増えない
+        failed = await _sync_chunk_directories(ctx, stored)
+        if failed is not None:
+            return failed
         for c in chunks:
             repo.update_chunk(conn, c.id, save_status="verified")
         if current.status in OPEN_STATUSES:

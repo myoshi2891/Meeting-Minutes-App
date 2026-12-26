@@ -17,7 +17,7 @@ STATUSES = ("pending", "leased", "processing", "retrying", "completed", "failed"
 
 
 def job_view(j: Any) -> dict[str, Any]:
-    return {"jobId": j.id, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
+    return {"jobId": j.id, "creationSeq": j.creation_seq, "jobType": j.job_type, "status": j.status, "chunkId": j.chunk_id, "attempts": j.attempts,
             "errorClass": j.error_class, "lastError": j.last_error, "modelName": j.model_name,
             "durationMs": j.duration_ms, "updatedAt": j.updated_at}
 
@@ -52,17 +52,7 @@ async def list_jobs(meeting_id: str, request: Request) -> Any:
 async def retry(job_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:
-        ok = repo.retry_job(conn, job_id)
-        job = repo.get_job(conn, job_id)
-        # queued に戻すのは transcribe だけ。vad の再試行で queued にすると、VAD の結果が適用済みの Chunk
-        # （completed など）を戻してしまい、transcribe ジョブは既存なので作り直されず止まる（§14）
-        # transcribe でも completed の Chunk は戻さない。結果のコミット後に lease 切れで回収されたジョブの再試行で queued にすると、
-        # 再試行が失敗したとき on_transcribe_failed が completed を見られず failed（書き込み済みの segments が gap）にする。
-        # 再試行が成功すれば on_transcribe_completed が completed を書き直す
-        if ok and job is not None and job.chunk_id is not None and job.job_type == "transcribe_chunk":
-            chunk = repo.get_chunk(conn, job.chunk_id)
-            if chunk is not None and chunk.stt_status != "completed":
-                repo.update_chunk(conn, job.chunk_id, stt_status="queued")
+        ok = pipeline.retry_failed_job(conn, job_id)
         events = job_events(conn, [job_id])
     if not ok:
         return JSONResponse(error_body("VALIDATION", "job is not failed"), status_code=422)
