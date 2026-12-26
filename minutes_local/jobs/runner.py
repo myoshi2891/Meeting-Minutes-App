@@ -135,7 +135,14 @@ class JobRunner:
             hb.cancel()
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            await self._on_failure(job, normalize_exception(exc), int((time.monotonic() - started) * 1000))
+            err = normalize_exception(exc)
+            try:
+                await self._on_failure(job, err, int((time.monotonic() - started) * 1000))
+            except Exception:
+                # 録音を読めなかった失敗は、ハンドラが failed をコミット済み（repo.mark_job_unreadable）。下の完了の記録の失敗と同じく、ここで流す
+                if err.error_class == "INVALID_AUDIO":
+                    self._publish_job(job.id)
+                raise
             return
         hb.cancel()
         duration = int((time.monotonic() - started) * 1000)
@@ -168,10 +175,7 @@ class JobRunner:
             # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
             # 失敗は隠さず、そのまま送出する
             if job.job_type in ("transcribe_chunk", "synthesize_minutes"):
-                try:
-                    self._publish_job(job.id)
-                except Exception:  # noqa: BLE001  元の失敗を配信の失敗で置き換えない
-                    log.exception("publishing the committed job failed")
+                self._publish_job(job.id)
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
         self._publish(events)
@@ -215,12 +219,9 @@ class JobRunner:
 
         戻り値は（後続処理で作ったジョブの id, 後続処理が消した failed の行の控え）。流すのは呼び出し側がコミットの後に行う。
         再試行できる失敗の回数切れで、会議のモデルが使ったモデル（ran_with）より小さければ、failed にせずにそのモデルで続ける。
-        録音を読めなかった失敗で、録音が既に書き戻されていれば、failed にせずに待機に戻す
         """
         if err.retryable and pipeline.retry_on_smaller_model(conn, job, ran_with, now + backoff_ms(job.attempts)) is not None:
             return None, None
-        if err.chunk_marked_missing and pipeline.restart_if_repaired(conn, job):
-            return None, None      # missing と記録した後に、再 PUT が録音を書き戻していた
         # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
         # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
         failed_row = repo.get_job(conn, job.id)
@@ -320,8 +321,11 @@ class JobRunner:
             self.ctx.events.publish(meeting_id, event)
 
     def _publish_job(self, job_id: str) -> None:
-        """コミットの後に読み直して流す。STT・要約のコミット後に完了の記録が失敗した経路（_execute）だけが使う。
-        その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
-        with self.ctx.db.read() as conn:
-            events = self._job_events(conn, job_id)
-        self._publish(events)
+        """コミットの後に読み直して流す。ハンドラが結果（STT・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
+        経路（_execute）だけが使う。その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
+        try:
+            with self.ctx.db.read() as conn:
+                events = self._job_events(conn, job_id)
+            self._publish(events)
+        except Exception:  # noqa: BLE001  元の失敗（呼び出し側が送出する）を配信の失敗で置き換えない
+            log.exception("publishing the committed job failed")

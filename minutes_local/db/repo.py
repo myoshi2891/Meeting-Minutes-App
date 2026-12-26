@@ -183,7 +183,12 @@ def list_jobs(conn: sqlite3.Connection, meeting_id: str) -> list[Job]:
 
 def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], now: int,
               lease_ms: int = 300_000) -> Job | None:
-    """基本設計 §9.2。RETURNING で 1 件取得。0 件なら None。"""
+    """基本設計 §9.2。RETURNING で 1 件取得。0 件なら None。
+
+    要約は、会議が transcribing の間は取らない。その間に要約ジョブがあるのは、STT の再実行（pipeline.request_rerun_stt）の途中で再生成を
+    受け付けたとき。始めると、やり直しが残っているのに会議を completed にし、終わった行が一意制約で残って、再実行の merge の後の要約も作られない。
+    待たせておけば、merge が会議を transcribed にした後、新しい版の要約として 1 回だけ走る
+    """
     if not allowed_types:
         return None
     placeholders = ",".join("?" for _ in allowed_types)
@@ -194,6 +199,8 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
             WHERE id = (
               SELECT id FROM processing_jobs
               WHERE status IN ('pending','retrying') AND next_run_at <= ? AND job_type IN ({placeholders})
+                AND NOT (job_type = 'synthesize_minutes'
+                         AND EXISTS (SELECT 1 FROM meetings m WHERE m.id = processing_jobs.meeting_id AND m.status = 'transcribing'))
               ORDER BY priority ASC, created_at ASC LIMIT 1
             )
             RETURNING *""",
@@ -234,12 +241,16 @@ def lease_is_current(conn: sqlite3.Connection, job_id: str, owner: str, attempts
 def finish_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int, status: JobStatus, *,
                error_class: str | None = None, last_error: str | None = None,
                next_run_at: int | None = None, duration_ms: int | None = None) -> bool:
-    """lease_owner と attempts が一致する場合だけ更新する（Sweeper で回収済みの旧ワーカー報告を無視、基本設計 §9.3）。"""
+    """lease_owner と attempts が一致する場合だけ更新する（Sweeper で回収済みの旧ワーカー報告を無視、基本設計 §9.3）。
+
+    除外された（cancelled）ジョブも更新しない。読めなかった STT はハンドラが先に failed にする（mark_job_unreadable）ので、Runner の記録より前に
+    利用者が除外していることがある。failed に戻すと、後の merge がまた止まる
+    """
     cur = conn.execute(
         """UPDATE processing_jobs
            SET status = ?, error_class = ?, last_error = ?, next_run_at = COALESCE(?, next_run_at),
                duration_ms = COALESCE(?, duration_ms), lease_until = NULL, lease_owner = NULL, updated_at = ?
-           WHERE id = ? AND lease_owner = ? AND attempts = ?""",
+           WHERE id = ? AND lease_owner = ? AND attempts = ? AND status != 'cancelled'""",
         (status, error_class, last_error, next_run_at, duration_ms, now_ms(), job_id, owner, attempts),
     )
     return cur.rowcount == 1
@@ -350,6 +361,22 @@ def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attemp
     cur = conn.execute(
         "UPDATE processing_jobs SET status = 'completed', updated_at = ? WHERE id = ? AND lease_owner = ? AND attempts = ?",
         (now_ms(), job_id, owner, attempts),
+    )
+    return cur.rowcount == 1
+
+
+def mark_job_unreadable(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int, message: str) -> bool:
+    """録音を読めなかった試行を、Chunk を missing にするトランザクションの中で failed（INVALID_AUDIO）にする（lease の現行の所有者だけ）。
+
+    lease は外さない（mark_job_committed と同じ。続く Runner の finish_job がそのまま当たる）。別のトランザクションにすると、その間に入った修復の
+    再 PUT は戻すジョブを見つけられず、その間に落ちると Sweeper が lease 切れ（INTERNAL）として failed にするので、後の再 PUT でも戻らない
+    （pipeline.restart_unreadable_jobs は INVALID_AUDIO だけを戻す）。一緒に記録すれば、録音が欠けている間は必ず戻せるジョブがある。
+    記録した後に再 PUT が待機に戻したジョブは、試行回数が変わっているので、Runner の finish_job は当たらない
+    """
+    cur = conn.execute(
+        """UPDATE processing_jobs SET status = 'failed', error_class = 'INVALID_AUDIO', last_error = ?, updated_at = ?
+           WHERE id = ? AND lease_owner = ? AND attempts = ?""",
+        (message[:2000], now_ms(), job_id, owner, attempts),
     )
     return cur.rowcount == 1
 

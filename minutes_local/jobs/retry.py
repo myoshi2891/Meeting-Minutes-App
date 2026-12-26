@@ -17,9 +17,6 @@ class JobError(Exception):
     # 推論に使った STT モデル（handle_transcribe が付ける）。Runner の _on_failure が、OOM で落とす前のモデルとして使い、
     # 回数切れの後に、会議のモデルの方が小さいかを比べる（pipeline.retry_on_smaller_model）
     stt_model: str | None = None
-    # ハンドラが、読めなかった Chunk を missing と記録した（_recover_unreadable_chunk が付ける）。Runner の _settle_failed が、failed を記録する前に
-    # 再 PUT の修復が入ったかを見る（pipeline.restart_if_repaired）
-    chunk_marked_missing: bool = False
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -84,14 +81,19 @@ def backoff_ms(attempts: int, rng: random.Random | None = None) -> int:
     return int(base + (r.random() * 2 - 1) * 0.2 * base)
 
 
+# メモリ不足・確保の失敗を名指しする文言（小文字）。CTranslate2 は、CUDA の失敗に説明文（out of memory）を、cuBLAS の失敗に状態の名前
+# （CUBLAS_STATUS_ALLOC_FAILED）を付け、CPU の確保の失敗は std::bad_alloc を投げる（2026-12-26 に src/cuda/utils.h・utils.cc・src/cpu/allocator.cc で確認）
+_OOM_MARKERS = ("out of memory", "out_of_memory", "alloc_failed", "allocation_failed", "bad_alloc")
+
+
 def is_oom_message(message: str) -> bool:
     """メモリ不足を示す例外メッセージか（§3）。Provider と normalize_exception が同じ規則で判定する。
 
-    「cuda」という語だけでは OOM にしない。CUDA 非対応のビルド・ドライバ未導入は、モデルを 1 段落としても直らない
-    （OOM にすると tiny まで落とし続けたうえで失敗する）。
+    「cuda error」「cublas」という語だけでは OOM にしない。CUDA 非対応のビルド・ドライバや cuBLAS のライブラリが無い・GPU の異常は、
+    モデルを 1 段落としても直らない（OOM にすると、会議のモデルを tiny まで落とし続けたうえで失敗する）。
     """
     lowered = message.lower()
-    return "out of memory" in lowered or "cuda error" in lowered or "cublas" in lowered
+    return any(marker in lowered for marker in _OOM_MARKERS)
 
 
 def normalize_exception(exc: BaseException) -> JobError:

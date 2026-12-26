@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..jobs.retry import ModelMissingError, OOMError, is_oom_message
+from ..storage.model_lock import model_files_lock
 from .provider import STTProvider, STTRequest, STTResult, STTSegment
 
 
@@ -24,22 +25,25 @@ class FasterWhisperProvider(STTProvider):
         self._models.clear()
         gc.collect()
         model_dir = Path(req.models_dir) / "whisper" / req.model_name
-        if not (model_dir / "model.bin").exists():
-            raise ModelMissingError(f"whisper model not installed: {req.model_name}")
-        try:
-            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-        except ImportError as e:
-            raise ModelMissingError(f"faster-whisper not installed: {e}") from e
-        started = time.monotonic()
-        try:
-            # device は選定（hw/tiers.py）が決めた値をそのまま使う。compute_type から推測しない
-            model = WhisperModel(str(model_dir), device=req.device, compute_type=req.compute_type)
-        except Exception as e:  # noqa: BLE001 - OOM とその他を分類する
-            if is_oom_message(str(e)):
-                raise OOMError(str(e)) from e
-            raise
+        # 確かめてから読み終わるまで、モデルの取り直しの置き換え（models_dir.publish_whisper_model）を待たせる
+        with model_files_lock(Path(req.models_dir), req.model_name, exclusive=False):
+            if not (model_dir / "model.bin").exists():
+                raise ModelMissingError(f"whisper model not installed: {req.model_name}")
+            try:
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+            except ImportError as e:
+                raise ModelMissingError(f"faster-whisper not installed: {e}") from e
+            started = time.monotonic()
+            try:
+                # device は選定（hw/tiers.py）が決めた値をそのまま使う。compute_type から推測しない
+                model = WhisperModel(str(model_dir), device=req.device, compute_type=req.compute_type)
+            except Exception as e:  # noqa: BLE001 - OOM とその他を分類する
+                if is_oom_message(str(e)):
+                    raise OOMError(str(e)) from e
+                raise
+            load_ms = int((time.monotonic() - started) * 1000)
         self._models[key] = model
-        return model, int((time.monotonic() - started) * 1000)
+        return model, load_ms
 
     def transcribe(self, req: STTRequest) -> STTResult:
         model, load_ms = self._load(req)

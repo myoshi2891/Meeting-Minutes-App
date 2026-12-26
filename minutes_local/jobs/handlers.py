@@ -104,11 +104,11 @@ async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk
     """ジョブ（VAD・STT）が Chunk の音声を読めなかった後の扱い。修復済みならその PCM を返し、そうでなければ例外を投げる。
 
     読めなければ（lease が現行なら）missing にして InvalidAudioError、確かめ直しを打ち切ったら missing にせず JobTimeoutError。
-    lease が失効していれば何も書かずに InvalidAudioError（失敗の記録は Runner が行い、旧ワーカーの報告は finish_job の fencing が無視する）
+    missing と一緒にジョブも failed にする（repo.mark_job_unreadable）。Runner は、投げた例外から残りの記録（所要時間・計測値）を行う。
+    lease が失効していれば何も書かずに InvalidAudioError（旧ワーカーの報告は finish_job の fencing が無視する）
     """
     repaired: bytes | None = None
     recheck_failure: str | None = None
-    marked_missing = False
     async with ctx.db.write() as conn:
         # 成功時と同じく、失効した旧ワーカーは Chunk を書かない（基本設計 §9.3）。例外はそのまま投げる。
         # 確かめずに missing にすると、失効した旧ワーカーが、修復済みで再試行中の Chunk を missing にしうる
@@ -130,13 +130,14 @@ async def _recover_unreadable_chunk(ctx: AppContext, job: Job, chunk: AudioChunk
                     recheck_failure = str(te) or f"stored audio recheck exceeded {VAD_RECHECK_TIMEOUT_S:.0f}s"
             if repaired is None and recheck_failure is None:
                 repo.update_chunk(conn, chunk.id, save_status="missing")
-                marked_missing = True
+                repo.mark_job_unreadable(conn, job.id, job.lease_owner or "", job.attempts, str(error))
+                if job.job_type == "transcribe_chunk":
+                    # この後に落ちると Runner の後続処理（on_job_failed）は走らない。Chunk が queued のままだと、除外しても merge が作られない
+                    pipeline.on_transcribe_failed(conn, chunk)
     if recheck_failure is not None:
         raise JobTimeoutError(recheck_failure) from error
     if repaired is None:
-        unreadable = InvalidAudioError(str(error))
-        unreadable.chunk_marked_missing = marked_missing    # この後・failed の記録の前に修復が入ったかを、Runner が見る（_settle_failed）
-        raise unreadable from error
+        raise InvalidAudioError(str(error)) from error
     return repaired
 
 

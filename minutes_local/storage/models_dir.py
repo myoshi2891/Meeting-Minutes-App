@@ -15,6 +15,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from .files import sync_directories
+from .model_lock import model_files_lock
 
 log = logging.getLogger(__name__)
 
@@ -176,20 +177,22 @@ def publish_whisper_model(models_dir: Path, name: str, root: Path) -> None:
     ファイルを 1 つずつ置き換えると、途中で失敗した取り直しで新しい設定と古い重みが混ざり、model.bin があるので配置済みに見える。
     中身のあるディレクトリは rename で上書きできないので、前のモデルを退けてから置く。失敗したら前のモデルを戻して例外を上げ直す
     （戻す前に落ちたときは settle_whisper_downloads が戻す）。root は同期するディレクトリの上端（download_file と同じ）。
+    同じモデルを読み込んでいる間は待ち、置き換えの間は読み込みを待たせる（model_files_lock）。
     """
     final, staging, previous = whisper_model_dir(models_dir, name), _whisper_staging_dir(models_dir, name), _whisper_previous_dir(models_dir, name)
-    replaced = os.path.lexists(final)
-    if replaced:
-        final.rename(previous)
-    try:
-        staging.rename(final)
-        sync_directories(final.parent, root)
-    except BaseException:
-        if os.path.lexists(final):
-            final.rename(staging)
+    with model_files_lock(models_dir, name, exclusive=True):
+        replaced = os.path.lexists(final)
         if replaced:
-            previous.rename(final)
-        raise
+            final.rename(previous)
+        try:
+            staging.rename(final)
+            sync_directories(final.parent, root)
+        except BaseException:
+            if os.path.lexists(final):
+                final.rename(staging)
+            if replaced:
+                previous.rename(final)
+            raise
     try:
         _discard(previous)
     except OSError:

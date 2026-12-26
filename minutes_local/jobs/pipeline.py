@@ -161,6 +161,7 @@ def restart_unreadable_jobs(conn: sqlite3.Connection, chunk_id: str) -> list[str
 
     INVALID_AUDIO は再試行しない失敗なので、録音を書き戻すだけでは進まない。確定の再送も、確定済みの会議にはジョブを作らない。戻さないと、
     録音は直ったのに、利用者がジョブを再試行するまで merge が止まる。除外した STT（cancelled）は利用者の判断なので戻さない。
+    ジョブの failed は Chunk の missing と同じトランザクションで記録してある（repo.mark_job_unreadable）ので、直後の再 PUT でも、試行が落ちた後でも見つかる。
     呼び出し側（Chunk の PUT）が、修復と同じトランザクションで呼び、コミット後にイベントを流す
     """
     rows = conn.execute(
@@ -168,17 +169,6 @@ def restart_unreadable_jobs(conn: sqlite3.Connection, chunk_id: str) -> list[str
            AND status = 'failed' AND error_class = 'INVALID_AUDIO'""", (chunk_id,)
     ).fetchall()
     return [r["id"] for r in rows if retry_failed_job(conn, r["id"])]
-
-
-def restart_if_repaired(conn: sqlite3.Connection, job: Job) -> bool:
-    """録音を読めずに failed と記録したばかりのジョブを、録音が既に書き戻されていれば待機に戻す。戻したら True。
-
-    missing の記録（_recover_unreadable_chunk）と failed の記録（Runner._on_failure）は別のトランザクションで、確かめ直しの間ロックを待っていた
-    再 PUT はその間に入る。その PUT は、まだ failed でないジョブを戻せない（restart_unreadable_jobs）。missing の印が消えていれば修復済み。
-    missing と記録した失敗（JobError.chunk_marked_missing）だけに使う（読めた音声の失敗に使うと、印が無いので際限なく戻す）
-    """
-    chunk = job_of_chunk(conn, job)
-    return chunk.save_status != "missing" and job.id in restart_unreadable_jobs(conn, chunk.id)
 
 
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
