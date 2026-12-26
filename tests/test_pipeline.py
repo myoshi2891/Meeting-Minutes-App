@@ -285,3 +285,27 @@ async def test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_find
     assert after["transcriptVersion"] == 1 and after["segments"] == [] and after["gaps"] == []
     assert remaining == []
 
+
+async def test_summary_regeneration_waits_for_an_unfinished_rerun(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """STT の再実行の途中で受け付けた要約の再生成は、再実行の merge が終わるまで始めない。始めると、やり直しが残っているのに会議が completed になり、
+    先に終わった要約の行が一意制約で残って、新しい版の要約も作られない（§8 lease_job）。"""
+    # Arrange: 再実行を受け付けたが、VAD はまだ走れない
+    await _merged_two_chunk_meeting(client, runner)
+    assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = ?", (now_ms() + 3_600_000,))
+    # Act 1
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    await runner.run_until_idle()
+    # Assert 1: 再実行中のまま。前の版の transcript と要約は読める
+    assert (await client.get("/v1/meetings/m-1")).json()["status"] == "transcribing"
+    assert (await client.get("/v1/meetings/m-1/transcript")).json()["transcriptVersion"] == 1
+    assert (await client.get("/v1/meetings/m-1/summary")).json()["version"] == 1
+    # Act 2: やり直しを最後まで走らせる
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    await runner.run_until_idle()
+    # Assert 2: 要約は、新しい版の transcript から 1 回だけ作る
+    latest = (await client.get("/v1/meetings/m-1/summary")).json()
+    assert (await client.get("/v1/meetings/m-1")).json()["status"] == "completed"
+    assert latest["version"] == 2 and latest["summary"]["transcriptVersion"] == 2

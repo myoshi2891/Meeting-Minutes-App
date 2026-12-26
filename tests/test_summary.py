@@ -281,6 +281,31 @@ def test_english_deadline_does_not_cross_sentence_end(deadline: str, quote: str,
 
 
 @pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 日が違えば、時刻・時間帯が同じでも通さない
+    ("今日午後5時", "鈴木さんが昨日午後5時に提出", False),
+    ("昨日17時", "鈴木さんが今日17時に提出", False),
+    ("本日17:00", "鈴木さんが昨日の17:00に提出", False),
+    ("今日 5pm", "鈴木さんが昨日 5pmに提出", False),
+    ("今日午後", "鈴木さんが昨日午後に提出", False),
+    ("昨日午後5時", "鈴木さんが一昨日午後5時に提出", False),
+    ("今日午後5時", "今日確認し、明日午後5時に提出", False),
+    ("今日午後5時", "鈴木さんが午後5時に提出", False),
+    # 日と時刻がそろえば通す（「の」・「本日」と「今日」の違いは問わない）
+    ("今日午後5時", "鈴木さんが今日の午後5時に提出", True),
+    ("今日17時", "鈴木さんが本日17時に提出", True),
+    ("昨日 5pm", "鈴木さんが昨日 5pmに提出", True),
+    ("一昨日午後5時", "鈴木さんが一昨日の午後5時に提出", True),
+    ("今日中", "鈴木さんが今日中に提出", True),
+    # 区切りを落としてつながった語の中の「今日」「本日」は数えず、曜日を切り落とさない
+    ("日曜", "基本、日曜に提出", True),
+    ("今日", "今、日程を調整中", False),
+])
+def test_japanese_today_and_yesterday_are_part_of_the_time_expression(deadline: str, quote: str, supported: bool) -> None:
+    """「今日」「昨日」も「明日」と同じく、後ろの時刻と 1 つの表現として比べる。時刻だけで比べると、別の日の同じ時刻が裏付けてしまう（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
     # 日が違えば、時刻が同じでも通さない（12 時間制・24 時間制）
     ("today 5pm", "Suzuki will submit it yesterday at 5pm", False),
     ("today at 5pm", "Suzuki will submit it by 5pm", False),

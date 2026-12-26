@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+import threading
 import types
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import HANDLERS
 from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
-                                      is_oom_message)
+                                      is_oom_message, normalize_exception)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
 from minutes_local.jobs.selection import may_overlap, refresh_llm, refresh_stt, select_models
 from minutes_local.jobs.sweeper import sweep_once
@@ -393,6 +394,29 @@ def test_provider_classifies_load_errors(whisper_dir: Path) -> None:
     _StubWhisperModel.fail = None
     with pytest.raises(ModelMissingError):
         p._load(_req(whisper_dir, "small"))                           # model.bin がない
+
+
+@pytest.mark.parametrize(("message", "oom"), [
+    ("CUDA failed with error out of memory", True),
+    ("cuBLAS failed with status CUBLAS_STATUS_ALLOC_FAILED", True),
+    ("CUDA_ERROR_OUT_OF_MEMORY", True),
+    ("std::bad_alloc", True),                                                       # CPU の確保の失敗（CTranslate2 の CPU の allocator）
+    # ライブラリが無い・GPU の異常などは、モデルを小さくしても直らない
+    ("Library libcublas.so.12 is not found or cannot be loaded", False),
+    ("cuBLAS failed with status CUBLAS_STATUS_NOT_INITIALIZED", False),
+    ("cuBLAS failed with status CUBLAS_STATUS_EXECUTION_FAILED", False),
+    ("CUDA error: device-side assert triggered", False),
+])
+async def test_only_memory_errors_lower_the_model(whisper_dir: Path, message: str, oom: bool) -> None:
+    """メモリ不足とみなすのは、メモリ不足・確保の失敗を名指しする文言だけ。cuBLAS のほかの失敗まで含めると、会議のモデルを tiny まで落として失敗する。"""
+    # Arrange
+    _StubWhisperModel.fail = RuntimeError(message)
+    # Act
+    with pytest.raises(Exception) as raised:
+        FasterWhisperProvider()._load(_req(whisper_dir, "large-v3"))
+    # Assert: Provider と Runner（normalize_exception）が同じ規則で判定する
+    assert isinstance(raised.value, OOMError) is oom
+    assert (normalize_exception(RuntimeError(message)).error_class == "OOM") is oom
 
 
 # ---- プロセスプール（実プロセス。基本設計 §5.1「プールの再生成が必要」） ----
@@ -1164,3 +1188,68 @@ def test_interrupted_publication_is_settled(tmp_path: Path, published: bool) -> 
     # Assert
     assert (final / "model.bin").read_bytes() == (b"new" if published else b"old")
     assert [p.name for p in final.parent.iterdir()] == ["tiny"]
+
+
+def _staged_replacement(models: Path) -> None:
+    """配置済みの tiny（全ファイルが old）と、取得を終えた新しい tiny（全ファイルが new）を作る。"""
+    final = models_dir.whisper_model_dir(models, "tiny")
+    final.mkdir(parents=True)
+    staging = models_dir.prepare_whisper_download(models, "tiny")
+    staging.mkdir()
+    for fname in models_dir.whisper_files("tiny"):
+        (final / fname).write_bytes(b"old")
+        (staging / fname).write_bytes(b"new")
+
+
+def test_model_is_not_replaced_while_it_is_being_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """読み込みの途中では置き換えない。置き換えると、設定は前のモデル・重みは新しいモデル（か、ファイルが無い）で読み込みが続く。"""
+    # Arrange: 読み込みは、設定を読んだ後に置き換えが始まり、それから重みを読む
+    _staged_replacement(tmp_path)
+    publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
+    read: list[bytes] = []
+
+    def slow_model(path: str, **_: object) -> object:
+        read.append((Path(path) / "config.json").read_bytes())
+        publisher.start()
+        publisher.join(timeout=0.5)      # 置き換えが読み込みを待たなければ、ここで終わる
+        read.append((Path(path) / "model.bin").read_bytes())
+        return object()
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=slow_model))
+    # Act
+    FasterWhisperProvider()._load(_req(tmp_path, "tiny"))
+    publisher.join(timeout=5)
+    # Assert: 読み込みは前のモデルでそろい、置き換えはその後に終わる
+    assert read == [b"old", b"old"]
+    assert set(_contents(models_dir.whisper_model_dir(tmp_path, "tiny")).values()) == {b"new"}
+
+
+def test_model_load_started_during_the_replacement_waits_for_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """置き換えの途中に始まった読み込みは、終わるまで待つ。待たないと、モデルが無い・取り消されうるモデルを読む。ほかのモデルは待たせない。"""
+    # Arrange: 置き換えは、新しいモデルを置いた後の同期で止まっている
+    _staged_replacement(tmp_path)
+    other = models_dir.whisper_model_dir(tmp_path, "base")
+    other.mkdir()
+    (other / "model.bin").write_bytes(b"other")
+    placed, resume = threading.Event(), threading.Event()
+
+    def stalled_sync(*_args: object) -> None:
+        placed.set()
+        assert resume.wait(5)
+    monkeypatch.setattr(models_dir, "sync_directories", stalled_sync)
+    loaded: list[bytes] = []
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(
+        WhisperModel=lambda path, **_: loaded.append((Path(path) / "model.bin").read_bytes())))
+    publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
+    loader = threading.Thread(target=lambda: FasterWhisperProvider()._load(_req(tmp_path, "tiny")), daemon=True)
+    # Act
+    publisher.start()
+    assert placed.wait(5)
+    loader.start()
+    FasterWhisperProvider()._load(_req(tmp_path, "base"))
+    loader.join(timeout=0.3)
+    during = list(loaded)
+    resume.set()
+    publisher.join(timeout=5)
+    loader.join(timeout=5)
+    # Assert
+    assert during == [b"other"] and loaded == [b"other", b"new"]
