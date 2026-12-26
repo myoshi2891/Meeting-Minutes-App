@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 483 個。うち Phase 2 から引き継ぐ 12 ファイルに 342 個、本書で足す 6 ファイルに 141 個。pytest が展開して集めるのは 836 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-26、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 500 個。うち Phase 2 から引き継ぐ 12 ファイルに 357 個、本書で足す 6 ファイルに 143 個。pytest が展開して集めるのは 882 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-26、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -239,6 +239,9 @@ CREATE TABLE processing_jobs_new (
   input_transcript_version INTEGER  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
 );
 INSERT INTO processing_jobs_new SELECT * FROM processing_jobs;
+-- 使い終えた番号の最大（sqlite_sequence）も引き継ぐ。行を写すだけだと残っている行の最大に戻り、消した行の番号を使い回す
+DELETE FROM sqlite_sequence WHERE name = 'processing_jobs_new';
+INSERT INTO sqlite_sequence (name, seq) SELECT 'processing_jobs_new', seq FROM sqlite_sequence WHERE name = 'processing_jobs';
 DROP TABLE processing_jobs;
 ALTER TABLE processing_jobs_new RENAME TO processing_jobs;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_transcribe_job
@@ -401,7 +404,7 @@ def apply_phase3(db: Database, data_dir: Path) -> int:
     return applied
 ```
 
-010 で `foreign_keys = ON` のまま `DROP TABLE processing_jobs` を実行できるのは、`processing_jobs` が親テーブルではないためである。`INSERT ... SELECT *` は列順が Phase 2 §7 の DDL と同一であることに依存する（§3 の断定しない事項。§23.1 で検証）。
+010 で `foreign_keys = ON` のまま `DROP TABLE processing_jobs` を実行できるのは、`processing_jobs` が親テーブルではないためである。`INSERT ... SELECT *` は列順が Phase 2 §7 の DDL と同一であることに依存する（§3 の断定しない事項。§23.1 で検証）。`creation_seq` の使い終えた番号の最大（`sqlite_sequence`）は、行と一緒には写らない。番号の大きいジョブが消えていると、写した行の最大から振り直して前のジョブの番号を使い回し、画面が作り直したジョブを古い行とみなして捨てる（Phase 2 §21.4）ので、`DROP` の前に引き継ぐ（§23.2 `test_apply_phase3_does_not_reuse_job_sequence_numbers`）。
 
 ---
 
@@ -1065,7 +1068,7 @@ def count_running_stt(conn: sqlite3.Connection, ctx: AppContext) -> int:
 
 # 8. ジョブ生成規則 `jobs/pipeline.py`（変更）
 
-依存関係を `transcribe 完了 → diarize（任意）→ merge → summary` に変える。`ensure_merge_job` は `diarize` フラグを必須引数に取り、話者分離が有効なら `diarize_meeting` を先に生成する。
+依存関係を `transcribe 完了 → diarize（任意）→ merge → summary` に変える。`ensure_merge_job` は `diarize` フラグを必須引数に取り、話者分離が有効なら `diarize_meeting` を先に生成する。`on_job_failed` も `diarize` を受け取る（使うのは、結果をコミットした後に `failed` になった VAD の後だけ。Phase 2 §14）。Phase 2 の Sweeper は話者分離が有効かを知らないので、`serve` が `ctx.diarization_active` を添えた後続処理を `sweep_once` / `run_forever` の `on_failed` に渡す（§22）。渡さないと、分離を飛ばして merge を作る。
 
 ```mermaid
 flowchart LR
@@ -1194,19 +1197,22 @@ def on_transcribe_failed(conn: sqlite3.Connection, chunk: AudioChunk) -> None:
     repo_phase3.save_language_ratio(conn, chunk.meeting_id, repo_phase3.language_ratio(conn, chunk.meeting_id))
 
 
-def on_job_failed(conn: sqlite3.Connection, job: Job) -> str | None:
+def on_job_failed(conn: sqlite3.Connection, job: Job, diarize: bool = False) -> str | None:
     """ジョブが failed で確定した後の後続処理。Runner（ハンドラの失敗）と Sweeper（lease 切れで回数切れ）が同じ規則を使う。
 
-    戻り値は後続処理で作ったジョブの id（diarize_meeting の失敗で作った merge と、入れ替え待ちの撮り直しを公開する merge。
-    作らなければ None）。Runner と Sweeper がコミット後に流す（完了時の後続ジョブと同じ。流さないと lease されるまで pending の行がイベントに出ない）。
+    戻り値は後続処理で作ったジョブの id（diarize_meeting の失敗で作った merge、入れ替え待ちの撮り直しを公開する merge、結果をコミットした後に
+    failed になった VAD の後の分離か merge。作らなければ None）。Runner と Sweeper がコミット後に流す（完了時の後続ジョブと同じ。流さないと
+    lease されるまで pending の行がイベントに出ない）。
+    diarize は話者分離が有効か（ctx.diarization_active）。Runner と、serve が Sweeper に渡す後続処理（§22）が渡す。使うのは VAD の失敗だけ
     """
     if job.job_type == "transcribe_chunk":
         on_transcribe_failed(conn, job_of_chunk(conn, job))
     elif job.job_type == "synthesize_minutes":
         on_summary_failed(conn, job.meeting_id)
     elif job.job_type == "vad_chunk":
-        # Chunk も会議も変えず、失敗したジョブの再試行を待つ（Phase 2 §12・§14 の表）
-        return None
+        # Chunk も会議も変えず、失敗したジョブの再試行を待つ（Phase 2 §12・§14 の表）。Chunk が pending のままなら何も作らない。
+        # 結果をコミットした後に最後の試行の lease が切れたときは、最後の Chunk なら後に続ける完了が無いので、ここで分離か merge へ進む
+        return ensure_merge_job(conn, job.meeting_id, diarize)
     elif job.job_type == "merge_transcript":
         return rerun_merge_for_staged(conn, job)
     elif job.job_type == "diarize_meeting":
@@ -1430,7 +1436,7 @@ def job_of_chunk(conn: sqlite3.Connection, job: Job) -> AudioChunk:
 
 # 9. Runner `jobs/runner.py`（変更）
 
-変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後フックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。重ねない要約の前に待機中の STT のワーカーのモデルを手放すのも Phase 2 と同じ（`_release_idle_stt_models`）で、走っているかの判定にはライブ STT と `ctx.stt_in_flight` も数える。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
+変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後と失敗後のフックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。重ねない要約の前に待機中の STT のワーカーのモデルを手放すのも Phase 2 と同じ（`_release_idle_stt_models`）で、走っているかの判定にはライブ STT と `ctx.stt_in_flight` も数える。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
 
 ```python
 # minutes_local/jobs/runner.py
@@ -1702,8 +1708,7 @@ class JobRunner:
         # 完了時と同じく、どちらもコミットの後に流す
         self._publish(events)
 
-    @staticmethod
-    def _settle_failed(conn, job: Job, err: JobError, ran_with: str | None, now: int) -> tuple[str | None, Job | None]:  # type: ignore[no-untyped-def]
+    def _settle_failed(self, conn, job: Job, err: JobError, ran_with: str | None, now: int) -> tuple[str | None, Job | None]:  # type: ignore[no-untyped-def]
         """failed と記録したジョブの後続処理。_on_failure の書き込みトランザクションの中で、モデルを落とした後（_downgrade_stt）に呼ぶ。
 
         戻り値は（後続処理で作ったジョブの id, 後続処理が消した failed の行の控え）。流すのは呼び出し側がコミットの後に行う。
@@ -1717,7 +1722,7 @@ class JobRunner:
         # merge の失敗では、後続処理が failed の行を消して作り直すことがある（rerun_merge_for_staged）。消す前に控え、
         # 消えていれば控えを流す。消した後は行を引けず、失敗のイベントが流れない（完了時と同じ）
         failed_row = repo.get_job(conn, job.id)
-        followup = pipeline.on_job_failed(conn, job)
+        followup = pipeline.on_job_failed(conn, job, self.ctx.diarization_active)
         return followup, failed_row if repo.get_job(conn, job.id) is None else None
 
     @staticmethod
@@ -2361,7 +2366,7 @@ from dataclasses import dataclass
 
 from ..config import Thresholds
 from ..db import repo, repo_phase3
-from ..db.models import Segment
+from ..db.models import AudioChunk, Segment
 from .dedupe import Candidate, decide_pair
 from .echo import detect_echo
 from .normalize import normalize, normalize_words, segment_refs
@@ -2375,19 +2380,32 @@ class MergeReport:
     echo: int
 
 
-def _candidates(segments: list[Segment], sequence: Mapping[str, int]) -> list[Candidate]:
+def _candidates(segments: list[Segment], chunks: Mapping[str, AudioChunk]) -> list[Candidate]:
     return [
         Candidate(s.id, s.chunk_id, s.start_ms, s.end_ms, s.normalized_text or normalize(s.text), normalize_words(s.text), s.confidence or 0.0,
-                  sequence.get(s.chunk_id, 0))
+                  chunks[s.chunk_id].sequence_no if s.chunk_id in chunks else 0)
         for s in segments
     ]
 
 
-def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[str, int] | None = None) -> dict[str, str]:
+def _near_shared_boundary(a: Candidate, b: Candidate, chunks: Mapping[str, AudioChunk], window_ms: int) -> bool:
+    """2 つの行が、続いた Chunk の境界の前後 window_ms に両方とも掛かるか（基本設計 §11.3）。
+
+    同じ音声が 2 度文字起こしされるのは、Overlap を付けた境界だけ。付けるのは、連番が隣り合い、前の Chunk の終わりが次の Chunk の始まりと
+    一致するとき（jobs/handlers.py handle_transcribe）。それ以外の行は、時刻と文面が重なっても別の発話
+    """
+    first, second = sorted((chunks[a.chunk_id], chunks[b.chunk_id]), key=lambda c: c.sequence_no)
+    if second.sequence_no - first.sequence_no != 1 or first.end_offset_ms != second.start_offset_ms:
+        return False
+    boundary = second.start_offset_ms
+    return all(s.start_ms <= boundary + window_ms and s.end_ms >= boundary - window_ms for s in (a, b))
+
+
+def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str, AudioChunk] | None = None) -> dict[str, str]:
     """1 source 分。戻り値は segment_id → merge_reason（'kept' または 'dup_of:<id>'）。
-    sequence は chunk_id → 連番。重複とみなすのは連番が隣り合う Chunk の間だけにするのと、確信度が同点のとき先行 Chunk を残すのに使う
+    chunks は chunk_id → Chunk。重複とみなすのを続いた Chunk の境界の近くだけにするのと、確信度が同点のとき先行 Chunk を残すのに使う
     （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
-    cands = sorted(_candidates(segments, sequence or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
+    cands = sorted(_candidates(segments, chunks or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
@@ -2396,8 +2414,7 @@ def resolve_source(segments: list[Segment], th: Thresholds, sequence: Mapping[st
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            # Overlap は直前の Chunk からしか付けないので、離れた Chunk の行は、時刻と文面が重なっても別の発話
-            if reason[b.id] != "kept" or abs(a.sequence_no - b.sequence_no) > 1:
+            if reason[b.id] != "kept" or (chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms)):
                 continue
             d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
                             containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
@@ -2418,7 +2435,7 @@ def run_merge(conn: sqlite3.Connection, meeting_id: str, th: Thresholds) -> Merg
     # 消した行を引用している要約は書き換えない（Phase 2 基本設計 §12.7。クライアントが生成時の引用として出す）
     repo.promote_replacements(conn, meeting_id)
     all_segments = repo.list_segments(conn, meeting_id)
-    sequence = {c.id: c.sequence_no for c in repo.list_chunks(conn, meeting_id)}
+    chunks = {c.id: c for c in repo.list_chunks(conn, meeting_id)}
     for s in all_segments:
         if s.normalized_text is None:
             s.normalized_text = normalize(s.text)
@@ -2427,7 +2444,7 @@ def run_merge(conn: sqlite3.Connection, meeting_id: str, th: Thresholds) -> Merg
     reasons: dict[str, str] = {}
     for source in ("mic", "system"):
         segs = [s for s in all_segments if s.source == source]
-        r = resolve_source(segs, th, sequence)
+        r = resolve_source(segs, th, chunks)
         reasons.update(r)
         kept_by_source[source] = [s for s in segs if r[s.id] == "kept"]
     echo = detect_echo(kept_by_source["mic"], kept_by_source["system"], overlap_ratio=th.echo_time_overlap_ratio, text_similarity=th.echo_text_similarity)
@@ -3636,6 +3653,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..auth.users import LOCAL_USER_ID, find_user_by_token
 from ..db import repo_phase3
+from ..db.connection import is_storage_full
 from ..jobs.context import AppContext
 from .common import error_body
 
@@ -3680,7 +3698,11 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
                 return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         try:
             response = await call_next(request)
-        except Exception:
+        except Exception as e:
+            if is_storage_full(e):
+                # DB の書き込みのディスク満杯。ファイルの書き込み（ENOSPC。各ルート）と同じく 507 にする（Phase 1 §12。500 だと満杯と分からない）
+                log.error("database is full: %s %r", request.method, path)
+                return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             # ブラウザ側は応答本文を ApiErrorBody として読む（Phase 1 §12）。スタックトレースや既定の HTML を返さない。
             # 原因はサーバーのログにだけ残す。書くのはメソッドとパスまで（クエリ・ヘッダは書かない。パスは %r で改行を無害にする）
             log.exception("unhandled error: %s %r", request.method, path)
@@ -4491,7 +4513,9 @@ async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
     async with ctx.db.write() as conn:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion)
+        # 反映した要約の版は、null なら消し、省略なら前の値のままにする
+        n = repo.put_notes(conn, meeting_id, json.dumps(req.blocknoteJson, ensure_ascii=False), int(if_match), req.lastAppliedSummaryVersion,
+                           keep_summary_version="lastAppliedSummaryVersion" not in req.model_fields_set)
     if n is None:
         return JSONResponse(error_body("CONFLICT_HASH_MISMATCH", "revision mismatch"), status_code=409)
     return {"meetingId": meeting_id, "blocknoteJson": json.loads(n.blocknote_json), "revision": n.revision,
@@ -4990,6 +5014,12 @@ def _publish_created_job(ctx: AppContext, job_id: str) -> None:
 
 # ---- vad ----
 
+def _sampled_for_stt(chunk: AudioChunk, ratio: float) -> bool:
+    """無音と判定した Chunk を、判定の誤りを測るために STT に回すか（設定 vad_sampling_ratio。基本設計 §13.2）。0 なら回さず、1 ならすべて回す。
+    乱数ではなく Chunk の ID で決める（VAD をやり直しても同じ結果になる）。"""
+    return int(sha256_hex(chunk.id.encode())[:8], 16) < ratio * 2**32
+
+
 async def handle_vad(ctx: AppContext, job: Job) -> str | None:
     with ctx.db.read() as conn:
         chunk = pipeline.job_of_chunk(conn, job)
@@ -5002,7 +5032,8 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
             # lease が失効していれば書かない（Phase 2 基本設計 §9.3）。検査と書き込みは同じトランザクションで行う
             if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
                 return None
-            _, created = pipeline.on_vad_completed(conn, chunk, chunk.has_voice, _stt_model_for(ctx, job.meeting_id, conn),
+            to_stt = chunk.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
+            _, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn),
                                                    ctx.diarization_active)
         if created is not None:
             _publish_created_job(ctx, created)
@@ -5018,8 +5049,10 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         # 失効した旧ワーカーが書くと、failed の vad ジョブを残したまま Chunk が進む（Phase 2 §12 handle_vad）
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
             return None
-        # 既に適用済み（再試行で queued / completed の Chunk に来た）なら、VAD の値も書き換えない
-        applied, created = pipeline.on_vad_completed(conn, chunk, result.has_voice, _stt_model_for(ctx, job.meeting_id, conn),
+        # 既に適用済み（再試行で queued / completed の Chunk に来た）なら、VAD の値も書き換えない。
+        # サンプリングで STT に回す無音の Chunk も、has_voice には VAD の判定（無音）を残す
+        to_stt = result.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
+        applied, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn),
                                                      ctx.diarization_active)
         if applied:
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio, vad_source="server_silero")
@@ -5196,6 +5229,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
                 return None
             created = pipeline.on_transcribe_completed(conn, chunk, ctx.diarization_active)
             repo.record_metric(conn, "stt_reused_live", 1, meeting_id=chunk.meeting_id)
+            if not chunk.has_voice:
+                repo.record_metric(conn, "vad_false_negative", 1, meeting_id=chunk.meeting_id)     # 下の撮り直しの経路と同じ
             repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)    # 下の撮り直しの経路と同じ
         if created is not None:
             _publish_created_job(ctx, created)
@@ -5249,6 +5284,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         repo.record_metric(conn, "stt_seconds", chunk.duration_ms / 1000, model_name=model_name, meeting_id=chunk.meeting_id)
         if result.model_load_ms:
             repo.record_metric(conn, "stt_model_load_ms", result.model_load_ms, model_name=model_name)
+        if segments and not chunk.has_voice:
+            # 無音と判定した Chunk（サンプリングで STT に回したもの）に発話があった（Phase 2 基本設計 §13.2）
+            repo.record_metric(conn, "vad_false_negative", 1, meeting_id=chunk.meeting_id)
         if guess is not None:
             repo.record_metric(conn, "language_prob", guess.probability, meeting_id=chunk.meeting_id)
         repo_phase3.save_language_ratio(conn, chunk.meeting_id, repo_phase3.language_ratio(conn, chunk.meeting_id))
@@ -5802,7 +5840,7 @@ Phase 2 §22 からの変更点。
 | 場面 | 動作 |
 | --- | --- |
 | `build_context`：DB が壊れている | `open_database_with_recovery` が退避と復元を行い（§17）、マイグレーションの後で `rebuild` が録音ファイルから行を作り直す（§18）。結果は `AppContext.recovery`。正常なら `None` |
-| `serve` | ロック → 一時ディレクトリ（`{dataDir}/tmp`）を空にする → `build_context` → 復旧していれば警告を標準エラーに出す → 以降は Phase 2 と同じ（bind → トークン → sweep → `resume_finalized` → Runner・Sweeper・定期処理のループ）。復旧で `finalized` に戻った会議は `resume_finalized` がジョブを作る |
+| `serve` | ロック → 一時ディレクトリ（`{dataDir}/tmp`）を空にする → 途中で落ちたモデルの取得の後始末（Phase 2 §10.2） → `build_context` → 復旧していれば警告を標準エラーに出す → 以降は Phase 2 と同じ（bind → トークン → sweep → `resume_finalized` → Runner・Sweeper・定期処理のループ。Sweeper には話者分離が有効かを添えた後続処理を渡す。§8）。復旧で `finalized` に戻った会議は `resume_finalized` がジョブを作る |
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
@@ -6101,7 +6139,9 @@ from pathlib import Path
 from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
                         require_windows_mkdir_acl, restrict_to_current_user, rotate_token)
 from .config import NetworkDataDirError, Settings, settings_from_env
+from .db.models import Job
 from .storage.backup import Recovery, finish_recovery
+from .storage.models_dir import settle_whisper_downloads
 
 # TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
 # localhost は名前の解決（hosts の書き換え）で loopback 以外に向きうる。::1 は Phase 2 が拒否しており、Phase 3 で TLS なしに広げない
@@ -6273,7 +6313,7 @@ def _cmd_user(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from .api.app import create_app
-    from .jobs import scheduler, sweeper
+    from .jobs import pipeline, scheduler, sweeper
     from .jobs.handlers import HANDLERS
     from .jobs.runner import JobRunner
 
@@ -6301,6 +6341,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     async def run() -> int:
         # 前回の強制終了で残った一時ファイル（話者分離に渡した WAV）を消す。ロックを持っているので、使用中のものはない
         shutil.rmtree(s.tmp_dir, ignore_errors=True)
+        settle_whisper_downloads(s.models_dir)      # 途中で落ちたモデルの取得の後始末（Phase 2 §10.2。モデルを選ぶ build_context より先）
         ctx = await build_context(s, tls_enabled=bool(args.tls))
         _warn_recovery(ctx.recovery, s.db_path)
         try:
@@ -6316,12 +6357,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             print(f"token: {token}")
         app = create_app(ctx, token)
         stop = asyncio.Event()
-        await sweeper.sweep_once(ctx.db, ctx.events)
+
+        def on_failed(conn: sqlite3.Connection, job: Job) -> str | None:
+            # Phase 2 の Sweeper は話者分離が有効かを知らない。渡さないと、VAD の失敗の後に分離を飛ばして merge を作る（§8 on_job_failed）
+            return pipeline.on_job_failed(conn, job, ctx.diarization_active)
+        await sweeper.sweep_once(ctx.db, ctx.events, on_failed)
         # Phase 1 で確定した会議と doctor --rebuild が復元した会議のジョブを作る（Phase 2 §14）。diarize は既定の False
         await sweeper.resume_finalized(ctx.db, s.data_dir)
         runners = [JobRunner(ctx, HANDLERS, i) for i in range(ctx.models.max_concurrent_stt)]
         tasks = [asyncio.create_task(r.run_forever()) for r in runners]
-        tasks.append(asyncio.create_task(sweeper.run_forever(ctx.db, ctx.events, stop)))
+        tasks.append(asyncio.create_task(sweeper.run_forever(ctx.db, ctx.events, stop, on_failed=on_failed)))
         tasks.append(asyncio.create_task(scheduler.run_forever(ctx, stop)))
         kwargs = {"ssl_certfile": str(s.tls_cert_path), "ssl_keyfile": str(s.tls_key_path)} if args.tls else {}
         config = uvicorn.Config(app, host=args.bind, port=s.port, log_level="info", **kwargs)
@@ -6774,6 +6819,35 @@ def test_apply_phase3_moves_files_and_extends_job_types(tmp_path: Path) -> None:
     db.close()
 
 
+@pytest.mark.parametrize("survivors", [0, 1], ids=["all-deleted", "highest-deleted"])
+def test_apply_phase3_does_not_reuse_job_sequence_numbers(tmp_path: Path, survivors: int) -> None:
+    """processing_jobs を作り直しても、消したジョブの creation_seq を使い回さない。使い回すと、画面が新しいジョブを古い行とみなして捨てる。"""
+    # Arrange: ジョブを 3 件作り、番号の大きい方から消す
+    data_dir = tmp_path / "data"
+    db = Database(data_dir / "minutes.sqlite")
+    migrate(db)
+    t = now_ms()
+    with db.write_sync() as conn:
+        for mid in ("m1", "m2", "m3"):
+            repo.insert_meeting(conn, Meeting(id=mid, title="t", status="completed", session_start_epoch_ms=0, native_sample_rate=48000,
+                                              consent_confirmed_at=1, created_at=t, updated_at=t))
+            repo.insert_job(conn, mid, "merge_transcript")
+        highest = conn.execute("SELECT MAX(creation_seq) AS n FROM processing_jobs").fetchone()["n"]
+        conn.execute("DELETE FROM processing_jobs WHERE creation_seq > ?", (survivors,))
+    # Act
+    apply_phase3(db, data_dir)
+    with db.write_sync() as conn:
+        job_id = repo.insert_job(conn, "m3", "merge_transcript")
+        assert job_id is not None
+        recreated = repo.get_job(conn, job_id)
+    # Assert
+    assert recreated is not None and recreated.creation_seq > highest
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM processing_jobs").fetchone()["n"] == survivors + 1
+        assert [r["name"] for r in conn.execute("SELECT name FROM sqlite_sequence WHERE name LIKE 'processing_jobs%'")] == ["processing_jobs"]
+    db.close()
+
+
 def test_apply_phase3_keeps_other_recordings_when_meeting_id_equals_user_id(tmp_path: Path) -> None:
     """会議 ID "local" の旧ディレクトリ recordings/local/ は新しい階層の親と重なる。他の会議の録音を消さずに移す。"""
     data_dir = tmp_path / "data"
@@ -7210,8 +7284,8 @@ from minutes_local.diarization.provider import MAX_TIMELINE_MS, DiarizationReque
 from minutes_local.diarization.pyannote_provider import PyannoteDiarizationProvider
 from minutes_local.storage.files import parse_wav_header
 from minutes_local.jobs.context import AppContext
-from minutes_local.jobs import handlers as handlers_module
-from minutes_local.jobs.handlers import _align_labels, handle_diarize
+from minutes_local.jobs import handlers as handlers_module, pipeline
+from minutes_local.jobs.handlers import _align_labels, handle_diarize, handle_vad
 from minutes_local.jobs.pipeline import on_diarize_finished, request_rerun_stt
 from minutes_local.jobs.retry import InvalidAudioError, JobTimeoutError, ModelMissingError
 from minutes_local.jobs.runner import JobRunner
@@ -8342,6 +8416,43 @@ async def test_exhausted_diarize_publishes_the_merge_job_it_creates(client3: htt
     merges = _merge_job_ids(ctx3)
     assert len(merges) == 1
     assert any(e["type"] == "job" and e["job"]["id"] == merges[0] and e["job"]["status"] == "pending" for e in published)
+
+
+@pytest.mark.parametrize("by_runner", [False, True], ids=["sweeper", "runner"])
+async def test_vad_failing_after_its_committed_result_goes_through_diarization(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                                               monkeypatch: pytest.MonkeyPatch, by_runner: bool) -> None:
+    """最後の Chunk を無音と記録した後に VAD が failed で確定しても、話者分離が有効なら分離から続ける。merge を直接作ると、話者の無い transcript を公開する。"""
+    # Arrange: 0 番は文字起こしまで済み、1 番（無音）は VAD の結果だけをコミットした
+    await create_meeting(client3)
+    await put_chunk(client3, "m-1", 0, sine_pcm(30))
+    await put_chunk(client3, "m-1", 1, silence_pcm(30))
+    await finalize(client3, "m-1", mic=2)
+    async with ctx3.db.write() as conn:
+        last = next(j for j in repo.list_jobs(conn, "m-1") if j.chunk_id == repo.list_chunks(conn, "m-1")[1].id)
+        conn.execute("UPDATE processing_jobs SET next_run_at = ? WHERE id = ?", (now_ms() + 3_600_000, last.id))
+    await runner3.run_until_idle()
+    async with ctx3.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0, max_attempts = 1 WHERE id = ?", (last.id,))
+    # Act
+    if by_runner:
+        async def commit_then_fail(ctx: AppContext, job: Job) -> str | None:
+            await handle_vad(ctx, job)
+            raise JobTimeoutError("after the commit")
+        monkeypatch.setitem(runner3.handlers, "vad_chunk", commit_then_fail)
+        assert await runner3.run_once() is True
+    else:
+        async with ctx3.db.write() as conn:
+            vad = repo_phase3.lease_job_fair(conn, "w-dead", ["vad_chunk"], now_ms())
+        assert vad is not None and vad.id == last.id
+        await handle_vad(ctx3, vad)
+        async with ctx3.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (vad.id,))
+        await sweep_once(ctx3.db, ctx3.events, lambda conn, job: pipeline.on_job_failed(conn, job, ctx3.diarization_active))
+    # Assert
+    with ctx3.db.read() as conn:
+        jobs = {j.job_type: j.status for j in repo.list_jobs(conn, "m-1") if j.job_type in ("diarize_meeting", "merge_transcript")}
+        assert repo.get_job(conn, last.id).status == "failed"
+    assert jobs == {"diarize_meeting": "pending"}
 
 
 async def test_diarize_that_keeps_crashing_does_not_block_merge(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
@@ -10474,6 +10585,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | merge の実行中（書き込みの後・完了の記録の前）に手動 STT の Chunk が初めて完了しても、結果を staged に置き、分離を作り直してから作り直した merge が話者付きで入れる（§21 `handle_transcribe`） | `test_manual_stt_committed_during_merge_rediarizes_then_remerges` |
 | lease 済みの merge が書く前に手動 STT の Chunk が初めて完了すると、その merge の行を消して書かせず（話者の無い segments を公開しない）、作り直した分離の完了後の merge が話者付きで入れる（§8 `on_transcribe_completed`・`repo_phase3.discard_meeting_job`） | `test_manual_stt_committed_before_leased_merge_writes_discards_that_merge` |
 | 同時に走らせる話者分離は `MAX_CONCURRENT_DIARIZE` 本まで。pending に戻した分離の次の試行は、旧い試行のスレッドが抜けるまで分離を始めず、その間 Runner は分離と（STT と並べない設定なら）要約を lease しない。lease した分離の行がある間も（枠を取る前でも）次の分離を lease しない。分離を待つハンドラがキャンセルされても、スレッドが抜けるまで枠を返さない（§7 `diarize_slots`・§9 `allowed_types`・§21 `handle_diarize`） | `test_requeued_diarize_waits_for_the_running_attempt`、`test_cancelled_diarize_keeps_the_slot_until_its_thread_exits`、`test_leased_diarize_blocks_next_diarize_before_taking_the_slot` |
+| 結果をコミットした後に VAD が failed で確定したとき、話者分離が有効なら merge ではなく分離から続ける（Runner・Sweeper のどちらでも。§8 `on_job_failed`） | `test_vad_failing_after_its_committed_result_goes_through_diarization` |
 | 分離が failed で確定して作った merge ジョブ（`on_job_failed` の戻り値）は、Runner の失敗時も Sweeper の回数切れも、コミット後に流す（完了時の後続ジョブと同じ。§8 `on_job_failed`・§9 `_on_failure`・Phase 2 §14 `sweep_once`） | `test_failed_diarize_publishes_the_merge_job_it_creates`、`test_exhausted_diarize_publishes_the_merge_job_it_creates` |
 | lease できる分離が待っていれば、ライブ STT が絶えず届いても新しい STT を lease せず、実行中の STT が抜けたら次の 1 件を分離に予約する（vad_chunk が絶えず届いても分離が先）。待つ分離が無い（再試行の待ち時間中を含む）なら従来の優先度の順（§9 `allowed_types`・`repo_phase3.has_ready_job`） | `test_pending_diarize_is_admitted_despite_a_replenished_live_queue`、`test_stt_keeps_priority_when_no_diarize_is_ready`、`test_ready_diarize_is_leased_before_a_replenished_vad_queue` |
 | 固まった分離は時間切れで見放し、ジョブは再試行せず failed にして話者分離なしで merge・要約へ進む。枠はスレッドが抜けるまで返さず、見放したスレッドは STT と要約の排他で数えない（§21 `handle_diarize`・§9 `_on_failure`・`allowed_types`） | `test_hung_diarize_times_out_and_keeps_the_slot_until_its_thread_exits` |
@@ -10568,7 +10680,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 
 Step の順序で気を付ける点：
 
-* Phase 2 のファイルのうち `jobs/sweeper.py` と `db/repo.py` は Phase 3 で変更しないが、Phase 2 側の `pipeline.on_job_failed()`（Phase 2 §12）は Phase 3 の `jobs/pipeline.py` で `diarize_meeting` の分岐を足した版に置き換わる（§8）。この版は分離の失敗で作った merge ジョブと、入れ替え待ちの撮り直しを公開する merge（`rerun_merge_for_staged`）の id を返し、Phase 2 の Sweeper（`sweep_once`）はその行をトランザクションの中で読んでコミット後に流す（Phase 2 の版が返すのは後者だけ）。3-b で `pipeline.py` を差し替えるときに落とさない
+* Phase 2 のファイルのうち `jobs/sweeper.py` と `db/repo.py` は Phase 3 で変更しないが、Phase 2 側の `pipeline.on_job_failed()`（Phase 2 §12）は Phase 3 の `jobs/pipeline.py` で `diarize_meeting` の分岐を足した版に置き換わる（§8）。この版は分離の失敗で作った merge ジョブ、入れ替え待ちの撮り直しを公開する merge（`rerun_merge_for_staged`）、VAD の失敗の後に作った分離か merge の id を返し、Phase 2 の Sweeper（`sweep_once`）はその行をトランザクションの中で読んでコミット後に流す（Phase 2 の版が返すのは後の 2 つで、どちらも merge）。3-b で `pipeline.py` を差し替えるときに落とさない
 * 3-d の話者分離のテストは pyannote を入れずに通る（Pipeline の差し替え。§12）。`diarization` extras を入れるのは 3-h
 * 3-f の `test_flac_codec_roundtrip_is_bit_exact` は `soundfile` がなければ skip になる。`dev` extras（§1.1）を入れて、skip ではなく通過になっていることを確かめる
 
