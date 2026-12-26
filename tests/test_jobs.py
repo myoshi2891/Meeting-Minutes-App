@@ -17,7 +17,7 @@ from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
 from minutes_local.hw.tiers import SttCandidate
-from minutes_local.jobs import handlers, sweeper
+from minutes_local.jobs import handlers, pipeline, sweeper
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, ReadSlotBusyError, decide, InvalidAudioError, ModelMissingError, normalize_exception
 from minutes_local.jobs.runner import JobRunner
@@ -110,6 +110,82 @@ async def test_resume_finalized_skips_meeting_when_file_check_raises(client: htt
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").status == "finalized"
         assert repo.list_jobs(conn, "m-1") == []
+
+
+async def test_resume_finalized_checks_files_off_the_event_loop_and_skips_stalled_reads(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """起動時の照合は、イベントループの外のデーモンのスレッドで読み、止まった読み取りは打ち切ってその会議だけを残す。
+
+    ループで読むと、止まった記憶装置（取り外し中など）でサーバーがいつまでも起動しない。枠はジョブの読み取りと分ける（止まった照合が VAD・STT を止めない）
+    """
+    # Arrange: 確定済みの会議 2 つ。先の会議の録音は、読み取りが止まる
+    for mid in ("m-1", "m-2"):
+        await create_meeting(client, mid)
+        for seq in range(2):
+            await put_chunk(client, mid, seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE meetings SET status = 'finalized'")
+    release = threading.Event()
+    readers: list[threading.Thread] = []
+    stalled: list[str] = []
+    real_sha256 = pipeline.sha256_file
+
+    def sha256_or_stall(path: Path) -> str:
+        readers.append(threading.current_thread())
+        if "m-2" in path.parts:
+            return real_sha256(path)
+        stalled.append(path.parts[-3])
+        release.wait(5)
+        raise OSError("stalled read")
+    monkeypatch.setattr(pipeline, "sha256_file", sha256_or_stall)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sweeper, "_resume_read_slots", threading.BoundedSemaphore(sweeper.RESUME_READ_MAX_WORKERS))
+    job_slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(handlers, "_read_slots", job_slots)
+    try:
+        # Act
+        resumed = await asyncio.wait_for(resume_finalized(ctx.db, ctx.settings.data_dir), 10)
+        # Assert: 止まった会議は 1 件目で打ち切り、残りの Chunk を読み始めない。無事な会議は進める
+        assert resumed == 1 and stalled == ["m-1"]
+        assert all(t is not threading.main_thread() and t.daemon for t in readers)
+        assert job_slots.acquire(blocking=False)      # ジョブの読み取りの枠は使っていない
+        with ctx.db.read() as conn:
+            assert [repo.get_meeting(conn, m).status for m in ("m-1", "m-2")] == ["finalized", "transcribing"]
+            # 無事かどうか分からないだけなので、欠損とは記録しない
+            assert all(c.save_status != "missing" for c in repo.list_chunks(conn, "m-1"))
+    finally:
+        release.set()
+
+
+async def test_resume_finalized_stops_starting_reads_when_its_slots_are_stalled(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """止まった読み取りが枠を埋めたら、残りの会議は読み始めずに次の起動へ回す（会議の数だけスレッドと待ち時間を増やさない）。"""
+    # Arrange: 枠は 1 つ。どの会議の録音も読み取りが止まる
+    for mid in ("m-1", "m-2", "m-3"):
+        await create_meeting(client, mid)
+        await put_chunk(client, mid, 0, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE meetings SET status = 'finalized'")
+    release = threading.Event()
+    started: list[bool] = []
+
+    def stall(_path: Path) -> str:
+        started.append(True)
+        release.wait(5)
+        raise OSError("stalled read")
+    monkeypatch.setattr(pipeline, "sha256_file", stall)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(sweeper, "_resume_read_slots", threading.BoundedSemaphore(1), raising=False)
+    try:
+        # Act
+        resumed = await asyncio.wait_for(resume_finalized(ctx.db, ctx.settings.data_dir), 10)
+    finally:
+        release.set()
+    # Assert
+    assert (resumed, started) == (0, [True])
+    with ctx.db.read() as conn:
+        skipped = conn.execute("SELECT amount FROM usage_metrics WHERE metric = 'resume_finalized_skipped'").fetchall()
+        assert [r[0] for r in skipped] == [3]
 
 
 def test_retry_decisions() -> None:

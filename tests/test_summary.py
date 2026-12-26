@@ -1105,6 +1105,61 @@ def test_shared_weekday_does_not_hide_a_different_calendar_date(deadline: str, q
     assert _deadline_supported(deadline, quote) is supported
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 時刻・日付が同じでも、略記の曜日が違う・quote に無いなら通さない
+    ("Fri. 5pm", "Suzuki will submit it Mon. 5pm", False),
+    ("Fri 5pm", "Suzuki will submit it by 5pm", False),
+    ("Thurs. 17:00", "Suzuki will submit it Tues. 17:00", False),
+    ("Fri. 11/20", "Suzuki will submit it by Mon. 11/20", False),
+    ("Weds. 5pm", "Suzuki will submit it Mon. 5pm", False),
+    ("next Fri 5pm", "Suzuki will submit it this Fri 5pm", False),
+    # 別の句の曜日と時刻を寄せ集めない
+    ("Fri. 5pm", "Suzuki reviews it Fri. 9am and submits it Mon. 5pm", False),
+    # 同じ書き方なら、「.」の有無・大文字小文字・「at」を問わない
+    ("Fri. 5pm", "Suzuki will submit it by Fri. 5pm", True),
+    ("Fri. 5pm", "Suzuki will submit it fri at 5 p.m.", True),
+    ("Fri. 11/20", "Suzuki will submit it by Fri, 11/20.", True),
+    ("Weds. 5pm", "Suzuki will submit it by Weds. 5pm", True),
+    # 語の一部の並び（「monthly」の「mon」）は曜日ではない
+    ("5pm monthly sync", "Suzuki will submit it at the monthly sync, 5pm", True),
+])
+def test_abbreviated_weekday_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """期限の表現として切り出せない略記の曜日（「Fri.」）が残る deadline は、曜日も quote に求める（段 5）。時刻だけで比べると別の曜日が通る。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の日付と時刻を寄せ集めない
+    ("11/20 at 5pm", "Suzuki reviews it 11/20 and calls at 5pm", False),
+    ("11/20 at 17:00", "鈴木さんが11/20に確認し、17:00に提出", False),
+    ("11/20 at 5pm", "Suzuki submits it 11/20 at 9am, then calls at 5pm", False),
+    ("2026-12-01 at 5pm", "Suzuki submits it 2026-12-01 at 9am, reviews it 5pm", False),
+    # 日付に付いた時刻は、時刻だけの期限を裏付けない（「at」の無い形と同じ）
+    ("5pm", "Suzuki will submit it by 11/20 at 5pm", False),
+    ("17:00", "Suzuki will submit it by 11/20 at 17:00", False),
+    # 「at」を落とすとき、日と時刻の数字をつなげない
+    ("12/1 at 17:00", "Suzuki will submit it by 12/11 at 7:00", False),
+    ("2026/12/1 at 7pm", "Suzuki will submit it by 2026/12/17", False),
+    # 長い語の中の時刻は切り出さない
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pmish", False),
+    # 日付と時刻の組が揃っていれば、「at」の有無を問わない
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pm.", True),
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 5pm", True),
+    ("11/20 5pm", "Suzuki will submit it by 11/20 at 5 p.m.", True),
+    ("11/20 at 17:00", "Suzuki will submit it by 11/20 at 17:00", True),
+    ("2026-12-01 at 5pm", "Suzuki will submit it by 2026-12-01 at 5pm", True),
+    ("11月20日 at 5pm", "鈴木さんが11月20日 5pmに提出", True),
+    ("金曜 at 17:00", "鈴木さんが金曜 at 17:00に提出", True),
+    ("11/20 at 午後5時", "鈴木さんが11/20 at 午後5時に提出", True),
+    # 時刻の後ろに英語の語が続いても、時刻は語の境目で終わる
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pm sharp", True),
+    ("11/20 5pm", "Suzuki will submit it by 11/20 5 p.m. and call", True),
+])
+def test_numeric_date_and_time_joined_by_at_are_one_expression(deadline: str, quote: str, supported: bool) -> None:
+    """「11/20 at 5pm」も「11/20 5pm」と同じ 1 つの表現（段 5）。別々に切り出すと、別の句の日付と時刻で通り、時刻だけの期限も裏付ける。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_english_deadline_hints_need_word_boundaries_in_the_quote() -> None:
     """英語の期限の表現は、quote の中で語として現れるときだけ数える。正規化で空白が落ちて別の語にまたがった並びは数えない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:

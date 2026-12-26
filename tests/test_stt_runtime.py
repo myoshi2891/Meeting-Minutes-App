@@ -15,6 +15,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from minutes_local.bootstrap import build_context
+from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
@@ -25,7 +27,7 @@ from minutes_local.jobs.handlers import HANDLERS
 from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
                                       is_oom_message)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
-from minutes_local.jobs.selection import refresh_llm, refresh_stt, select_models
+from minutes_local.jobs.selection import may_overlap, refresh_llm, refresh_stt, select_models
 from minutes_local.jobs.sweeper import sweep_once
 from minutes_local.llm.caveats import caveats_for
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -38,7 +40,7 @@ from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
 from minutes_local.stt.provider import STTRequest, STTResult
 from minutes_local.vad import silero_provider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import CPU_HW, create_meeting, finalize, put_chunk, sine_pcm
 
 GIB = 1024 ** 3
 
@@ -146,6 +148,50 @@ async def test_concurrency_follows_the_selected_llm(ctx: AppContext, llm_provide
     assert (at_startup, after_stt, ctx.models.allow_concurrent_stt_and_llm) == (allowed, allowed, allowed)
 
 
+@pytest.mark.parametrize(("vram_gib", "workers", "llm", "allowed"), [
+    (12, None, "llama2:13b", False),       # 12 - 3 × 2 本 = 6 GiB に 8 GiB は載らない（1 本分だけ引くと 9 GiB で載ってしまう）
+    (12, None, "llama3.1:8b", True),       # 6 GiB に 5 GiB
+    (16, None, "llama2:13b", True),
+    (12, 1, "llama2:13b", True),           # 1 本なら 9 GiB 残る
+    (16, 4, "llama3.1:8b", False),         # 設定で 4 本にした
+])
+async def test_overlap_counts_every_resident_stt_worker(ctx: AppContext, vram_gib: int, workers: int | None, llm: str, allowed: bool) -> None:
+    """ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さない。重ねてよいかは、全部の本数分を引いた残りで決める。"""
+    # Arrange: large-v3（目安 3 GiB）を配置した GPU（gpu_large。既定の本数は 2）
+    model = models_dir.whisper_model_dir(ctx.settings.models_dir, "large-v3")
+    model.mkdir(parents=True)
+    (model / "model.bin").write_bytes(b"x")
+    if workers is not None:
+        ctx.settings = ctx.settings.with_overrides({"max_concurrent_stt": workers})
+    # Act
+    selected = select_models(ctx.settings, _cuda(vram_gib), [llm], True)
+    # Assert
+    assert selected.stt is not None and (selected.stt.name, selected.max_concurrent_stt) == ("large-v3", workers or 2)
+    assert selected.allow_concurrent_stt_and_llm is allowed
+
+
+@pytest.mark.parametrize(("hardware", "expected_s"), [
+    (CPU_HW, 1800.0),
+    (_cuda(4), 600.0),
+    (Hardware(gpu=GpuInfo(True, "apple-silicon", 8 * GIB, "apple"), cpu_cores=8, total_memory_bytes=16 * GIB, free_disk_bytes=GIB), 600.0),
+], ids=["cpu_only", "gpu_small", "apple"])
+async def test_llm_read_timeout_follows_the_tier(settings: Settings, monkeypatch: pytest.MonkeyPatch, hardware: Hardware, expected_s: float) -> None:
+    """LLM の応答の上限は、GPU の無い区分だけ 1,800 秒（基本設計 §12.2）。600 秒で切ると、CPU で正常に進んでいる要約が時間切れを繰り返す。"""
+    # Arrange: 実際の Ollama には問い合わせない
+    async def no_models(_self: OllamaProvider) -> list[str]:
+        return []
+    monkeypatch.setattr(OllamaProvider, "list_models", no_models)
+    # Act
+    ctx = await build_context(settings, stt_provider=FakeSTTProvider(), vad_provider=FakeVADProvider(), hardware=hardware)
+    # Assert: 接続の上限は区分で変えない
+    try:
+        assert isinstance(ctx.llm, OllamaProvider)
+        assert (ctx.llm._timeout.read, ctx.llm._timeout.connect) == (expected_s, 10.0)
+    finally:
+        ctx.stt.shutdown()
+        ctx.db.close()
+
+
 @pytest.mark.parametrize("forced", models_dir.WHISPER_MODELS)
 def test_forced_stt_outside_the_tier_keeps_a_memory_estimate(forced: str) -> None:
     """区分の候補に無いモデルを指定しても、目安を 0 にしない。0 だと、大きい STT を「場所を取らない」とみなして LLM と重ねる。"""
@@ -159,8 +205,8 @@ def test_forced_large_stt_is_not_overlapped_beyond_the_vram_budget() -> None:
     hw = _cuda(7)
     stt = tiers.select_stt("gpu_medium", {"large-v3"}, None, "large-v3", "cuda")
     # Act / Assert: 8 GiB なら載る
-    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", hw, stt, 5 * GIB) is False
-    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", _cuda(8), stt, 5 * GIB) is True
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", hw, stt, 5 * GIB, 1) is False
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", _cuda(8), stt, 5 * GIB, 1) is True
 
 
 @pytest.mark.parametrize(("llm", "small", "medium"), [
@@ -190,6 +236,51 @@ def test_voiced_windows_count_whole_runs(runs: list[int], voiced: int) -> None:
         probs += [0.9] * n + [0.1]
     # Act / Assert: 512 サンプル = 32ms の窓
     assert silero_provider.voiced_windows(probs, 0.5, 250) == voiced
+
+
+@pytest.mark.parametrize(("full", "last_samples", "voiced_ms"), [
+    (15, 320, 500.0),     # ちょうど 500ms の発話。最後の 20ms を捨てると 480ms になり、min_voiced_ms（500ms）に届かない
+    (7, 416, 250.0),      # 224 + 26ms = 250ms。min_speech_ms に届く
+    (7, 256, 0.0),        # 224 + 16ms = 240ms。窓の数（8）では 256ms とみなしてしまう
+    (0, 100, 0.0),
+])
+def test_last_partial_window_counts_only_its_audio(full: int, last_samples: int, voiced_ms: float) -> None:
+    """最後の短い窓は、0 で埋めた分を除いた音声の長さだけ数える（基本設計 §13.1）。"""
+    # Arrange
+    probs = [0.9] * (full + 1)
+    # Act
+    voiced = silero_provider.voiced_windows(probs, 0.5, 250, last=last_samples / silero_provider.WINDOW)
+    # Assert
+    assert voiced * silero_provider.WINDOW_MS == voiced_ms
+
+
+@pytest.mark.parametrize(("samples", "frames", "has_voice", "ratio"), [
+    (8000, 16, True, 1.0),                  # 500ms の発話。15.625 窓
+    (7999, 16, False, 1.0),                 # 500ms に 1 サンプル足りない。埋めた分を数えると 512ms になる
+    (8192, 16, True, 1.0),                  # 割り切れる長さでは、空の窓を足さない
+    (100, 1, False, 0.0),
+    (0, 0, False, 0.0),
+])
+def test_silero_reads_the_last_partial_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, samples: int, frames: int,
+                                              has_voice: bool, ratio: float) -> None:
+    """窓に満たない最後の音声も、0 で埋めてモデルに渡す（捨てない）。長さの判定には埋めた分を含めない。"""
+    np = pytest.importorskip("numpy")   # numpy は extras（stt / cuda）。無い環境では上の集計のテストだけを走らせる
+    # Arrange: どの窓も音声と答えるモデル
+    seen: list[object] = []
+
+    class Session:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        def run(self, _outputs: object, inputs: dict[str, object]) -> tuple[object, object]:
+            seen.append(inputs["input"])
+            return np.array([[0.9]], dtype=np.float32), inputs["state"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(SessionOptions=types.SimpleNamespace, InferenceSession=Session))
+    provider = silero_provider.SileroVADProvider(tmp_path / "silero_vad.onnx")
+    # Act
+    result = provider.detect(b"\x00\x40" * samples)
+    # Assert: モデルが受け取る形は、どの窓でも（文脈 + 窓）の固定長
+    assert (len(seen), result.has_voice, result.voiced_ratio) == (frames, has_voice, ratio)
+    assert all(x.shape == (1, silero_provider.CONTEXT + silero_provider.WINDOW) for x in seen)  # type: ignore[attr-defined]
 
 
 # ---- Ollama の呼び出し（127.0.0.1 の実サーバー） ----
@@ -334,6 +425,63 @@ async def test_pool_is_rebuilt_after_a_worker_crash() -> None:
         ex.shutdown()
 
 
+async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
+    """ワーカーはジョブが終わってもモデルを抱えたまま。どのモデルを読んだかを答え、手放した後は空になり、次の STT はそのまま走る。"""
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        ex.release_models()                                           # まだ何も読んでいなければ作り直さない
+        assert (set(ex.resident_models()), ex.recycle_count) == (set(), 0)
+        await ex.transcribe(_probe("ok"), 30.0)
+        assert set(ex.resident_models()) == {"ok"}
+        ex.release_models()
+        assert (set(ex.resident_models()), ex.recycle_count) == (set(), 1)
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """実行中・待機中の STT が無くても、前のジョブで読んだ大きいモデルを抱えたワーカーがあれば、その分を引いて決める。"""
+    # Arrange: 選定は small（0.5 GiB）で 8B 級（5 GiB）と重ねられる 6 GiB の GPU
+    ctx.hardware = _cuda(6)
+    ctx.models.tier, ctx.models.llm, ctx.models.allow_concurrent_stt_and_llm = tiers.classify(ctx.hardware), "llama3.1:8b", True
+    # Act / Assert: large-v3（3 GiB）の再実行が終わった後は、残り 3 GiB で載らない
+    monkeypatch.setattr(ctx.stt, "resident_models", lambda: frozenset({"small"}), raising=False)
+    assert may_overlap(ctx, [])
+    monkeypatch.setattr(ctx.stt, "resident_models", lambda: frozenset({"small", "large-v3"}), raising=False)
+    assert not may_overlap(ctx, [])
+
+
+@pytest.mark.parametrize(("overlap", "stt_status", "released"), [
+    (False, None, True), (True, None, False),
+    (False, "processing", False),          # 判定の間に状態が変わっても、走っている STT のワーカーは止めない
+])
+async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                            overlap: bool, stt_status: str | None, released: bool) -> None:
+    """重ねない設定では、STT が終わっていてもワーカーがモデルを抱えている。手放してから要約を始める（始めないと LLM の分が空かない）。"""
+    # Arrange
+    ctx.models.allow_concurrent_stt_and_llm = overlap
+    async with ctx.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
+        if stt_status is not None:
+            conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('stt','m','transcribe_chunk',?,1,1)",
+                         (stt_status,))
+    events: list[str] = []
+    monkeypatch.setattr(ctx.stt, "release_models", lambda: events.append("release"), raising=False)
+
+    async def summarize(_ctx: AppContext, _job: Job) -> str | None:
+        events.append("summary")
+        return None
+    runner = JobRunner(ctx, {"synthesize_minutes": summarize})
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["synthesize_minutes"])
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert events == (["release", "summary"] if released else ["summary"])
+
+
 @pytest.mark.parametrize("pinned_by", ["job", "meeting"])
 @pytest.mark.parametrize("stt_status", ["pending", "processing"])
 async def test_overlap_follows_the_model_the_job_will_load(ctx: AppContext, pinned_by: str, stt_status: str) -> None:
@@ -343,7 +491,7 @@ async def test_overlap_follows_the_model_the_job_will_load(ctx: AppContext, pinn
     ctx.hardware = _cuda(6)
     ctx.models.tier, ctx.models.llm = tiers.classify(ctx.hardware), "llama3.1:8b"
     ctx.models.stt = tiers.select_stt(ctx.models.tier, {"small"}, None, "small", "cuda")
-    ctx.models.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(ctx.models.tier, ctx.hardware, ctx.models.stt, 5 * GIB)
+    ctx.models.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(ctx.models.tier, ctx.hardware, ctx.models.stt, 5 * GIB, 1)
     assert ctx.models.allow_concurrent_stt_and_llm
     runner = JobRunner(ctx, {})
 

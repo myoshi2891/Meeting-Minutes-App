@@ -28,6 +28,18 @@ def test_build_input_prepends_tail_and_reports_prefix() -> None:
     assert build_input(None, cur, 3000) == (cur, 0)
 
 
+def test_build_input_prefix_is_a_whole_number_of_milliseconds() -> None:
+    """付けた Overlap の長さと、返す ms が一致する。前 Chunk の端数（1ms 未満のサンプル）を付けると、切り捨てた分だけ時刻がずれる。"""
+    # Arrange: 前 Chunk は 500ms と 15 サンプル（1ms = 16 サンプル）
+    prev = b"\x00\x00" * 15 + b"\x02\x00" * 8000
+    cur = b"\x01\x00" * 16000
+    # Act
+    joined, prefix_ms = build_input(prev, cur, 3000)
+    # Assert: 端数は先頭（古い側）から落とし、今の Chunk に接する末尾を残す
+    assert prefix_ms == 500 and joined == b"\x02\x00" * 8000 + cur
+    assert build_input(b"\x00\x00" * 15, cur, 3000) == (cur, 0)      # 1ms に満たなければ付けない
+
+
 def test_to_absolute_drops_prefix_only_segments_and_shifts() -> None:
     segs = [STTSegment(0.5, 2.5, "前 Chunk 担当", -0.1, 0.0),
             STTSegment(2.0, 4.0, "境界跨ぎ", -0.1, 0.0),
