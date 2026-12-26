@@ -5,7 +5,7 @@
 **対となる文書:** Phase 3 詳細設計書 ── ブラウザ側（`docs/design-local-phase3-client.md`）。
 **配置:** `docs/design-local-phase3-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。LAN 共有は「利用者自身が管理する LAN 内」に限定し、インターネット公開は対象外。
-**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 461 個。うち Phase 2 から引き継ぐ 12 ファイルに 322 個、本書で足す 6 ファイルに 139 個。pytest が展開して集めるのは 764 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-25、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
+**検証状態:** 本書の全 `python` コードブロック（38 ファイル。うち 15 は Phase 2 ファイルの全文差し替え、2 は Phase 2 テストの差し替え）は Phase 2 のパッケージに上書き・追加され、Phase 2 のテストと本書のテスト（計 18 ファイル、パラメータ展開前の最上位のテスト関数 474 個。うち Phase 2 から引き継ぐ 12 ファイルに 334 個、本書で足す 6 ファイルに 140 個。pytest が展開して集めるのは 823 件）が Fake Provider による pytest で、Python 3.11.17・3.12・3.14.7 のどれでも全件通過することを確認している（2026-12-26、§23）。`pyproject.toml` も本書で差し替える（§1.1）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。**全文差し替えのファイルは「Phase 2 の現行ファイルに Phase 3 の差分を当てたもの」である。** Phase 2 側を直したら同じ変更を本書のブロックにも当てる（当て忘れると、Phase 3 の実装で Phase 2 の修正が巻き戻る）。FLAC は実コーデックで往復と破損入力を確かめた（soundfile 0.14.0 / libsndfile 1.2.2、macOS arm64。検証スクリプトが `soundfile` を入れて §23.6 の `test_flac_codec_roundtrip_is_bit_exact` を走らせる）。pyannote の実 Provider は Pipeline だけを差し替えて、時刻の組み立て・引数・一時ファイルの扱いを確かめている（§23.4）。pyannote 本体・faster-whisper の言語判定・実 TLS 接続は設計時点では実行していない（Step 3-h）。
 
 ---
 
@@ -457,6 +457,7 @@ class Thresholds:
     stt_timeout_factor_cpu: int = 60
     llm_connect_timeout_s: float = 10.0
     llm_read_timeout_s: float = 600.0
+    llm_read_timeout_cpu_s: float = 1800.0   # GPU の無い区分（cpu_only）。基本設計 §12.2
     llm_ctx_fill_ratio: float = 0.6
     # Phase 3：話者分離の待ち時間の上限（handle_diarize）。source ごとのタイムラインの長さ（間の無音を含む）の合計 × 係数（Provider の実行デバイスで選ぶ）、下限 diarize_timeout_min_s。
     # 係数は §24 の実機確認で 60 分・2 source の所要時間を測って見直す（それまでは大きめに取り、正常な分離を断たない）
@@ -1381,7 +1382,7 @@ def job_of_chunk(conn: sqlite3.Connection, job: Job) -> AudioChunk:
 
 # 9. Runner `jobs/runner.py`（変更）
 
-変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後フックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
+変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後フックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。重ねない要約の前に待機中の STT のワーカーのモデルを手放すのも Phase 2 と同じ（`_release_idle_stt_models`）で、走っているかの判定にはライブ STT と `ctx.stt_in_flight` も数える。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
 
 ```python
 # minutes_local/jobs/runner.py
@@ -1478,6 +1479,14 @@ class JobRunner:
             types.append("synthesize_minutes")
         return types
 
+    def _release_idle_stt_models(self, conn: sqlite3.Connection) -> None:
+        """重ねない要約を始める前に、待機中の STT のワーカーが抱えるモデルを手放す（Phase 2 §13 と同じ）。run_once が lease と同じ書き込みロックの中で呼ぶ。
+        走っている STT があれば何もしない。ライブ STT と、行が消えた旧い試行（ctx.stt_in_flight）も数える（止めると推論を巻き込む）"""
+        if count_running_stt(conn, self.ctx) > 0:
+            return
+        if not may_overlap(self.ctx, repo.active_stt_models(conn, now_ms(), STT_TYPES)):
+            self.ctx.stt.release_models()
+
     # ---- 1 件実行 ----
 
     async def run_once(self) -> bool:
@@ -1489,6 +1498,8 @@ class JobRunner:
             job = repo_phase3.lease_job_fair(conn, self.owner, self.allowed_types(), now, LEASE_MS)
             if job is not None:
                 job = self._follow_downgrade(conn, job)
+                if job.job_type == "synthesize_minutes":
+                    self._release_idle_stt_models(conn)
         if job is None:
             return False
         await self._execute(job)
@@ -4823,14 +4834,14 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], bytes], what: str, slots: threading.BoundedSemaphore | None = None) -> bytes:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     fn はループと共有するもの（ctx.db.read() の _read_conn など）を使わない。止まった fn がそれを握ると、ループ側が待ってループごと止まる
     （read_chunk_pcm の行の読み直しは専用の接続。_lookup_chunk_isolated）。
     CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots、起動時の照合は Phase 2 の sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする（枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。
     ReadSlotBusyError は TIMEOUT として記録し、回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、
     無事なファイルのジョブを回数切れにしない。確定のジョブ・Live STT・圧縮のどの枠でも同じ。ただし STT が Overlap に使う前の Chunk の読み取りは、
@@ -5741,6 +5752,7 @@ from .db.connection import Database
 from .db.migrate import migrate
 from .db.migrations_phase3 import apply_phase3
 from .diarization.provider import DiarizationProvider
+from .hw import tiers
 from .hw.detect import Hardware, detect
 from .jobs.context import AppContext
 from .jobs.selection import select_models
@@ -5956,7 +5968,9 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
     if llm_provider is None:
         from .llm.ollama_provider import OllamaProvider
         th = settings.thresholds
-        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, th.llm_read_timeout_s)
+        # 区分は select_models と同じ規則で決める（Provider はモデルの一覧を取るのに要るので、選定より先に作る）
+        read_timeout_s = th.llm_read_timeout_cpu_s if tiers.classify(hw) == "cpu_only" else th.llm_read_timeout_s
+        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, read_timeout_s)
     # None = 届かない（Ollama 未起動）、[] = 届くがモデルがない。起動は止めず、後で選び直す（jobs/selection.py）
     listed = await llm_provider.list_models()
     models = select_models(settings, hw, listed or [], listed is not None)
@@ -6833,6 +6847,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
@@ -6881,6 +6896,33 @@ async def test_live_stt_overlap_follows_the_model_it_will_load(ctx3: AppContext,
     async with ctx3.db.write() as conn:
         repo.update_meeting(conn, "m-live", stt_model_used="small")
     assert "live_transcribe_chunk" in runner3.allowed_types()
+
+
+@pytest.mark.parametrize("running", ["none", "live", "handler"])
+async def test_idle_workers_are_released_only_when_no_stt_is_running(ctx3: AppContext, monkeypatch: pytest.MonkeyPatch, running: str) -> None:
+    """重ねない要約の前に待機中のワーカーを手放す（§9。Phase 2 §13）。ライブ STT と、行が消えた旧い試行の推論が走っている間は止めない。"""
+    # Arrange
+    ctx3.models.allow_concurrent_stt_and_llm = False
+    async with ctx3.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
+        if running == "live":
+            conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('live','m','live_transcribe_chunk','processing',1,1)")
+    if running == "handler":
+        ctx3.stt_in_flight = 1
+    events: list[str] = []
+    monkeypatch.setattr(ctx3.stt, "release_models", lambda: events.append("release"), raising=False)
+
+    async def summarize(_ctx: AppContext, _job: Job) -> str | None:
+        events.append("summary")
+        return None
+    runner = JobRunner(ctx3, {"synthesize_minutes": summarize})
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["synthesize_minutes"])
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert events == (["release", "summary"] if running == "none" else ["summary"])
 
 
 async def test_live_job_follows_a_downgrade_made_while_it_ran(ctx3: AppContext) -> None:
@@ -10362,6 +10404,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | 重ねない設定では、要約の実行中にライブ STT も lease しない。重ねてよいかは、ライブ STT が実際に読むモデルで決める（§9） | `test_live_stt_is_not_leased_while_a_summary_is_running`、`test_live_stt_overlap_follows_the_model_it_will_load` |
+| 重ねない要約の前に待機中の STT のワーカーのモデルを手放す。ライブ STT と、行が消えた旧い試行の推論が走っている間は止めない（§9） | `test_idle_workers_are_released_only_when_no_stt_is_running` |
 | 再送の照合の間に圧縮が切り替えた Chunk を WAV に戻さない（§20.2 `_settle_registered_chunk`） | `test_resend_during_compression_keeps_the_compressed_chunk` |
 | 照合の後に欠けた Chunk は missing にして確定を断り、逆同期で再送させる（§20.2・§2.4） | `test_audio_lost_after_the_file_check_is_reported_for_resync` |
 | PUT がロックを待つ間に別の利用者が同じ ID で作り直した会議には書かない（§20.2） | `test_put_waiting_for_the_lock_does_not_write_into_a_meeting_recreated_by_another_user` |
