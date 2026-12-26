@@ -514,7 +514,8 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
   duration_ms   INTEGER,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
-  input_transcript_version INTEGER  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  input_transcript_version INTEGER,  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  attempt_stt_model TEXT  -- model_name の無い STT（手動 STT）の試行が使うモデル。handle_transcribe が控え、lease で消す（sweeper が比べる）
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_transcribe_job
   ON processing_jobs(meeting_id, chunk_id) WHERE job_type = 'transcribe_chunk';
@@ -1063,7 +1064,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
     row = conn.execute(
         f"""UPDATE processing_jobs
             SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
-                input_transcript_version = NULL
+                input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT id FROM processing_jobs
               WHERE status IN ('pending','retrying') AND next_run_at <= ? AND job_type IN ({placeholders})
@@ -1215,6 +1216,26 @@ def record_input_transcript_version(conn: sqlite3.Connection, job_id: str, owner
         (version, job_id, owner, attempts),
     )
     return cur.rowcount == 1
+
+
+def record_attempt_stt_model(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int, model_name: str) -> bool:
+    """model_name の無い STT のジョブ（手動 STT）の試行が使うモデルを控える（lease の現行の所有者だけ）。
+
+    ワーカーごと落ちた試行は失敗を報告しないので、Sweeper は控えたモデルでしか、会議のモデルの方が小さいかを決められない
+    （pipeline.retry_on_smaller_model）。model_name には書かない。書くと次の試行の指定になり、試行の間に利用者が設定のモデルを変えても、
+    前のモデルのまま走る。lease_job が消すので、控える前に落ちた試行を前の試行のモデルで比べない
+    """
+    cur = conn.execute(
+        "UPDATE processing_jobs SET attempt_stt_model = ? WHERE id = ? AND lease_owner = ? AND attempts = ?",
+        (model_name, job_id, owner, attempts),
+    )
+    return cur.rowcount == 1
+
+
+def attempt_stt_model(conn: sqlite3.Connection, job_id: str) -> str | None:
+    """最後の試行が控えたモデル（record_attempt_stt_model）。控えていなければ None。"""
+    row = conn.execute("SELECT attempt_stt_model AS name FROM processing_jobs WHERE id = ?", (job_id,)).fetchone()
+    return None if row is None else row["name"]
 
 
 def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int) -> bool:
@@ -2000,7 +2021,7 @@ def read_pcm(data_dir: Path, relative_path: str, expected_sha256: str | None = N
 | 途中で落ちたとき | 前のモデルを退けた後・新しいモデルを置く前に落ちると、どちらも配置済みに見えない。`serve` がロックを取った後（`settle_whisper_downloads`。§22）と、次の取得の始めに、前のモデルを戻し、作業場所を消す。ロックを取らない `doctor` からは呼ばない（動いているサーバーの取得中のファイルを消す） |
 | リダイレクト | 1 段ずつ自前でたどり、要求を出す前に行き先を allowlist（https のみ）で確かめる。最大 5 段 |
 | 結果の伝え方 | `ModelDownloads`（`AppContext.downloads`）に状態を持ち、`GET /v1/models` の `downloads` で返す。失敗（許可外のホストを含む）は理由つきの `failed` |
-| 取得後 | `refresh_stt` で選定に入れる。再起動は要らない |
+| 取得後 | `refresh_stt` で選定に入れる。再起動は要らない。選び直しに失敗しても、モデルは置けているので `completed` にし、失敗はログに残す（結果を記録しないと、いつまでも取得中に見える）。`GET /v1/models` のたびに選び直すので、次に設定画面を開けば選定に入る |
 
 基本設計 §7.4 の「ダウンロード中は `/v1/health.status = "degraded"`」は本書では実装していない（Phase 1 のクライアントが `degraded` をどう扱うかの確認が先。§26 の残課題）。
 
@@ -2578,7 +2599,8 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
     一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
     試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
-    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、推論の前の失敗（音声の読み取りの打ち切りなど）と、
+    モデルを控える前（repo.record_attempt_stt_model）の lease 切れ）
     """
     if job.job_type != "transcribe_chunk" or ran_with is None:
         return None
@@ -3299,7 +3321,7 @@ class JobRunner:
 
 `run_once` は、lease した STT のジョブのモデルを、同じトランザクションの中で会議のモデルに合わせる（`_follow_downgrade`）。OOM で会議のモデルを落としたとき（§15）、一括更新が変えるのは待機中の行だけで、そのとき実行中・`failed` だったジョブの行には前のモデルが残る。その行は、lease 切れの回収（§14）・OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使う側の 1 か所で合わせる。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。
 
-回数切れの判定（`retry.decide`・`repo.fail_exhausted_expired`）は会議のモデルを見ないので、最後の試行の間に会議のモデルが落とされると、落とした後のモデルを一度も試さないまま `failed` になり、次の lease が無いので `_follow_downgrade` にも届かない。そこで、再試行できる失敗の回数切れ（Runner の `_settle_failed`）と lease 切れの回数切れ（§14）は、後続処理の前に `pipeline.retry_on_smaller_model` を通す。会議のモデルが、その試行のモデルより小さければ、そのモデルの `retrying` に戻す。続けるたびにモデルは必ず小さくなるので、モデルの段数を超えては続かない。試行回数は戻さない（`attempts` は旧ワーカーを見分ける番号でもある）。使ったモデルが分からないとき（`model_name` の無い手動 STT のジョブの、lease 切れと、推論の前の失敗）は戻さず、`failed` にして利用者の再試行を待つ。
+回数切れの判定（`retry.decide`・`repo.fail_exhausted_expired`）は会議のモデルを見ないので、最後の試行の間に会議のモデルが落とされると、落とした後のモデルを一度も試さないまま `failed` になり、次の lease が無いので `_follow_downgrade` にも届かない。そこで、再試行できる失敗の回数切れ（Runner の `_settle_failed`）と lease 切れの回数切れ（§14）は、後続処理の前に `pipeline.retry_on_smaller_model` を通す。会議のモデルが、その試行のモデルより小さければ、そのモデルの `retrying` に戻す。続けるたびにモデルは必ず小さくなるので、モデルの段数を超えては続かない。試行回数は戻さない（`attempts` は旧ワーカーを見分ける番号でもある）。行に `model_name` の無い手動 STT のジョブは、失敗なら `JobError.stt_model`、lease 切れなら試行が控えたモデル（`processing_jobs.attempt_stt_model`）で比べる。ワーカーごと落ちた試行は失敗を報告しないので、`handle_transcribe` がモデルを決めた直後に控え（`repo.record_attempt_stt_model`）、`lease_job` が消す。`model_name` に書かないのは、書くと次の試行の指定になり、試行の間に利用者が設定のモデルを変えても前のモデルのまま走る（消したモデルなら `MODEL_MISSING` で待ち続ける）ため。使ったモデルが分からないとき（手動 STT のジョブの、推論の前の失敗と、モデルを控える前の lease 切れ）は戻さず、`failed` にして利用者の再試行を待つ。
 
 Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は要約のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
 
@@ -3313,7 +3335,7 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | --- | --- | --- |
 | 要約（`synthesize_minutes`）で、試行が控えた版（`input_transcript_version`）が今の会議の `transcript_version` と違う | 回数を問わず `pending` に戻し、試行回数も戻す（`repo.list_expired_stale_summaries` → `repo.requeue_job`。下の 2 つより先に、lease を外す前に行う） | 合成の途中でワーカーが落ちた間に merge が版を進めていれば、古い版に対する試行である（§12.7。Runner `_on_failure` の版の比較と同じ）。回数切れで `failed` にすると会議も `failed` になり、新しい版の要約は利用者が再試行するまで作られない。版は `handle_summary` が合成の前に控え、`lease_job` が消す。控える前に落ちた試行（`NULL`）は比べず、下の規則で回数を数える（前の試行の版で比べると、落ち続ける試行を回数を戻して際限なく繰り返す）。要約をコミットした試行は対象外：`handle_summary` は要約と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`。lease は Runner の `finish_job` が外す）ので、`finish_job` の前に落ちても、この行と下の 2 つのどれにも当たらない（戻すと要約を作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る） |
 | `attempts < max_attempts` | `pending` に戻す（`repo.sweep_expired`） | ワーカーが落ちた・固まった。別のワーカーがやり直す |
-| `attempts >= max_attempts` | `failed`（`error_class = INTERNAL`）にし、`pipeline.on_job_failed()` を呼ぶ（`repo.fail_exhausted_expired`）。STT で、会議のモデルが行の `model_name` より小さければ、その前にそのモデルの `retrying` に戻す（`pipeline.retry_on_smaller_model`。§13.2） | lease 切れは Runner の失敗処理（`retry.decide` の回数判定）を通らない。回数を見ずに戻すと、実行するたびにプロセスごと落とすジョブが、サーバーを起動し直すたびに永久に実行される。`attempts` は lease のたびに進むので、上限と比べられる |
+| `attempts >= max_attempts` | `failed`（`error_class = INTERNAL`）にし、`pipeline.on_job_failed()` を呼ぶ（`repo.fail_exhausted_expired`）。STT で、会議のモデルが行の `model_name`（無ければ、試行が控えた `attempt_stt_model`）より小さければ、その前にそのモデルの `retrying` に戻す（`pipeline.retry_on_smaller_model`。§13.2） | lease 切れは Runner の失敗処理（`retry.decide` の回数判定）を通らない。回数を見ずに戻すと、実行するたびにプロセスごと落とすジョブが、サーバーを起動し直すたびに永久に実行される。`attempts` は lease のたびに進むので、上限と比べられる |
 
 `failed` になったジョブの後続処理は、ハンドラが失敗した場合（Runner の `_on_failure`）と同じ `pipeline.on_job_failed()` を通る。ジョブ種別ごとの状態は次のとおり。
 
@@ -3430,12 +3452,13 @@ async def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
 def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:
     """lease が切れ、試行回数も使い切ったジョブを failed にする。戻り値は（failed にしたもの, 落とした後のモデルの再試行に戻したもの）。
 
-    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）
+    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）。
+    行に model_name の無いジョブ（手動 STT）は、試行が控えたモデル（repo.record_attempt_stt_model）で比べる
     """
     failed: list[Job] = []
     resumed: list[Job] = []
     for job in repo.fail_exhausted_expired(conn, now):
-        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name, now)
+        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name or repo.attempt_stt_model(conn, job.id), now)
         if waiting is None:
             failed.append(job)
         else:
@@ -5724,6 +5747,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     model_name = job.model_name or meeting.stt_model_used or (ctx.models.stt.name if ctx.models.stt else None)
     if model_name is None:
         raise ModelMissingError("no STT model available")
+    if job.model_name is None:
+        # この後ワーカーごと落ちると失敗は報告されず、使ったモデルは行からも読めない。Sweeper が回数切れのときに見る（§14 _fail_exhausted）
+        async with ctx.db.write() as conn:
+            repo.record_attempt_stt_model(conn, job.id, job.lease_owner or "", job.attempts, model_name)
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
 
@@ -6640,6 +6667,8 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 | `DELETE /v1/meetings/{id}` | `If-Match` に会議の世代（`GET /meetings`・`GET /meetings/{id}` の `generation`）。会議が存在し、世代が同じ。録音（`recordings/{id}/`）を、大文字小文字だけが違う ID の別の会議と共有していない。録音を消せる | `If-Match` が無ければ 428 `VALIDATION`。会議が無い・世代が違えば 404 `NOT_FOUND`。共有していれば 422 `VALIDATION`。録音を消せなければ 500 `INTERNAL` で、会議は残る | 会議 ID だけで受けると、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す。世代が違えば指した会議はもう無い（削除は済んでいる）ので 404 を返し、途中で失敗した削除は行と世代が残るので同じ要求でやり直せる。録音を消してから会議の行を消し、どちらも同じ書き込みロックの中で行う。行を先に消すと、録音の削除に失敗した・途中で落ちたときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。行が残っていれば、もう一度の削除でやり直せる。録音が既に無いときは消せたものとして扱う（前の削除が録音を消した後に落ちた）。消せなかった理由はサーバーのログに残る（§21.1）。ディレクトリの共有は、作成時に断る（§21.2）ので、その検査より前からある行だけに起こる。実体が同じか（`samefile`）で見るので、大文字小文字を区別するファイルシステムでは断らない。作成の応答（Phase 1 §12 の契約）には世代を足さない |
 | `PUT …/notes` | `If-Match` に今の revision（`GET …/notes` の値。ノートがまだ無ければ最初の番号で、ふつうは `0`） | 無ければ 428、0 以上の 10 進数でなければ 422（どちらも `VALIDATION`）。今の revision と違えば 409 `CONFLICT_HASH_MISMATCH` | 基本設計 §14 で必須。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消し、競合の画面も出ない。`repo.put_notes` も revision を必須にし、無条件の上書きの経路を残さない。会議を削除すると、その会議の画面が使いうるどの番号よりも大きい番号を `retired_note_revisions` に控え（ノートを一度も保存していなくても控える）、同じ ID で作り直した会議のノートはそこから始める（`repo.notes_revision`。`GET` もその番号を返す）。`0` から始めると、消した会議で待っていた保存が一致し、新しいノートを上書きするか、まだ空のノートに前の内容を入れて、新しい画面の最初の保存を 409 にする。反映した要約の版 `lastAppliedSummaryVersion` は、`null` なら消し（要約を反映していない内容）、省略なら前の値のまま残す（`model_fields_set` で見分ける。`null` を省略と同じに扱うと、要約を含まない内容に置き換えても前の版が残る） |
 
+`GET …/transcript?version=` で読めるのは今の版（`meetings.transcript_version`）だけで、ほかの版は 404 `NOT_FOUND` にする。merge は残す行の `merged_version` を新しい版に付け替える（§18 `run_merge`）ので、前の版の行は残らない。空の一覧を 200 で返すと、発話の無い会議と区別できない。`version` を省略すれば今の版を返す（merge の前は版 0 で、空の一覧）。
+
 ```python
 # minutes_local/api/routes_meetings.py
 """基本設計 §14 の会議・transcript・summary・notes・settings。"""
@@ -6755,7 +6784,10 @@ async def transcript(meeting_id: str, request: Request, version: int | None = No
         m = repo.get_meeting(conn, meeting_id)
         if m is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        v = version if version is not None else m.transcript_version
+        v = m.transcript_version
+        if version is not None and version != v:
+            # 読めるのは今の版だけ（run_merge は残す行の版を新しい版に付け替える）。空の一覧を 200 で返すと、発話の無い会議と区別できない
+            return JSONResponse(error_body("NOT_FOUND", "transcript version not available"), status_code=404)
         segs = repo.list_segments(conn, meeting_id, merged_version=v)
         chunks = {c.id: c for c in repo.list_chunks(conn, meeting_id)}
         _, gaps = render_lines(conn, meeting_id, v)
@@ -7009,6 +7041,7 @@ async def exclude_failed(meeting_id: str, request: Request) -> Any:
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -7018,6 +7051,8 @@ from pydantic import BaseModel
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage.models_dir import WHISPER_MODELS, download_file, prepare_whisper_download, publish_whisper_model, whisper_files
 from .common import error_body, get_ctx
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1")
 
@@ -7066,7 +7101,10 @@ async def download(req: DownloadRequest, request: Request) -> Any:
         except Exception as e:  # noqa: BLE001 - 失敗（許可外のホストを含む）は状態として残し、GET /v1/models で見せる
             ctx.downloads.finish(req.name, str(e) or type(e).__name__)
             return
-        refresh_stt(ctx)        # 取得したモデルを選定に入れる。MODEL_MISSING で待っているジョブは次の再試行で進む
+        try:
+            refresh_stt(ctx)        # 取得したモデルを選定に入れる。MODEL_MISSING で待っているジョブは次の再試行で進む
+        except Exception:  # noqa: BLE001 - モデルは置けているので取得は成功。結果を記録しないと、いつまでも取得中に見える
+            log.exception("model %s was installed but reselecting the STT model failed", req.name)     # GET /v1/models がもう一度選び直す
         ctx.downloads.finish(req.name, None)
 
     ctx.downloads.start(req.name, run())
@@ -7727,6 +7765,9 @@ NETWORK_CALLS = {"open_connection", "open_unix_connection", "create_connection",
                  "create_subprocess_exec", "create_subprocess_shell", "urlopen",
                  "connect_ex", "sock_connect", "sock_sendto", "sendto", "sendmsg",
                  "getaddrinfo", "getnameinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getfqdn"}
+# 「from X import *」を許さないモジュール（下のモジュールも含む。asyncio.subprocess など）。NETWORK_CALLS・os の関数・socket の connect を
+# 名前だけで呼べるようにするので、呼び出しを見ても拾えない。パッケージの中のモジュールからの「import *」は、元のモジュールを検査するので見ない
+WILDCARD_FORBIDDEN = {"asyncio", "os", "socket", "_socket"}
 # subprocess で起動してよいコマンド（モジュール → argv[0] の式）。import の許可だけでは「subprocess.run(["curl", ...])」で外へ通信できる。
 # argv[0] は式の形で照合し、式に出る変数の束縛もこの値に固定する（別の値を代入した「icacls」を通さない）
 _SYSTEM32 = "Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'"
@@ -7788,6 +7829,7 @@ def _network_calls(path: Path) -> set[str]:
     """接続・子プロセスの起動。属性の呼び出し（「asyncio.open_connection」「os.system」）と、名前で import したもの
     （「from asyncio import open_connection as oc」「from os import system」。別名を問わず元の名前で数える）の両方を拾う。
     os を別名で import したもの（「import os as o」→「o.system」）も os として数える。
+    これらを持つモジュールの「import *」（WILDCARD_FORBIDDEN）は、呼び出しを名前から読めなくなるので、import そのものを数える。
     socket・_socket を import したモジュールの「.connect」も数える（受け手が socket 以外の import した名前なら数えない。
     ただし、その名前を import 以外でも束縛している・socket の別名としても import しているなら数える）。"""
     found: set[str] = set()
@@ -7822,7 +7864,9 @@ def _network_calls(path: Path) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0:
             for a in node.names:
-                if a.name in NETWORK_CALLS:
+                if a.name == "*" and (node.module or "").split(".")[0] in WILDCARD_FORBIDDEN:
+                    found.add(f"{node.module}.*")
+                elif a.name in NETWORK_CALLS:
                     found.add(a.name)
                 elif node.module == "os" and OS_PROCESS_CALLS.fullmatch(a.name):
                     found.add(f"os.{a.name}")
@@ -7999,6 +8043,24 @@ def test_network_calls_detects_from_imports(tmp_path: Path) -> None:
     found = _network_calls(src)
     # Assert: 関係の無い名前（os.path）は拾わない
     assert found == {"open_connection", "os.system", "os.spawnv", "os.popen", "os.execv"}
+
+
+@pytest.mark.parametrize(("rel", "body", "expected"), [
+    ("jobs/m.py", "from asyncio import *\nasync def f():\n    await open_connection('h', 1)\n", ["asyncio.*"]),
+    ("jobs/m.py", "from asyncio.subprocess import *\nasync def f():\n    await create_subprocess_exec('curl')\n", ["asyncio.subprocess.*"]),
+    ("jobs/m.py", "from os import *\nsystem('curl https://example.com')\n", ["os.*"]),
+    # socket の import を許した bootstrap.py でも、名前だけの呼び出し（create_connection・getaddrinfo）が読めなくなる
+    ("bootstrap.py", "from socket import *\ncreate_connection(('h', 1))\ngetaddrinfo('data.example', 80)\n", ["socket.*"]),
+    # 接続・子プロセスの関数を持たないモジュールと、パッケージの中のモジュール（それ自体を検査する）は違反にしない
+    ("jobs/m.py", "from math import *\nfrom .events import *\nx = sqrt(2)\n", []),
+])
+def test_wildcard_import_of_a_connecting_module_is_rejected(tmp_path: Path, rel: str, body: str, expected: list[str]) -> None:
+    """「from asyncio import *」は、禁止した関数を名前だけで呼べるようにする。呼び出しは属性でも名前での import でもないので、import そのものを違反にする。"""
+    # Arrange
+    src = tmp_path / "m.py"
+    src.write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders(rel, src) == [f"{rel}: {name}" for name in expected]
 
 
 def test_network_calls_detects_socket_connect(tmp_path: Path) -> None:
@@ -12196,6 +12258,26 @@ async def _merged_two_chunk_meeting(client: httpx.AsyncClient, runner: JobRunner
     return before   # type: ignore[no-any-return]
 
 
+async def test_transcript_of_a_version_that_is_not_kept_is_rejected(client: httpx.AsyncClient, runner: JobRunner) -> None:
+    """読めるのは今の版だけ（merge は残す行の版を新しい版に付け替える）。ほかの版を空の一覧の 200 で返すと、発話の無い会議と区別できない。"""
+    async def get(version: int | None = None) -> httpx.Response:
+        return await client.get("/v1/meetings/m-1/transcript", params={} if version is None else {"version": version})
+    # Arrange / Assert: merge の前（版 0）と、やり直しの途中（今の版は 1 のまま）は、今の版として読める
+    await create_meeting(client)
+    assert (await get()).status_code == 200 and (await get(0)).json() == (await get()).json()
+    before = await _merged_two_chunk_meeting(client, runner)
+    assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    assert (await get(1)).json() == before
+    # Act: やり直しの merge が版を 2 に進める
+    await runner.run_until_idle()
+    # Assert: 前の版・まだ無い版は 404。今の版は、明示しても省略と同じ
+    for version in (0, 1, 3, -1, 2**70):
+        r = await get(version)
+        assert (r.status_code, r.json()["code"]) == (404, "NOT_FOUND"), version
+    current = await get(2)
+    assert current.status_code == 200 and current.json()["segments"] and current.json() == (await get()).json()
+
+
 async def test_rerun_keeps_published_transcript_until_its_merge_replaces_it(client: httpx.AsyncClient, ctx: AppContext,
                                                                            runner: JobRunner) -> None:
     """手動 STT は公開中の segments を消さない。やり直しの結果は merge が版を上げるときに入れ替える（§12 request_rerun_stt）。"""
@@ -14200,8 +14282,8 @@ async def test_drift_samples_are_stored_and_aggregated(client: httpx.AsyncClient
         await put_chunk(client, "m-1", seq, sine_pcm(30), source="system", meta=_meta(seq, "system", -float(seq)))
 
     detail = (await client.get("/v1/meetings/m-1")).json()
-    assert detail["syncDriftMs"] is not None
-    assert detail["syncDriftMs"]["p99"] >= detail["syncDriftMs"]["p95"] >= 0
+    # mic と system の差の絶対値は 0・1・2・3。nearest-rank なので、4 件の p95・p99 はどちらも最大の値
+    assert detail["syncDriftMs"] == {"p95": 3.0, "p99": 3.0}
 
     # サーバー再起動後も SQLite から同じ値が出る（メモリ上のキャッシュを持たない）
     with ctx.db.read() as conn:
@@ -15053,6 +15135,96 @@ async def test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model
     assert (job.status, job.error_class, job.model_name) == ("retrying", "TIMEOUT", "base")
 
 
+async def _manual_job(client: httpx.AsyncClient, ctx: AppContext, max_attempts: int) -> str:
+    """無音とみなされた 1 Chunk の会議の、手動 STT のジョブ（行に model_name が無く、会議のモデルも未記録）。"""
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    await JobRunner(ctx, HANDLERS).run_until_idle()
+    job_id = (await client.post("/v1/meetings/m-1/chunks/mic/0/transcribe")).json()["jobId"]
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = ? WHERE id = ?", (max_attempts, job_id))
+        assert repo.get_job(conn, job_id).model_name is None and repo.get_meeting(conn, "m-1").stt_model_used is None
+    return str(job_id)
+
+
+async def _lose_worker(ctx: AppContext, handlers: dict) -> None:  # type: ignore[type-arg]
+    """ワーカーごと落ちた試行を作る。取り消しは Runner も記録しない（行は processing のまま残る）ので、落ちたときと同じく lease 切れで回収する。"""
+    with pytest.raises(asyncio.CancelledError):
+        await JobRunner(ctx, handlers).run_once()
+    async with ctx.db.write() as conn:
+        assert conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE status = 'processing'").rowcount == 1
+
+
+async def _lose_worker_during_inference(ctx: AppContext) -> list[str]:
+    """推論の途中で落ちた試行を作る。戻り値は使っていたモデル。"""
+    used: list[str] = []
+
+    async def lost(req: STTRequest, timeout_s: float) -> STTResult:
+        used.append(req.model_name)
+        raise asyncio.CancelledError
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ctx.stt, "transcribe", lost)
+        await _lose_worker(ctx, HANDLERS)
+    return used
+
+
+async def test_manual_job_lost_with_its_worker_tries_the_smaller_model(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider) -> None:
+    """手動 STT の最後の試行がワーカーごと落ちたときも、その間に会議のモデルが落とされていれば、落とした後のモデルで続ける。失敗は報告されないので、
+    使ったモデルを試行が控えておかないと、Sweeper は小さいモデルがあるかを決められず、Chunk を failed にして transcript の更新を止める。"""
+    # Arrange: small の最後の試行の間に、並行したジョブの OOM で会議のモデルが base に落とされ、ワーカーが落ちる
+    job_id = await _manual_job(client, ctx, max_attempts=1)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="base")
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        waiting = repo.get_job(conn, job_id)
+        assert (waiting.status, waiting.model_name) == ("retrying", "base")
+        assert repo.get_chunk(conn, waiting.chunk_id).stt_status != "failed"
+    # Act / Assert: base で終わり、transcript の版が上がる
+    await JobRunner(ctx, HANDLERS).run_until_idle()
+    assert [c.model_name for c in stt_provider.calls] == ["base"]
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, job_id).status == "completed" and repo.get_meeting(conn, "m-1").transcript_version == 2
+
+
+async def test_manual_job_lost_before_choosing_a_model_is_not_judged_by_the_previous_attempt(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """控えたモデルは、その試行だけのもの。モデルを決める前に落ちた試行を前の試行のモデルで比べると、試していない段を試したことにする。"""
+    # Arrange: 1 回目は small の推論中に落ちる。2 回目（最後）は lease した直後に落ちる
+    job_id = await _manual_job(client, ctx, max_attempts=2)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="base")
+
+    async def lost_at_once(_ctx: AppContext, _job: Job) -> str | None:
+        raise asyncio.CancelledError
+    await _lose_worker(ctx, {"transcribe_chunk": lost_at_once})
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, job_id).status == "failed"
+
+
+async def test_manual_job_uses_the_newly_selected_model_after_its_worker_was_lost(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  stt_provider: FakeSTTProvider) -> None:
+    """試行が控えたモデルは、次の試行の指定にはならない。落ちた後に利用者が設定のモデルを変えれば、手動 STT は変えた後のモデルで走る。"""
+    # Arrange
+    await _manual_job(client, ctx, max_attempts=5)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    ctx.models.stt = tiers.stt_candidate(ctx.models.tier, "tiny", None)
+    # Act
+    assert await JobRunner(ctx, HANDLERS).run_once()
+    # Assert
+    assert [c.model_name for c in stt_provider.calls] == ["tiny"]
+
+
 async def test_exhausted_job_fails_once_there_is_no_smaller_model_left(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
     """回数切れの後に続けるのは、使ったモデルより小さいモデルがある間だけ。どのモデルでも OOM になるジョブを、いつまでも実行しない。"""
     # Arrange
@@ -15355,6 +15527,34 @@ async def test_download_result_is_visible_and_reselects_the_model(client: httpx.
     assert body["downloads"] == [{"name": "base", "status": "completed", "error": None}]
     assert [m["name"] for m in body["stt"] if m["installed"] and m["selected"]] == ["base"]   # 再起動なしで使える
     assert ctx.models.stt is not None and ctx.models.stt.name == "base"
+
+
+async def test_download_finishes_even_if_the_reselection_fails(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                               caplog: pytest.LogCaptureFixture) -> None:
+    """モデルを置いた後の選び直し（refresh_stt）が失敗しても、取得は終わったと記録し、置いたモデルを残す。記録しないと、画面はいつまでも取得中のまま。"""
+    # Arrange
+    ctx.models.stt, ctx.models.installed_stt = None, set()
+
+    def fake_download(url: str, dest: Path, **_: object) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"new")
+        return dest
+
+    def failing_refresh(_ctx: AppContext) -> None:
+        raise PermissionError("models directory is not readable")
+    monkeypatch.setattr("minutes_local.api.routes_models.download_file", fake_download)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr("minutes_local.api.routes_models.refresh_stt", failing_refresh)
+        assert (await client.post("/v1/models/download", json={"kind": "stt", "name": "base"})).status_code == 202
+        await ctx.downloads.wait()
+    # Assert: 失敗は隠さずログに残す
+    assert ctx.downloads.view() == [{"name": "base", "status": "completed", "error": None}]
+    assert set(_contents(models_dir.whisper_model_dir(ctx.settings.models_dir, "base")).values()) == {b"new"}
+    assert "models directory is not readable" in caplog.text
+    # Assert: 次に設定画面を開けば選ばれる
+    body = (await client.get("/v1/models")).json()
+    assert [m["name"] for m in body["stt"] if m["installed"] and m["selected"]] == ["base"]
 
 
 async def test_download_failure_is_reported_not_lost(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16042,7 +16242,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | GPU OOM retry + ダウングレード | `test_oom_downgrades_model_per_meeting`、`test_two_jobs_failing_with_oom_on_the_same_model_downgrade_once`、`test_downgrade_starts_from_the_model_that_ran_out_of_memory`、`test_downgrade_does_not_move_waiting_jobs_to_a_larger_model`、`test_two_manual_jobs_failing_with_oom_on_the_same_model_downgrade_once`（`model_name` の無い手動 STT）、`test_oom_on_a_smaller_model_does_not_move_the_retry_to_a_larger_one`、`test_downgrade_skips_models_that_are_not_installed`、`test_provider_loads_on_the_requested_device_and_keeps_one_model`、OOM 以外で待機に戻ったジョブも落とした後のモデルで走ることは `test_job_running_during_a_downgrade_uses_the_smaller_model_next_time`・`test_leasing_does_not_move_a_job_to_a_larger_model`、落とす前から走っていたジョブの完了が元に戻さないことは `test_finished_job_does_not_undo_a_downgrade_made_while_it_ran` |
 | ワーカークラッシュ → Sweeper → 再 lease | `test_sweeper_recovers_expired_lease_and_ignores_stale_owner`、`test_pool_is_rebuilt_after_a_worker_crash`、`test_pool_is_rebuilt_after_a_timeout` |
 | 落ち続けるジョブを永久に実行しない（lease 切れの回数上限） | `test_sweeper_fails_job_whose_lease_keeps_expiring` |
-| 回数切れでも、会議が落とした後のモデルをまだ試していなければ続ける。小さいモデルが無くなれば `failed`（§13.2・§14） | `test_last_attempt_still_tries_the_smaller_model_a_peer_selected`、`test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model`、`test_exhausted_job_fails_once_there_is_no_smaller_model_left`、`test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job`、`test_unreadable_audio_is_not_retried_on_a_smaller_model` |
+| 回数切れでも、会議が落とした後のモデルをまだ試していなければ続ける。小さいモデルが無くなれば `failed`（§13.2・§14） | `test_last_attempt_still_tries_the_smaller_model_a_peer_selected`、`test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model`、`test_exhausted_job_fails_once_there_is_no_smaller_model_left`、`test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job`、`test_unreadable_audio_is_not_retried_on_a_smaller_model`。手動 STT の lease 切れは、試行が控えたモデルで比べる：`test_manual_job_lost_with_its_worker_tries_the_smaller_model`、`test_manual_job_lost_before_choosing_a_model_is_not_judged_by_the_previous_attempt`、`test_manual_job_uses_the_newly_selected_model_after_its_worker_was_lost` |
 | 合成の途中で落ちた要約は、控えた版から transcript が進んでいれば回数切れでも failed にせず戻す。版が同じ・控える前に落ちたときは回数を数える（§14・§12.7） | `test_sweep_requeues_expired_summary_only_when_transcript_advanced` |
 | 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired`、完了のイベントは `test_committed_summary_publishes_completion_even_when_finish_job_raises` |
 | merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。書き込みの前に落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
@@ -16073,7 +16273,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | LLM の応答の上限は、GPU の無い区分だけ 1,800 秒（基本設計 §12.2） | `test_llm_read_timeout_follows_the_tier` |
 | 起動時の照合は、イベントループの外で専用の枠を使って読み、止まれば打ち切ってその会議を `finalized` のまま残す（§14） | `test_resume_finalized_checks_files_off_the_event_loop_and_skips_stalled_reads`、`test_resume_finalized_stops_starting_reads_when_its_slots_are_stalled` |
 | モデル未配置で待機 → 配置後に再開 | `test_transcribe_runs_once_a_model_is_placed_after_the_server`、`test_download_result_is_visible_and_reselects_the_model` |
-| モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost` |
+| モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost`、取得の後の選び直しの失敗は `test_download_finishes_even_if_the_reselection_fails` |
 | 取り直しに失敗しても配置済みのモデルを残し、そろったときだけディレクトリごと置き換える（§10.2） | `test_failed_download_keeps_the_installed_model_unchanged`、`test_completed_download_replaces_the_whole_model`、`test_model_whose_publication_cannot_be_synced_is_rolled_back`、`test_interrupted_publication_is_settled` |
 | 読み込みの間はモデルを置き換えず、置き換えの間は読み込みを待たせる（§10.3） | `test_model_is_not_replaced_while_it_is_being_loaded`、`test_model_load_started_during_the_replacement_waits_for_it` |
 | 保存とモデルの取得は、内容とディレクトリを同期してから成功を返す（やり直しも同じ。§10・§21.2） | `test_atomic_write_syncs_the_directories_after_the_rename`、`test_atomic_write_propagates_directory_sync_failures`、`test_download_is_synced_before_and_after_it_is_published`、`test_failed_download_sync_leaves_nothing_published_and_can_be_retried`、`test_download_whose_directory_sync_fails_is_not_shown_as_installed`、`test_resend_does_not_succeed_until_the_directories_are_synced`、`test_put_of_a_chunk_registered_while_waiting_syncs_before_success`、確定は `test_finalize_does_not_verify_audio_until_its_directories_are_synced` |
@@ -16084,6 +16284,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 無音 Chunk のサンプリング STT（既定は回さない。判定は Chunk の ID で決まり、発話があれば `vad_false_negative` に数える。基本設計 §13.2） | `test_sampling_ratio_sends_silent_chunks_to_stt`、`test_sampling_is_decided_by_the_chunk_id` |
 | VAD false negative の手動 STT（merge の実行中に受け付け・完了しても、作り直した merge が入れる） | `test_manual_transcribe_of_skipped_chunk_reaches_the_transcript`、`test_manual_transcribe_is_refused_unless_the_chunk_is_skipped`、`test_manual_transcribe_is_refused_before_the_transcript_exists`、`test_manual_stt_committed_during_merge_schedules_followup_merge`、`test_manual_stt_finishing_after_running_merge_remerges` |
 | 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent`、`test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_finds_silent` |
+| transcript は今の版だけを返し、残っていない版は 404 にする（§21.3） | `test_transcript_of_a_version_that_is_not_kept_is_rejected` |
 | 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed`、`test_exclude_failed_is_refused_while_recording_and_upload_continues` |
 | 会議の削除は録音を消せるまで終わらない（消せなければ会議が残り、やり直せる。確認項目書 DL-01）。途中で失敗した削除の後、無くなった録音は一覧で `registered: false` になり、送り直しで直せる（§21.2）。送り直した削除は、作り直した会議を消さない | `test_delete_keeps_the_meeting_until_its_recordings_are_removed`、`test_chunk_list_does_not_report_removed_audio_as_registered`、`test_chunk_list_reports_audio_marked_missing_as_unregistered`、`test_delete_interrupted_after_removing_recordings_can_be_retried`、`test_delete_resent_after_recreation_keeps_the_new_recording`、`test_delete_requires_the_generation` |
 | 大文字小文字だけが違う ID は、録音のディレクトリが同じになるときだけ断り、録音のディレクトリを共有する会議を消さない | `test_create_rejects_an_id_that_differs_only_in_case`、`test_create_accepts_a_case_variant_that_has_its_own_directory`、`test_delete_does_not_remove_recordings_shared_with_another_meeting` |

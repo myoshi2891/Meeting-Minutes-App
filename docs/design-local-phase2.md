@@ -278,7 +278,7 @@ Apple Silicon は統合メモリのため `tier` は物理メモリで判定す�
 
 ## 7.3 ダウングレード
 
-GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も、lease 切れ・時間切れ・利用者の再試行で待機に戻ったジョブも含む。会議のモデルをもう 1 段落とすことはしない）。最初に落とすときは、OOM になったジョブが使ったモデルの 1 段下にする（ジョブを作った後に設定のモデルが変わっていても、今の設定からは決めない）。試行回数を使い切っていても、落とした後のモデルをまだ試していなければ `failed` にせず、そのモデルで続ける（会議が選んだモデルを試さないまま、その Chunk が merge を止めないため。続けるたびにモデルは小さくなるので、段数を超えては続かない）。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
+GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も、lease 切れ・時間切れ・利用者の再試行で待機に戻ったジョブも含む。会議のモデルをもう 1 段落とすことはしない）。最初に落とすときは、OOM になったジョブが使ったモデルの 1 段下にする（ジョブを作った後に設定のモデルが変わっていても、今の設定からは決めない）。試行回数を使い切っていても、落とした後のモデルをまだ試していなければ `failed` にせず、そのモデルで続ける（会議が選んだモデルを試さないまま、その Chunk が merge を止めないため。続けるたびにモデルは小さくなるので、段数を超えては続かない）。ワーカーごと落ちた試行も同じで、手動 STT のように行にモデルの指定が無いジョブは、試行が使うモデルを推論の前に控えておき、それと比べる。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
 
 ## 7.4 モデルファイルの配置と取得 ── Zero External Data Egress の唯一の例外
 
@@ -463,7 +463,8 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
   duration_ms   INTEGER,                                   -- 実測記録（§6）
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
-  input_transcript_version INTEGER                         -- 要約の試行が合成に使う transcript の版（§12.7。lease で消す）
+  input_transcript_version INTEGER,                        -- 要約の試行が合成に使う transcript の版（§12.7。lease で消す）
+  attempt_stt_model TEXT                                   -- model_name の無い STT（手動 STT）の試行が使うモデル（§7.3。lease で消す）
 );
 -- v4.0 §47 / §58 の部分一意インデックスは SQLite でもそのまま書ける
 CREATE UNIQUE INDEX IF NOT EXISTS uq_transcribe_job
@@ -661,7 +662,8 @@ SET status = 'leased',
     lease_owner = :owner,
     attempts = attempts + 1,
     updated_at = :now,
-    input_transcript_version = NULL       -- 前の試行が控えた版を引き継がない（§12.7）
+    input_transcript_version = NULL,      -- 前の試行が控えた版を引き継がない（§12.7）
+    attempt_stt_model = NULL              -- 同じく、前の試行が使ったモデル（§7.3）
 WHERE id = (
   SELECT id FROM processing_jobs
   WHERE status IN ('pending', 'retrying')
@@ -1092,7 +1094,7 @@ Phase 1 §12 のエンドポイントは変更しない。以下を追加する�
 | `GET` | `/v1/meetings` | 一覧（status、作成日時、世代 `generation`） | `200` |
 | `GET` | `/v1/meetings/{id}` | 詳細（status、chunk 数、ジョブ集計、モデル） | `200 MeetingDetailResponse` |
 | `DELETE` | `/v1/meetings/{id}` | 会議と録音ファイルの削除（確認付き）。`If-Match: <generation>` 必須（`GET` で読んだ世代。無ければ `428`、違えば `404`。応答が失われて送り直した削除が、同じ ID で作り直した会議を消さない）。録音を消せなければ `500` で会議を残し、もう一度の削除でやり直せる（残った会議の、無くなった録音は `GET /chunks` が `registered: false` で返す）。大文字小文字だけが違う ID の会議と録音のディレクトリを共有していれば `422` で断る（詳細設計 server §21.3） | `204` |
-| `GET` | `/v1/meetings/{id}/transcript?version=` | 確定 transcript（既定は最新版） | `200 TranscriptResponse` |
+| `GET` | `/v1/meetings/{id}/transcript?version=` | 確定 transcript（既定は最新版）。残しているのは最新版だけなので、ほかの版を指定すると `404` | `200 TranscriptResponse` |
 | `GET` | `/v1/meetings/{id}/segments?includeRejected=` | Merger 前の全セグメント（デバッグ・重複確認用） | `200` |
 | `GET` | `/v1/meetings/{id}/summary?version=` | AI 議事録 | `200 SummaryResponse` |
 | `POST` | `/v1/meetings/{id}/summary/regenerate` | 再生成（新 version）。STT の再実行の途中なら、その merge の後に始める（§12.7） | `202 { jobId }` |
