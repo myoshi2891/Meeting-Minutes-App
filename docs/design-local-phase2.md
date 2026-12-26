@@ -439,7 +439,8 @@ v4.0 §74 との差分：`upload_status` は「サーバーに届いた時点で
 ```sql
 -- 004_processing_jobs.sql
 CREATE TABLE IF NOT EXISTS processing_jobs (
-  id            TEXT PRIMARY KEY,
+  creation_seq  INTEGER PRIMARY KEY AUTOINCREMENT,  -- 作った順の番号。消した行の番号も使い回さない（画面が、作り直したジョブと入れ替えるのに使う）
+  id            TEXT NOT NULL UNIQUE,
   meeting_id    TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
   chunk_id      TEXT REFERENCES audio_chunks(id) ON DELETE CASCADE,
   job_type      TEXT NOT NULL
@@ -680,7 +681,7 @@ RETURNING id, meeting_id, chunk_id, job_type, attempts, model_name;
 | heartbeat | `processing` 中のワーカーは 60 秒ごとに `UPDATE ... SET lease_until = now + 300000 WHERE id = ? AND lease_owner = ?` を発行する。STT 1 Chunk は通常 5 分未満だが、CPU-only の large モデルなど長時間の場合に備える。延長の書き込みが失敗しても（DB のロック・ディスク満杯）記録して次の周で続ける（1 回の失敗でやめると、走っているジョブの lease が切れて二重に実行される） |
 | Sweeper | 30 秒ごとに `status IN ('leased','processing') AND lease_until < now` を `pending` に戻し、`last_error = 'lease expired'` を記録する。起動時にも 1 回実行する（§5.3）。**先に、lease の切れた要約（`synthesize_minutes`）のうち、合成に使った transcript の版（ハンドラが控えた入力の版）が今の版より古いものを、回数を見ずに `pending` に戻し、その試行の回数を返す**（古い版に対する試行なので数えない。`failed` にすると会議も `failed` になり、新しい版の要約が利用者の再試行まで作られない。Runner の失敗時の版の比較と同じ。詳細設計 server `sweeper.sweep_once`・§12.7）。**この例外に当たらず `attempts >= max_attempts` のものは `pending` に戻さず `failed`（`error_class = INTERNAL`）にし、ハンドラの失敗と同じ後続処理を行う**（会議のモデルが、その試行のモデルより小さく落とされていた STT は、落とした後のモデルで続ける。§7.3）。lease 切れはワーカーがジョブを抱えたまま落ちたことを意味し、Runner の回数判定を通らない。回数を見ずに戻すと、実行するたびにプロセスを落とすジョブ（メモリ不足で OS に止められる等）が再起動のたびに永久に実行される |
 | 二重実行 | Sweeper で戻された後に旧ワーカーが完了報告を送ってきた場合、`UPDATE ... WHERE id = :id AND lease_owner = :owner AND attempts = :attempts` が 0 行になるため無視される。§9.2 の `RETURNING` が返す `attempts` を fencing token としてワーカーが持ち回り、完了報告と結果の書き込みの両方に付ける |
-| 結果の書き込み | 結果の書き込みと完了報告は別のトランザクションである。ハンドラは 1 つの書き込みトランザクションで、先に `SELECT 1 FROM processing_jobs WHERE id = :id AND lease_owner = :owner AND attempts = :attempts AND status IN ('leased','processing')` を検証し、0 行なら何も書かずに結果を破棄する（lease した直後の `leased` も、`mark_processing` の後の `processing` も正規の実行中として通す。失効した旧ワーカーは状態ではなく `lease_owner` と `attempts` で弾く。詳細設計 server `repo.lease_is_current`）。通れば、その Chunk の `transcript_segments` を新しい結果で置き換え、Chunk を `completed` にする。Chunk がまだ `completed` でなく、merge を通った行（STT 再実行が残した前の結果。§10.5）も無く、会議に実行中（`leased` / `processing`）の merge も無ければ消してから入れる。既に `completed`、または merge を通った行があれば、前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（§8.6。merge が失敗しても公開中の版は欠けない）。初めて完了する Chunk（手動 STT の無音 Chunk）でも、実行中の merge があれば同じく `staged_segments` に置く。その merge が版を書いた後に直接 `transcript_segments` へコミットすると版に入らず、merge ジョブも一意制約で作り直せないため、結果が transcript から漏れる。staged に置いた結果は、Runner が merge の完了を記録するときに入れ替え待ち（`segment_replacements` の行）を見て、残っていれば merge を作り直し、その merge が入れ替えて版を上げる（詳細設計 server §14）。完了報告（ジョブの `completed`）はその後に Runner が上記の fencing 付き UPDATE で行う。検証によって、lease 失効後の旧ワーカーが `INSERT OR IGNORE` で `UNIQUE (chunk_id, segment_index)` を先に埋め、正規の再試行（`attempts` が進んだ側）の結果が無視される事態を防ぐ。同一 attempt の重複報告は `UNIQUE` + `INSERT OR IGNORE` で冪等のまま（Invariant 5）。2 つのトランザクションの間で lease が切れると、Sweeper が回数に応じてジョブを `pending` に戻すか `failed` にする（Chunk は `completed` のまま）。どちらでも、やり直した attempt が segments を置き換えるので前の結果と混ざらない。`failed` なら再試行か除外で収束し、除外しても Chunk は `completed` なので gap にならない。前の結果で merge が終わっていた場合は、置き場への書き込みと同じトランザクションで完了済みの merge ジョブを消して作り直し、その merge が入れ替えて transcript の版を上げる（詳細設計 §14） |
+| 結果の書き込み | 結果の書き込みと完了報告は別のトランザクションである。ハンドラは 1 つの書き込みトランザクションで、先に `SELECT 1 FROM processing_jobs WHERE id = :id AND lease_owner = :owner AND attempts = :attempts AND status IN ('leased','processing')` を検証し、0 行なら何も書かずに結果を破棄する（lease した直後の `leased` も、`mark_processing` の後の `processing` も正規の実行中として通す。失効した旧ワーカーは状態ではなく `lease_owner` と `attempts` で弾く。詳細設計 server `repo.lease_is_current`）。通れば、その Chunk の `transcript_segments` を新しい結果で置き換え、Chunk を `completed` にする。Chunk がまだ `completed` でなく、merge を通った行（STT 再実行が残した前の結果。§10.5）も無く、会議に実行中（`leased` / `processing`）の merge も無ければ消してから入れる。既に `completed`、または merge を通った行があれば、前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（§8.6。merge が失敗しても公開中の版は欠けない）。初めて完了する Chunk（手動 STT の無音 Chunk）でも、実行中の merge があれば同じく `staged_segments` に置く。その merge が版を書いた後に直接 `transcript_segments` へコミットすると版に入らず、merge ジョブも一意制約で作り直せないため、結果が transcript から漏れる。staged に置いた結果は、Runner が merge の完了を記録するときに入れ替え待ち（`segment_replacements` の行）を見て、残っていれば merge を作り直し、その merge が入れ替えて版を上げる（詳細設計 server §14）。完了報告（ジョブの `completed`）はその後に Runner が上記の fencing 付き UPDATE で行う。検証によって、lease 失効後の旧ワーカーが `INSERT OR IGNORE` で `UNIQUE (chunk_id, segment_index)` を先に埋め、正規の再試行（`attempts` が進んだ側）の結果が無視される事態を防ぐ。同一 attempt の重複報告は `UNIQUE` + `INSERT OR IGNORE` で冪等のまま（Invariant 5）。2 つのトランザクションの間で lease が切れると、Sweeper が回数に応じてジョブを `pending` に戻すか `failed` にする。STT と要約はこれを避けるため、結果と同じトランザクションでジョブも `completed` にする（詳細設計 server `repo.mark_job_committed`。lease は完了報告が外す）。Sweeper はコミット済みの行を拾わず、結果のある Chunk のジョブが `failed` になって merge を止めることもない。撮り直しでは、やり直した attempt が segments を置き換えるので前の結果と混ざらない。前の結果で merge が終わっていた場合は、置き場への書き込みと同じトランザクションで完了済みの merge ジョブを消して作り直し、その merge が入れ替えて transcript の版を上げる（詳細設計 §14） |
 
 ## 9.4 Retry 分類とバックオフ
 
@@ -692,7 +693,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
 | `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない。詳細設計 server §11 `ReadSlotBusyError`）。例外は STT が Overlap に使う前の Chunk の読み取りで、打ち切り・枠が無いときとも待たず、再試行にもせず、Overlap なしで続ける（§10.3。詳細設計 server §20 `handle_transcribe`） |
-| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致、ファイルを読めない（権限・I/O エラー。読み取りの打ち切りは `TIMEOUT`） | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
+| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致、ファイルを読めない（権限・I/O エラー。読み取りの打ち切りは `TIMEOUT`） | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23）。同じ内容の再 PUT で録音が戻ったら、このエラーで `failed` になっていた VAD・STT を自動で待機に戻す（除外した STT は戻さない。詳細設計 server §14） |
 | `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | **no**（再生成は要約の合成の中で 1 回だけ） | 再生成時は temperature を下げる。2 回目失敗で `failed`。ジョブとしては再試行しない（再試行すると、もう一度 2 回生成する。詳細設計 server §11 `SchemaValidationError`） |
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
 | `INTERNAL` | その他例外 | yes | backoff |
@@ -750,8 +751,8 @@ stateDiagram-v2
 
 | 項目 | 内容 |
 | --- | --- |
-| 入力 | `audio_chunks` 1 行（`local_path`、`sha256`、`start_offset_ms`、`source`）と、同一 `source` の直前 Chunk（Overlap 用、存在すれば） |
-| 前処理 | (1) ファイルの SHA-256 を再計算し `sha256` と照合。不一致は `INVALID_AUDIO`（non-retryable）。(2) WAV ヘッダ検証（Phase 1 §16 と同じ 13 フィールド）。(3) 直前 Chunk の末尾 3 秒（48,000 サンプル）を先頭に連結 |
+| 入力 | `audio_chunks` 1 行（`local_path`、`sha256`、`start_offset_ms`、`source`）と、同一 `source` の直前 Chunk（Overlap 用。存在し、終わりが今の Chunk の始まりと一致すれば。§10.3） |
+| 前処理 | (1) ファイルの SHA-256 を再計算し `sha256` と照合。不一致は `INVALID_AUDIO`（non-retryable）。(2) WAV ヘッダ検証（Phase 1 §16 と同じ 13 フィールド）。(3) 続いている直前 Chunk があれば、その末尾 3 秒（48,000 サンプル）を先頭に連結（§10.3） |
 | 実行 | faster-whisper `WhisperModel.transcribe()`。モデルは `meetings.stt_model_used`（未設定なら `capabilities` の推奨）。プール内でモデルはプロセスごとに 1 回ロードしキャッシュする |
 | 後処理 | Overlap 分のセグメントを除去（§10.3）、絶対時刻へ補正、`confidence` 算出（§10.4）、`transcript_segments` へ `INSERT OR IGNORE` |
 | 出力 | `audio_chunks.stt_status = 'completed'`、`processing_jobs.duration_ms`、`usage_metrics(stt_seconds, stt_duration_ms)` |
@@ -771,11 +772,11 @@ stateDiagram-v2
 
 ## 10.3 Overlap の扱い
 
-v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ（1 ms 未満の端数は付けない。付けると、整数の `prefix_ms` と付けた長さが食い違う）、前 Chunk が無い（最初の Chunk）・読めない・読み取りを打ち切った・読み取りの枠が無かったときは 0（Overlap なしで続ける。§9.4）。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
+v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ（1 ms 未満の端数は付けない。付けると、整数の `prefix_ms` と付けた長さが食い違う）、前 Chunk が無い（最初の Chunk）・前 Chunk の終わりが今の Chunk の始まりと一致しない・読めない・読み取りを打ち切った・読み取りの枠が無かったときは 0（Overlap なしで続ける。§9.4）。離れた音声をつなぐと、またいだセグメントの時刻が録音の無い区間に入り、離れた発話が 1 つの文になる。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
 
 ```mermaid
 flowchart LR
-    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・読めない・枠が無ければ 0）"] --- B["Chunk N（30s）"]
+    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・続いていない・読めない・枠が無ければ 0）"] --- B["Chunk N（30s）"]
     A -.->|"連結して STT 入力（30s + P）"| C["セグメント列"]
     C --> D{"end ≤ P?"}
     D -->|yes| E["捨てる<br/>（N-1 が担当済み。P = 0 なら長さ 0 のものだけ）"]
@@ -1116,6 +1117,8 @@ export type MeetingStatusV2 =
 
 export interface JobSummary {
   readonly jobId: string;
+  /** ジョブを作った順の番号（processing_jobs.creation_seq）。作り直したジョブの番号は、消えた前のジョブより必ず大きい */
+  readonly creationSeq: number;
   readonly jobType: JobType;
   readonly status: JobStatus;
   readonly chunkId: string | null;
