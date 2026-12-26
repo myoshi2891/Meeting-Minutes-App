@@ -15,7 +15,7 @@
 
 | 区分 | ファイル | 内容 |
 | --- | --- | --- |
-| 変更禁止 | `api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py`、`storage/model_lock.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
+| 変更禁止 | `api/routes_models.py`、`api/sse.py`、`api/common.py`、`db/connection.py`、`db/migrate.py`、`db/repo.py`、`jobs/retry.py`、`jobs/sweeper.py`、`jobs/events.py`、`jobs/context.py` 以外の `jobs/*`、`stt/provider.py`、`stt/fake_provider.py`、`stt/executor.py`、`stt/worker.py`、`stt/faster_whisper_provider.py`、`stt/overlap.py`、`stt/confidence.py`、`vad/*`、`merge/normalize.py`、`merge/dedupe.py`、`llm/*`（`prompts.py` 以外）、`hw/*`、`storage/models_dir.py`、`storage/model_lock.py`、`storage/deletion.py` | Phase 2 のまま。Phase 1 §12・Phase 2 §14 の API 契約はレスポンス形状を変えない（追加のみ） |
 | 変更（全文再掲） | `pyproject.toml`（§1.1）、`config.py`、`db/models.py`、`jobs/context.py`、`jobs/pipeline.py`、`jobs/runner.py`、`jobs/handlers.py`、`merge/merger.py`、`llm/prompts.py`、`storage/files.py`、`api/app.py`、`api/routes_phase1.py`、`api/routes_meetings.py`、`api/routes_jobs.py`、`bootstrap.py`、`__main__.py` | §4〜§22 で全文を示す |
 | 新規 | `db/migrations_phase3.py`、`db/repo_phase3.py`、`jobs/live.py`、`jobs/scheduler.py`、`diarization/*`、`merge/echo.py`、`stt/language.py`、`storage/codec.py`、`storage/backup.py`、`storage/rebuild.py`、`auth/users.py`、`auth/tls.py`、`api/routes_phase3.py` | — |
 
@@ -136,7 +136,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * バックアップは `.part` に書いてから名前を付け替える。書きかけ・失敗したファイルは正規の名前では残らず、復元元にも世代管理の対象にもならない
 * 起動時 `PRAGMA integrity_check`。`ok` 以外なら、壊れたファイルを `minutes.sqlite.corrupt-{epoch}` に退避し、**検査に通る最も新しいバックアップ**を復元して開く（最新が壊れている・このアプリのスキーマ（`schema_version`）を持たなければ 1 つ古いものへ下がる）。使えるバックアップが 1 つもなければ**空の DB で起動する**（起動を止めない。サーバーが動いていなければブラウザは Chunk を送れない）
 * 復元の直後に、録音ファイルから DB にない会議と Chunk を作り直す（下の rebuild と同じ処理を `build_context` が自動で行う）。バックアップより後に録音した会議は DB にないが、ファイルは残っているためである。作り直した会議は transcript から処理し直す。バックアップより後の要約とノートは失われる。バックアップより後に行った手動の文字起こし（無音と判定した Chunk の手動 STT。`POST .../chunks/{source}/{sequenceNo}/transcribe`）も失われ、その Chunk は `skipped` のまま残る（バックアップの時点で STT の前なら、処理し直しで再び `skipped` になる）。手動の STT はもう一度実行する。起動時に、復元元と作り直した件数を標準エラーに警告として出す（黙って古い状態に戻さない）
-* `doctor --rebuild`：`recordings/` を走査し、`meeting.json`（finalize 時に書く。Phase 1 §13 の規約を Phase 3 で実装）と WAV/FLAC ヘッダから `meetings` / `audio_chunks` の欠損行を再構築する。既存行は上書きしない。**serve が動いているデータディレクトリには実行しない**（ロックが取れなければ終了コード 1。同じ Chunk の行を 2 つのプロセスが作り合う）
+* `doctor --rebuild`：`recordings/` を走査し、`meeting.json`（finalize 時に書く。Phase 1 §13 の規約を Phase 3 で実装）と WAV/FLAC ヘッダから `meetings` / `audio_chunks` の欠損行を再構築する。既存行は上書きしない。会議の削除の途中で退けた録音（`recordings/.deleted/`。Phase 2 §10.4）は、走査の前に、会議の行が残っていれば元へ戻し、無ければ消す（会議として復元しない）。**serve が動いているデータディレクトリには実行しない**（ロックが取れなければ終了コード 1。同じ Chunk の行を 2 つのプロセスが作り合う）
 * 再構築した会議の状態：`meeting.json` に有効な終了時刻（`endedAtEpochMs`。SQLite INTEGER に収まる 0 以上の整数）があれば `finalized`（確定済み。serve の起動時にジョブを作る）、作成時の控えのまま（終了時刻なし）なら **`recording`** に戻す。確定前の会議を `finalized` にすると、ブラウザが持っている未送信の Chunk の PUT を 409 で断ってしまう（Recording-First）。`recording` に戻せば、Phase 1 の Recovery が残りを送って確定する。`meeting.json` が読めない（無い・壊れている）会議と、終了時刻が不正な値（範囲外・整数でない。控えが壊れた印）の会議も `recording` にする。確定したかが分からず、`finalized` にすると、まだ送信中のブラウザの Chunk を断る（録音を失う側に倒さない）。ブラウザが確定を終えていた会議は `recording` のまま止まり、文字起こしされない（既知の制限。サーバー側に確定を進める経路は無く、利用者の判断を待つ。PROGRESS「次の作業」）。確定前に取ったバックアップから戻した会議は、行が `recording` などの確定前の状態で残る。確定時の控えがあれば、既存の行も `finalized` に進め、欠けている終了時刻などを控えから補う（ブラウザは確定を終えて再送しないので、そのままでは `resume_finalized` が拾わない）
 * 逆同期：`GET /chunks` は `save_status='missing'` の Chunk を `registered=false` で返す（Phase 1 契約の `registered` フィールドの意味の範囲内）。ブラウザ側が IndexedDB の Blob から再 PUT する（client 文書 §6）
 
@@ -3127,6 +3127,7 @@ from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from .codec import AudioCodec
+from .deletion import DELETED_DIR, settle_deletions
 from .files import WAV_HEADER_BYTES, build_wav, parse_wav_header, sha256_hex, write_atomic
 from .files import meeting_dir as meeting_rel_dir
 
@@ -3375,6 +3376,12 @@ def _relink_chunk(conn: sqlite3.Connection, data_dir: Path, chunk: AudioChunk, f
     return True
 
 
+def _meeting_dirs(recordings: Path) -> list[Path]:
+    """recordings/{userId}/{meetingId}/ の一覧。削除の途中で退けた録音（recordings/.deleted/{世代}/。Phase 2 §10.4）は会議ではないので除く
+    （読むと、削除した会議を「.deleted」という利用者の会議として復元する）。"""
+    return sorted(p for p in recordings.glob("*/*") if p.is_dir() and p.parent.name != DELETED_DIR)
+
+
 def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) -> RebuildReport:
     """recordings/{userId}/{meetingId}/ を走査し、DB にない会議と Chunk の行を作る。既存の行は上書きしない。
 
@@ -3396,7 +3403,9 @@ def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) 
     recordings = data_dir / "recordings"
     if not recordings.exists():
         return report
-    for meeting_dir in sorted(p for p in recordings.glob("*/*") if p.is_dir()):
+    # 途中で落ちた会議の削除を先に決着させる。退けたままだと、行の残っている会議の録音が見つからず、下で missing にしてしまう
+    settle_deletions(conn, recordings, lambda m: data_dir / meeting_rel_dir(m.id, m.local_user_id))
+    for meeting_dir in _meeting_dirs(recordings):
         # 利用者はディレクトリの階層で決める（ファイルの置き場所と local_user_id を食い違わせない）
         user_id, meeting_id = meeting_dir.parent.name, meeting_dir.name
         meta = _load_snapshot(meeting_dir / "meeting.json")
@@ -3498,7 +3507,7 @@ def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) 
                 repo.update_chunk(conn, c.id, save_status="missing")
                 report.chunks_marked_missing += 1
     # 既存の会議も含めて数える（doctor --rebuild をやり直しても、見えないままの会議を報告し続ける）
-    owners = {p.parent.name for p in recordings.glob("*/*") if p.is_dir()} - {LOCAL_USER_ID}
+    owners = {p.parent.name for p in _meeting_dirs(recordings)} - {LOCAL_USER_ID}
     report.owners_without_user = sorted(
         o for o in owners if conn.execute("SELECT 1 FROM users WHERE id = ?", (o,)).fetchone() is None
     )
@@ -4146,7 +4155,7 @@ async def _settle_registered_chunk(ctx: AppContext, conn: sqlite3.Connection, me
                                    checked: bool) -> AudioChunk | JSONResponse:
     """登録済みの Chunk の録音が確かにある状態にして、その行を返す。書き込みロックの中で呼ぶ。data は同じ内容（呼び出し側が sha256 の一致を確かめた）。
 
-    checked は、このファイルをロックの前に照合して無事だったか。無事でも、照合の後に削除が途中で失敗すると行は残って録音だけが欠けるので、
+    checked は、このファイルをロックの前に照合して無事だったか。無事でも、照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、
     有無は見直す。無い・壊れていれば WAV として書き戻す（修復・逆同期。§2.4。確定後の会議でも受け付ける）。圧縮済みだった Chunk も WAV に戻し、
     圧縮済みのパスへ WAV を書かない。戻り値の JSONResponse は返すべき失敗の応答（ディスク満杯）
     """
@@ -4188,7 +4197,7 @@ async def list_chunks(meeting_id: str, request: Request) -> Any:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         chunks = repo.list_chunks(conn, meeting_id)
-    # 録音が無い Chunk（途中で失敗した削除は行を残す。§21.3）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
+    # 録音が無い Chunk（手で消した・記憶装置の故障など。行は残る）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
     # この一覧で送り直す Chunk を決める。行があるだけで true にすると、送り直さないまま手元の録音を消し、直せなくなる
     gone = {c.id for c in await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, chunks)}
     return {"meetingId": meeting_id, "chunks": [
@@ -4245,7 +4254,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         stored = repo.list_chunks(conn, meeting_id)
         if current.status in OPEN_STATUSES and {(c.id, c.sha256) for c in stored} != {(c.id, c.sha256) for c in chunks}:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
-        # 照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける。ファイルが残っているかをロックの中で確かめ直す（Phase 2 §21.2）。
+        # 照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。ファイルが残っているかをロックの中で確かめ直す（Phase 2 §21.2）。
         # 欠けた Chunk は missing にし、GET /chunks が registered=false を返してブラウザに再送させる（§2.4 逆同期）
         gone = await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, stored)
         if gone:
@@ -4285,7 +4294,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 ## 20.3 会議ルート `api/routes_meetings.py`（変更）
 
-変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま。確定前の会議は 422）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。削除（`If-Match` に会議の世代が必須。録音を消してから会議の行を消す。消せなければ 500 で会議が残る）とノートの `If-Match`（必須。無ければ 428。最初の番号は `GET` が返す）、transcript の `version`（今の版だけ。ほかは 404）は Phase 2 §21.3 と同じで、消すディレクトリだけが利用者階層（`recordings/{userId}/{meetingId}`）になる。
+変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま。確定前の会議は 422）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。削除（`If-Match` に会議の世代が必須。録音を `recordings/.deleted/` へ退け、会議の行の削除が確定してから消す。途中で失敗しても、残った会議の録音は欠けない。Phase 2 §10.4）とノートの `If-Match`（必須。無ければ 428。最初の番号は `GET` が返す）、transcript の `version`（今の版だけ。ほかは 404）は Phase 2 §21.3 と同じで、消すディレクトリだけが利用者階層（`recordings/{userId}/{meetingId}`）になる。
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -4293,9 +4302,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -4307,6 +4314,7 @@ from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..jobs import live, pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
+from ..storage import deletion
 from ..storage.files import meeting_dir
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
 from .routes_jobs import job_events, jobs_event
@@ -4374,37 +4382,40 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
-def _remove_recordings(path: Path) -> None:
-    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return
-    shutil.rmtree(path)
-
-
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[str | None, Header()] = None) -> Response:
     ctx = get_ctx(request)
     # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
     if if_match is None:
         return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
-    async with ctx.db.write() as conn:
-        m = repo.get_meeting(conn, meeting_id)
-        if m is None or m.generation != if_match:
-            # 世代が違えば、指した会議はもう無い（削除は済んでいる）。途中で失敗した削除は行と世代が残るので、同じ要求でやり直せる
-            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        recordings = ctx.settings.data_dir / meeting_dir(meeting_id, m.local_user_id)
-        if any(same_directory(recordings, ctx.settings.data_dir / meeting_dir(v.id, v.local_user_id))
-               for v in repo.list_case_variants(conn, meeting_id)):
-            # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
-            # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ（Phase 2 §21.3 と同じ）
-            return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
-        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
-        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
-        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
-        _remove_recordings(recordings)
-        repo.delete_meeting(conn, meeting_id)
+    recordings_dir = ctx.settings.recordings_dir
+    moved: Path | None = None      # 退けた録音の元の場所
+    try:
+        async with ctx.db.write() as conn:
+            m = repo.get_meeting(conn, meeting_id)
+            if m is not None and m.generation == if_match:
+                recordings = ctx.settings.data_dir / meeting_dir(meeting_id, m.local_user_id)
+                if any(same_directory(recordings, ctx.settings.data_dir / meeting_dir(v.id, v.local_user_id))
+                       for v in repo.list_case_variants(conn, meeting_id)):
+                    # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
+                    # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ（Phase 2 §21.3 と同じ）
+                    return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
+                # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
+                # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                repo.delete_meeting(conn, meeting_id)
+                deletion.set_aside(recordings_dir, recordings, m.generation)
+                moved = recordings
+            elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
+                # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
+                return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+    except BaseException:
+        # 失敗（COMMIT の失敗を含む）で会議の行は残った。ロックは外れているが、ここまで await を挟まないので、ほかの要求・ジョブは割り込まない
+        if moved is not None:
+            deletion.put_back(recordings_dir, moved, if_match)
+        raise
+    # ここから先に失敗しても会議は残らない。500 を返し、録音は退けたまま残る（同じ要求の送り直しか、次の起動で消す）
+    await ctx.db.flush()
+    deletion.discard(recordings_dir, if_match)
     return Response(status_code=204)
 
 
@@ -5850,7 +5861,7 @@ Phase 2 §22 からの変更点。
 | 場面 | 動作 |
 | --- | --- |
 | `build_context`：DB が壊れている | `open_database_with_recovery` が退避と復元を行い（§17）、マイグレーションの後で `rebuild` が録音ファイルから行を作り直す（§18）。結果は `AppContext.recovery`。正常なら `None` |
-| `serve` | ロック → 一時ディレクトリ（`{dataDir}/tmp`）を空にする → 途中で落ちたモデルの取得の後始末（Phase 2 §10.2） → `build_context` → 復旧していれば警告を標準エラーに出す → 以降は Phase 2 と同じ（bind → トークン → sweep → `resume_finalized` → Runner・Sweeper・定期処理のループ。Sweeper には話者分離が有効かを添えた後続処理を渡す。§8）。復旧で `finalized` に戻った会議は `resume_finalized` がジョブを作る |
+| `serve` | ロック → 一時ディレクトリ（`{dataDir}/tmp`）を空にする → 途中で落ちたモデルの取得の後始末（Phase 2 §10.2） → `build_context` → 復旧していれば警告を標準エラーに出す → 以降は Phase 2 と同じ（bind → トークン → 途中で落ちた会議の削除の後始末（Phase 2 §10.4） → sweep → `resume_finalized` → Runner・Sweeper・定期処理のループ。Sweeper には話者分離が有効かを添えた後続処理を渡す。§8）。復旧で `finalized` に戻った会議は `resume_finalized` がジョブを作る |
 | `doctor`（serve が動いていない） | ロックを取り、`build_context(recover=True)`。壊れた DB はここでも復旧する |
 | `doctor`（serve が動いている） | ロックが取れないので `build_context(recover=False)`。使用中の DB を退避・復元しない。DB が開けなければ「サーバーを再起動して復旧する」と出して終了コード 1 |
 | `doctor --rebuild` | ロックが取れなければ何もせず終了コード 1（「サーバーを止めてから」）。取れたら `rebuild` を実行して件数を出す。`users` に行の無い所有者の会議があれば、その ID と手順（置き換える前に今の DB を `-wal`・`-shm` ごと `{dataDir}` の直下で別名へ移す）を警告し、選んだバックアップの後のノートと要約は移したファイルを戻さない限り失われる。戻すときはサーバーを止め、置き換えた DB を `-wal`・`-shm` ごと別名へ移してから戻すことも示す（`_warn_unowned`。§2.5） |
@@ -6151,6 +6162,8 @@ from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_li
 from .config import NetworkDataDirError, Settings, settings_from_env
 from .db.models import Job
 from .storage.backup import Recovery, finish_recovery
+from .storage.deletion import settle_deletions
+from .storage.files import meeting_dir
 from .storage.models_dir import settle_whisper_downloads
 
 # TLS なしで待ち受けてよいアドレス。Phase 1〜2 と同じく 127.0.0.1 だけ（localhost・::1 も TLS が要る）。
@@ -6371,6 +6384,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         def on_failed(conn: sqlite3.Connection, job: Job) -> str | None:
             # Phase 2 の Sweeper は話者分離が有効かを知らない。渡さないと、VAD の失敗の後に分離を飛ばして merge を作る（§8 on_job_failed）
             return pipeline.on_job_failed(conn, job, ctx.diarization_active)
+        with ctx.db.read() as conn:
+            settle_deletions(conn, s.recordings_dir, lambda m: s.data_dir / meeting_dir(m.id, m.local_user_id))   # 途中で落ちた会議の削除の後始末（Phase 2 §10.4）
         await sweeper.sweep_once(ctx.db, ctx.events, on_failed)
         # Phase 1 で確定した会議と doctor --rebuild が復元した会議のジョブを作る（Phase 2 §14）。diarize は既定の False
         await sweeper.resume_finalized(ctx.db, s.data_dir)
@@ -7451,7 +7466,7 @@ async def test_diarize_rejects_too_long_timeline_before_reading_pcm(client3: htt
             in_diarize = False
 
     monkeypatch.setattr(handlers_module, "read_chunk_pcm", spy)
-    runner3.handlers["diarize_meeting"] = diarize_flagged
+    monkeypatch.setitem(runner3.handlers, "diarize_meeting", diarize_flagged)   # HANDLERS は共有なのでテストの後に戻す
     # Act
     await runner3.run_until_idle()
     # Assert: PCM を 1 件も読まず、Provider も呼ばずに失敗し、merge は進む
@@ -8783,7 +8798,7 @@ from minutes_local.jobs.handlers import handle_compress, read_chunk_pcm
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import resume_finalized
 from minutes_local.llm.fake_provider import FakeSummaryProvider
-from minutes_local.storage import backup
+from minutes_local.storage import backup, deletion
 from minutes_local.storage.codec import FakeCodec
 from minutes_local.storage.files import PcmTooLongError, build_wav, read_pcm, sha256_hex
 from minutes_local.storage import rebuild as rebuild_module
@@ -8935,6 +8950,35 @@ async def test_rebuild_from_recordings(client3: httpx.AsyncClient, ctx3: AppCont
     assert m is not None and m.local_user_id == "local" and m.status == "finalized" and m.title == "t"
     assert after == before
     assert report.owners_without_user == []          # 単一利用者の local は users に行が無くても見える
+
+
+@pytest.mark.parametrize(("row_kept", "purge_fails"), [(True, False), (False, False), (False, True)])
+async def test_rebuild_settles_an_interrupted_delete_first(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
+                                                           monkeypatch: pytest.MonkeyPatch, row_kept: bool, purge_fails: bool) -> None:
+    """削除の途中で落ちたデータディレクトリの rebuild は、退けた録音を先に決着させる（Phase 2 §10.4）。行の残っている会議の Chunk を missing にせず、
+    削除した会議は、録音を消せずに残っていても復元しない。"""
+    # Arrange: 録音を退けた後に落ちた（row_kept：行の削除のコミットの前、それ以外：後）
+    await _completed_meeting(client3, runner3, ctx3)
+    recordings = ctx3.settings.recordings_dir
+    async with ctx3.db.write() as conn:
+        deletion.set_aside(recordings, recordings / "local" / "m-1", repo.get_meeting(conn, "m-1").generation)
+        if not row_kept:
+            repo.delete_meeting(conn, "m-1")
+
+    def in_use(path: Path) -> None:
+        raise PermissionError(13, "in use", str(path))
+    if purge_fails:
+        monkeypatch.setattr(shutil, "rmtree", in_use)
+    # Act
+    with ctx3.db.write_sync() as conn:
+        report = rebuild(conn, ctx3.settings.data_dir, ctx3.codec)
+        meetings = conn.execute("SELECT id, local_user_id FROM meetings").fetchall()
+        chunks = repo.list_chunks(conn, "m-1")
+    # Assert
+    assert (report.meetings_created, report.chunks_marked_missing, report.owners_without_user) == (0, 0, [])
+    assert [tuple(m) for m in meetings] == ([("m-1", "local")] if row_kept else [])
+    assert [(ctx3.settings.data_dir / c.local_path).is_file() for c in chunks] == ([True, True] if row_kept else [])
+    assert bool(list(recordings.rglob("*.wav"))) is (row_kept or purge_fails)
 
 
 async def test_rebuild_reports_owners_without_user(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
