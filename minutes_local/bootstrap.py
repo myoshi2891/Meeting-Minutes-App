@@ -15,6 +15,7 @@ from .config import Settings
 from .db import repo
 from .db.connection import Database
 from .db.migrate import migrate
+from .hw import tiers
 from .hw.detect import Hardware, detect
 from .jobs.context import AppContext
 from .jobs.selection import select_models
@@ -177,7 +178,9 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
     if llm_provider is None:
         from .llm.ollama_provider import OllamaProvider
         th = settings.thresholds
-        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, th.llm_read_timeout_s)
+        # 区分は select_models と同じ規則で決める（Provider はモデルの一覧を取るのに要るので、選定より先に作る）
+        read_timeout_s = th.llm_read_timeout_cpu_s if tiers.classify(hw) == "cpu_only" else th.llm_read_timeout_s
+        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, read_timeout_s)
     # None = 届かない（Ollama 未起動）、[] = 届くがモデルがない。起動は止めず、後で選び直す（jobs/selection.py）
     listed = await llm_provider.list_models()
     models = select_models(settings, hw, listed or [], listed is not None)

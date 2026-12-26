@@ -158,19 +158,20 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（CHUNK_READ_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。枠が無ければ読み取りを始めずに ReadSlotBusyError にする
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
     確かめ直しの _recheck_stored_pcm の枠が無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。
     ただし handle_transcribe が Overlap に使う前の Chunk の読み取りは、打ち切りと同じく呼び出し側が捕まえて Overlap なしで続ける（再試行しない）。
     fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
-    slots = _read_slots   # 返す先を取った時点のものに固定する
+    slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
     if not slots.acquire(blocking=False):
         raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:

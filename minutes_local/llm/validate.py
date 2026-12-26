@@ -68,9 +68,11 @@ _TIME_OF_DAY_JA = r"(?:午前|午後)"
 # 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
 # 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）。
 # 文の終わり（「。」「！」「？」）は改行で残るので挟めない（「明日？午後5時」「11/20。17:00」は別々の表現になる）
+# 数字の時刻の前の「at」も挟んでよい（「11/20 at 5pm」「11/20 at 17:00」。英語の日の _EN_DAY_TIME と同じ）。挟めないと日付と時刻に分かれ、別の句の日付と時刻
+# （「reviews it 11/20 and calls at 5pm」）を寄せ集めて deadline の「11/20 at 5pm」を裏付け、quote の「11/20 at 5pm」が時刻だけの「5pm」も裏付けてしまう
 # 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
-_TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
+_TIME_SUFFIX = rf"(?: ?の?(?:(?:at ?(?=\d))?(?:{_TIME_EN}(?![a-z])|{_TIME})|{_TIME_OF_DAY_JA}))?"
 _WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
 # 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
 _EN_DAY = (
@@ -173,8 +175,8 @@ _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
 # 正規化前の quote（_spaced）で、日付・日本語の曜日・相対の月と日・相対の月の時期・週末・相対の日・相対の年・相対の週と月の後ろに付いた英語の時刻（「11/20 5pm」「金曜日の 5pm」「明日 5pm」「来月 5pm」）。
 # 日本語・数字の表現を切り出す文字列（_hint_text）では日付と 1 つの表現（「11/20 5pm」）になるので、_quote_hints は英語の表現を切り出す前にこの時刻を
 # 落とす。落とさないと、同じ時刻が時刻だけの表現（「5pm」）としても数えられ、quote の「11/20 5pm」が deadline の「5pm」を裏付けてしまう。
-# 区切りは _spaced で空白 1 つになり、「の」は挟んでよい（_TIME_SUFFIX と同じ）。「at」を挟んだもの（「11/20 at 5pm」）は日付に付かない
-_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
+# 区切りは _spaced で空白 1 つになり、「の」と「at」は挟んでよい（_TIME_SUFFIX と同じ。「11/20 at 5pm」の「5pm」も日付に付いた時刻）
+_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?(?:at ?)?){_TIME_EN}")
 # 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
 # 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
 # 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
@@ -186,15 +188,20 @@ _EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this|last)(?:week|month|year)|morn
 _MONTHS_EN = {name[:3]: name for name in ("january", "february", "march", "april", "may", "june", "july", "august",
                                           "september", "october", "november", "december")}
 _MONTH_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_MONTHS_EN.values())}|{'|'.join(_MONTHS_EN)}|sept)(?![a-z])")
+# 英語の略記の曜日（「Fri. 5pm」の「Fri」）。期限の表現には足さない（切り出すのは空白の無い文字列なので、「month」の「mon」に当たる）。
+# 切り出した時刻・日付だけで比べると、quote の「Mon. 5pm」が deadline の「Fri. 5pm」を裏付けるので、月名と同じく deadline 全体を句として求める
+_WEEKDAY_ABBREVIATIONS_EN = ("mon", "tue", "tues", "wed", "weds", "thu", "thur", "thurs", "fri", "sat", "sun")
+_WEEKDAY_ABBR_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_WEEKDAY_ABBREVIATIONS_EN)})(?![a-z])")
 _ORDINAL_EN = re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])")
 _AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
 
-# 数字と数字の間の区切り（空白・「の」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる。
+# 数字と数字の間の区切り（空白・「の」・時刻の前の「at」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる。
+# 「at」を区切りとして残さず落とすと、「12/1 at 17:00」が「12/117:00」になり、「12/11 at 7:00」と同じ形になる
 # 切り出した表現の中の空白は続かない（_hint_text・_spaced が 1 つにそろえてある）ので、空白は 1 つだけ見る
-_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s?の\s?|\s)(?=[0-9])")
+_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s?(?:の|at)\s?|\s)(?=[0-9])")
 
 
 def _hint_key(hint: str) -> str:
@@ -304,7 +311,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻、
     「今月午後5時に確認し、来月に提出」の別の月の時刻では通らない。
     部分文字列で比べると、「next week」が「next weekend」の、「end of month」が「end of monthly」の先頭に当たる。
-    期限の表現として切り出せない日付（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、曜日に添えた日「来週金曜(20日)」）が残る
+    期限の表現として切り出せない日付（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、略記の曜日「Fri. 5pm」、曜日に添えた日「来週金曜(20日)」）が残る
     deadline も、表現のすべてに加えて deadline 全体が句として現れることを求める（_has_unmatched_date。曜日だけで比べると、quote の
     「Friday, November 27」が通る）。月名の略記・序数・時刻の前の「at」の違いは問わない（_plain_dates）。
     quote は正規化前のもの（正規化は空白を落とし、語の境目が分からなくなる）。
@@ -333,9 +340,9 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
 
 
 def _has_unmatched_date(deadline: str) -> bool:
-    """期限の表現を切り出した残りに、数字か英語の月名があるか。あれば、切り出した表現（曜日・時刻）だけでは日付を確かめていない。"""
+    """期限の表現を切り出した残りに、数字か、英語の月名・略記の曜日（「Fri.」）があるか。あれば、切り出した表現（曜日・時刻）だけでは日付を確かめていない。"""
     rest = _DEADLINE_HINTS.sub(" ", _hint_text(deadline))
-    return re.search(r"[0-9]", rest) is not None or _MONTH_EN.search(_spaced(deadline)) is not None
+    return re.search(r"[0-9]", rest) is not None or any(p.search(_spaced(deadline)) for p in (_MONTH_EN, _WEEKDAY_ABBR_EN))
 
 
 def _plain_dates(text: str) -> str:
@@ -364,8 +371,9 @@ def _quote_hints(quote: str) -> set[str]:
 
 def _is_japanese_hint(hint: str) -> bool:
     """日本語・数字の表現か。英字を含むものは英語の表現（_EN_DEADLINE_HINTS が語の境目つきで切り出す）。
-    日付の後ろの英語の時刻（「11月20日5pm」）だけは日付と 1 つの表現なので、英字として数えない（時刻だけの「5pm」は英語の表現）。"""
-    rest = _TRAILING_TIME_EN.sub("", hint)
+    日付の後ろの英語の時刻（「11月20日5pm」）と時刻の前の「at」（「11/20at17:00」）だけは日付と 1 つの表現なので、英字として数えない
+    （時刻だけの「5pm」は英語の表現）。"""
+    rest = _TRAILING_TIME_EN.sub("", re.sub(r"at ?(?=\d)", " ", hint))
     return rest != "" and not re.search(r"[a-z]", rest)
 
 
@@ -373,8 +381,9 @@ def _is_japanese_hint(hint: str) -> bool:
 _SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・\s　]+")
 
 
-# 数字と数字の間にある区切り（_SEPARATORS と同じ文字の並び）。_hint_text が空白 1 つで残す
-_DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
+# 数字と数字の間と、「am」「pm」と英字の間にある区切り（_SEPARATORS と同じ文字の並び）。_hint_text が空白 1 つで残す。
+# 後者を落とすと、「11/20 at 5pm sharp」が「5pmsharp」になり、時刻が語の境目で終わらない（_TIME_SUFFIX の「5pmish」と見分けられない）
+_DIGIT_GAP = re.compile(rf"(?<=[0-9]){_SEPARATORS.pattern}(?=[0-9])|(?<=[ap]m){_SEPARATORS.pattern}(?=[a-z])")
 
 
 # 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。
@@ -387,7 +396,7 @@ _PERIOD = re.compile(r"([a-z]{0,6})\.(?=[\"'”’)\]」』]{0,8}(?:\s|$)|(?<=[a
 _DOTTED_AM_PM = re.compile(r"(?<=\d)(\s{0,3})([ap])\.\s{0,3}m(?:\.|(?![a-z0-9]))")
 # 「.」を付けて書く略記：月名と曜日。1 文字の語（「p.m.」の「m」）も略記として扱う。「may」は略記ではなく月名そのものなので除く
 _ABBREVIATIONS_EN = (frozenset(_MONTHS_EN) - frozenset(_MONTHS_EN.values())) | frozenset(
-    ("sept", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"))
+    ("sept", *_WEEKDAY_ABBREVIATIONS_EN))
 
 
 def _sentences(text: str) -> list[str]:
@@ -404,7 +413,7 @@ def _sentences(text: str) -> list[str]:
 
 
 def _hint_text(text: str) -> str:
-    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間の区切りを空白 1 つで残す。
+    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間・英語の時刻と英字の間の区切りを空白 1 つで残す。
 
     normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
     （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。

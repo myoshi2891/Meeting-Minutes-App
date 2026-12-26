@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
+from functools import partial
 from pathlib import Path
 
 from ..db import repo
@@ -12,10 +14,17 @@ from ..db.connection import Database, now_ms
 from ..db.models import AudioChunk, Job, Meeting
 from . import pipeline
 from .events import EventBroker
+from .handlers import _read_off_loop
+from .retry import JobTimeoutError
 
 log = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_S = 30.0
+# 起動時の照合（resume_finalized）の読み取りの枠。ジョブの枠（handlers._read_slots）と分け、止まった照合が VAD・STT の読み取りの枠を埋めないようにする。
+# 普段同時に読むのは 1 件だけ。2 にして、読み取りの止まるファイルが 1 つあっても、残りの会議を確かめられるようにする。
+# 記憶装置ごと止まっていれば、枠が尽きた後は読み始めない（起動が待つのは handlers.CHUNK_READ_TIMEOUT_S × この数まで）
+RESUME_READ_MAX_WORKERS = 2
+_resume_read_slots = threading.BoundedSemaphore(RESUME_READ_MAX_WORKERS)
 
 
 async def resume_finalized(db: Database, data_dir: Path) -> int:
@@ -28,11 +37,12 @@ async def resume_finalized(db: Database, data_dir: Path) -> int:
     始める前に finalize と同じ規則（source ごとの連番の連続、pipeline.chunk_file_intact）で登録済みファイルを照合する。
     欠損・破損があれば始めず finalized のまま残す（失敗する vad ジョブで止めない。ファイルを直せば次の起動で拾う）。
     sha256 の計算は書き込みロックの外で行い、ロック下では状態だけ確かめ直す。
+    読み取りはイベントループの外で行い、止まれば打ち切る（_chunks_intact）。打ち切った会議も finalized のまま残し、次の起動で拾う。
     """
     with db.read() as conn:
         ids = [r["id"] for r in conn.execute("SELECT id FROM meetings WHERE status = 'finalized' ORDER BY id").fetchall()]
         chunks_of = {meeting_id: repo.list_chunks(conn, meeting_id) for meeting_id in ids}
-    intact = [meeting_id for meeting_id in ids if _chunks_intact(data_dir, chunks_of[meeting_id])]
+    intact = [meeting_id for meeting_id in ids if await _chunks_intact(data_dir, chunks_of[meeting_id])]
     resumed = 0
     async with db.write() as conn:
         for meeting_id in intact:
@@ -46,12 +56,24 @@ async def resume_finalized(db: Database, data_dir: Path) -> int:
     return resumed
 
 
-def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
+async def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
+    """会議の登録済みファイルがそろっていて無事か。最初の欠損・破損・打ち切りで終える。
+
+    ファイルは、ジョブと同じくイベントループの外のデーモンのスレッドで読む（handlers._read_off_loop）。ループで読むと、止まった記憶装置
+    （取り外し中など）でサーバーがいつまでも起動しない。打ち切り・枠が無いとき（JobTimeoutError）は、無事か分からないので始めない（欠損とも記録しない）
+    """
     for source in ("mic", "system"):
         seqs = sorted(c.sequence_no for c in chunks if c.source == source)
         if seqs != list(range(len(seqs))):
             return False
-    return all(pipeline.chunk_file_intact(data_dir, c) for c in chunks)
+    for c in chunks:
+        try:
+            if not await _read_off_loop(partial(pipeline.chunk_file_intact, data_dir, c), c.id, _resume_read_slots):
+                return False
+        except JobTimeoutError as e:
+            log.warning("meeting %s stays finalized until the next start: %s", c.meeting_id, e)
+            return False
+    return True
 
 
 def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:

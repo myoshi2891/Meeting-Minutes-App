@@ -193,8 +193,9 @@ def is_smaller_stt(name: str, than: str) -> bool:
     return STT_DOWNGRADE_ORDER.index(name) > STT_DOWNGRADE_ORDER.index(than)
 
 
-def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None) -> bool:
-    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。"""
+def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None, stt_workers: int) -> bool:
+    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。
+    stt_workers は STT のワーカーの本数。ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さないので、走っている数ではなく本数分を引く。"""
     if tier == "cpu_only":
         return True
     if tier == "gpu_small":
@@ -202,5 +203,5 @@ def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | N
     if llm_bytes is None:
         return False            # 見積もれない（未選定・大きさ不明・表の最大超え）。小さいとみなさず、STT が終わってから要約する
     vram = hw.gpu.vram_bytes or 0
-    used = stt.estimated_memory_bytes if stt is not None else 0
+    used = stt.estimated_memory_bytes * stt_workers if stt is not None else 0
     return vram - used >= llm_bytes

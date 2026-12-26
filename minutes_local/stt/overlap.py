@@ -19,11 +19,11 @@ class AbsoluteSegment:
 
 
 def build_input(prev_pcm: bytes | None, cur_pcm: bytes, overlap_ms: int) -> tuple[bytes, int]:
-    """(STT 入力 PCM, 先頭に付いた Overlap の長さ ms)。前 Chunk が短ければあるだけ付ける。"""
+    """(STT 入力 PCM, 先頭に付いた Overlap の長さ ms)。前 Chunk が短ければあるだけ付ける。1ms 未満の端数は付けない（返す長さと付けた長さをそろえる）。"""
     if prev_pcm is None or overlap_ms <= 0:
         return cur_pcm, 0
     tail_bytes = min(len(prev_pcm), overlap_ms * BYTES_PER_MS)
-    tail_bytes -= tail_bytes % 2
+    tail_bytes -= tail_bytes % BYTES_PER_MS
     return prev_pcm[len(prev_pcm) - tail_bytes:] + cur_pcm, tail_bytes // BYTES_PER_MS
 
 

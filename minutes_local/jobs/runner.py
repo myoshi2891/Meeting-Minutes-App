@@ -56,6 +56,15 @@ class JobRunner:
             types.append("synthesize_minutes")
         return types
 
+    def _release_idle_stt_models(self, conn: sqlite3.Connection) -> None:
+        """重ねない要約を始める前に、待機中の STT のワーカーが抱えるモデルを手放す。ワーカーはジョブが終わってもモデルを抱えたままなので、
+        STT が終わるのを待つだけでは LLM の分のメモリが空かない。run_once が lease と同じ書き込みロックの中で呼ぶので、STT は割り込まない。
+        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）"""
+        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) > 0:
+            return
+        if not may_overlap(self.ctx, repo.active_stt_models(conn, now_ms())):
+            self.ctx.stt.release_models()
+
     # ---- 1 件実行 ----
 
     async def run_once(self) -> bool:
@@ -65,6 +74,8 @@ class JobRunner:
             job = repo.lease_job(conn, self.owner, self.allowed_types(), now, LEASE_MS)
             if job is not None:
                 job = self._follow_downgrade(conn, job)
+                if job.job_type == "synthesize_minutes":
+                    self._release_idle_stt_models(conn)
         if job is None:
             return False
         await self._execute(job)

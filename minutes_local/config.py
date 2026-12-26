@@ -46,6 +46,7 @@ class Thresholds:
     stt_timeout_factor_cpu: int = 60
     llm_connect_timeout_s: float = 10.0
     llm_read_timeout_s: float = 600.0
+    llm_read_timeout_cpu_s: float = 1800.0   # GPU の無い区分（cpu_only）。基本設計 §12.2
     llm_ctx_fill_ratio: float = 0.6
 
 
