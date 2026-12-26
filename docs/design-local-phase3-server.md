@@ -236,7 +236,8 @@ CREATE TABLE processing_jobs_new (
   duration_ms   INTEGER,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
-  input_transcript_version INTEGER  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  input_transcript_version INTEGER,  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  attempt_stt_model TEXT  -- model_name の無い STT（手動 STT）の試行が使うモデル。handle_transcribe が控え、lease で消す（sweeper が比べる）
 );
 INSERT INTO processing_jobs_new SELECT * FROM processing_jobs;
 -- 使い終えた番号の最大（sqlite_sequence）も引き継ぐ。行を写すだけだと残っている行の最大に戻り、消した行の番号を使い回す
@@ -814,7 +815,7 @@ def lease_job_fair(conn: sqlite3.Connection, owner: str, allowed_types: list[str
     row = conn.execute(
         f"""UPDATE processing_jobs
             SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
-                input_transcript_version = NULL
+                input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT j.id FROM processing_jobs j
               JOIN meetings m ON m.id = j.meeting_id
@@ -1231,7 +1232,8 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
     一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
     試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
-    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、推論の前の失敗（音声の読み取りの打ち切りなど）と、
+    モデルを控える前（repo.record_attempt_stt_model）の lease 切れ）
     """
     if job.job_type != "transcribe_chunk" or ran_with is None:
         return None
@@ -4283,7 +4285,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 
 ## 20.3 会議ルート `api/routes_meetings.py`（変更）
 
-変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま。確定前の会議は 422）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。削除（`If-Match` に会議の世代が必須。録音を消してから会議の行を消す。消せなければ 500 で会議が残る）とノートの `If-Match`（必須。無ければ 428。最初の番号は `GET` が返す）は Phase 2 §21.3 と同じで、消すディレクトリだけが利用者階層（`recordings/{userId}/{meetingId}`）になる。
+変更点：(1) `GET /meetings` を利用者スコープに、(2) `GET /meetings/{id}` に `liveState` / `languageRatio` / `speakers` / `diarized`、(3) transcript に `speakerId` / `speakerName` / `language`、(4) `exclude-failed` は `routes_jobs.py`（§20.5。再試行の言語比率のほかは Phase 2 のまま。確定前の会議は 422）が `pipeline.exclude_failed(conn, meeting_id)` を旧シグネチャで呼ぶため、`pipeline.exclude_failed` は `diarize` 引数を省略可にする（§8 のコードでは必須にしたので、§21 の後に示す互換ラッパで吸収する）。削除（`If-Match` に会議の世代が必須。録音を消してから会議の行を消す。消せなければ 500 で会議が残る）とノートの `If-Match`（必須。無ければ 428。最初の番号は `GET` が返す）、transcript の `version`（今の版だけ。ほかは 404）は Phase 2 §21.3 と同じで、消すディレクトリだけが利用者階層（`recordings/{userId}/{meetingId}`）になる。
 
 ```python
 # minutes_local/api/routes_meetings.py
@@ -4414,7 +4416,10 @@ async def transcript(meeting_id: str, request: Request, version: int | None = No
         m = repo.get_meeting(conn, meeting_id)
         if m is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        v = version if version is not None else m.transcript_version
+        v = m.transcript_version
+        if version is not None and version != v:
+            # 読めるのは今の版だけ（run_merge は残す行の版を新しい版に付け替える）。空の一覧を 200 で返すと、発話の無い会議と区別できない
+            return JSONResponse(error_body("NOT_FOUND", "transcript version not available"), status_code=404)
         lines, gaps = render_lines(conn, meeting_id, v)
         seq_by_chunk = {c.id: c.sequence_no for c in repo.list_chunks(conn, meeting_id)}
         segs = {s.id: s for s in repo.list_segments(conn, meeting_id, merged_version=v)}
@@ -5119,6 +5124,10 @@ async def _run_stt(ctx: AppContext, job: Job, chunk: AudioChunk, *, with_overlap
     model_name = job.model_name or meeting.stt_model_used or (ctx.models.stt.name if ctx.models.stt else None)
     if model_name is None:
         raise ModelMissingError("no STT model available")
+    if job.model_name is None:
+        # この後ワーカーごと落ちると失敗は報告されず、使ったモデルは行からも読めない。Sweeper が回数切れのときに見る（Phase 2 §14 _fail_exhausted）
+        async with ctx.db.write() as conn:
+            repo.record_attempt_stt_model(conn, job.id, job.lease_owner or "", job.attempts, model_name)
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
     try:
