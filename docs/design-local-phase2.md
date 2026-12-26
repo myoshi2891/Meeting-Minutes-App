@@ -160,8 +160,8 @@ GPU（CUDA / Metal）を握るのは STT ワーカープロセスだけとし、
 
 | 規則 | 内容 |
 | --- | --- |
-| 同時実行の排他 | `synthesize_minutes` ジョブは、同一時刻に `processing` の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約） |
-| VRAM 予算 | HW Detector が `vramBytes` から STT モデルの必要量（§7.2 の表）を引いた残りを Ollama 用として見積もり、残りが LLM モデルの必要量を下回る場合は「STT 完了後に要約」を強制する |
+| 同時実行の排他 | `synthesize_minutes` ジョブは、実行中（`leased` / `processing`）の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約）。逆も同じで、要約の実行中は新しい `transcribe_chunk` を lease しない（要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る）。どちらも、下の VRAM 予算で重ねてよいと判定したときは掛けない。判定に使う STT の必要量は、選定中のモデルではなく、実行中・これから lease するジョブが実際に読むモデルと、前のジョブで読んで待機中のワーカーが抱えているモデルのもの（再実行で指定したモデル・前のモデルのままの会議を含む。詳細設計 server §13 `allowed_types`）。STT のワーカーはジョブが終わってもモデルを手放さず、STT の終わりを待つだけでは LLM の分が空かないので、重ねない要約を始める前に待機中のワーカーを止めてモデルを手放す（次の STT は読み直す） |
+| VRAM 予算 | HW Detector が `vramBytes` から STT モデルの必要量（§7.2 の表）をワーカーの本数（`maxConcurrentStt`）分引いた残りを Ollama 用として見積もり（ワーカーは 1 本ずつモデルを抱える。1 本分だけ引くと、large-v3 を 2 本で持つ 12 GiB の GPU に 13B 級を重ねて 14 GiB になる）、残りが LLM モデルの必要量を下回る場合は「STT 完了後に要約」を強制する。必要量は選んだ LLM の目安（§7.2 の表。表に無い大きさは、それ以上で最小の表の値）で、見積もれないモデル（表の最大を超える・名前から大きさを読めない）でも強制する。区分の候補に無い STT モデルを利用者が指定したときの必要量は、§7.2 の表のそのモデルの最大の値とする（0 とみなさない）。STT・LLM のどちらを選び直しても計算し直す（詳細設計 server §9・§13.1） |
 | OOM 時 | STT の OOM は retryable。1 段小さいモデルに落として再試行（§9.4）。LLM の OOM（Ollama が 5xx を返す）も retryable で、`num_ctx` を縮めるか 1 段小さい LLM に落とす |
 
 「GPU を同時に使っても壊れない」ことは断定しない。上記は競合を減らす規則であり、OOM は必ず起きうる前提で retryable にしている（§6）。
@@ -274,11 +274,11 @@ Phase 1 §3.7 の表を、必要メモリの目安を添えて確定する。数
 
 Apple Silicon は統合メモリのため `tier` は物理メモリで判定する（32 GiB 以上 = `gpu_large` 相当、16 GiB = `gpu_medium` 相当、8 GiB = `gpu_small` 相当）。faster-whisper は Metal を直接使わず CPU（Accelerate）で動くため、Apple Silicon では `computeType=int8` を既定にする。
 
-選定規則：区分ごとの候補を優先順に走査し、**配置済み（installed）かつ目安メモリが予算内**の最初のモデルを採用する。利用者が設定画面で明示的に選んだモデルは、予算超過であっても採用する（警告表示のみ）。
+選定規則：区分ごとの候補を優先順に走査し、**配置済み（installed）かつ目安メモリが予算内**の最初のモデルを採用する。利用者が設定画面で明示的に選んだモデルは、予算超過であっても採用する（警告表示のみ）。LLM の大きさは、Ollama のモデル名の表記の全体（「7b」「1.5b」）で読む。部分文字列で比べると、「13b」が 3B 級に当たり、小さい区分で大きいモデルを選ぶ。予算は、GPU があれば VRAM（Apple Silicon は物理メモリの半分）、無ければ物理メモリの半分で、STT と LLM のどちらも、起動時と選び直しで同じ値を使う。LLM の候補に無い大きさしか無いときも、目安が予算を超えるもの（表の最大を超える大きさは、表の最大の値より多く使うとみなす）は選ばず、予算内のモデルが無ければ未選定にする。大きさを読めない名前は除かない。
 
 ## 7.3 ダウングレード
 
-GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する。
+GPU OOM で STT ジョブが失敗した場合、次の候補に落として再試行する（§9.4）。ダウングレードは**ジョブ単位ではなく会議単位**で記録し（`meetings.stt_model_used`）、同一会議内で Chunk ごとにモデルが混在する事態を避ける。一度落としたら、その会議の残りジョブは落とした後のモデルで処理する（同じモデルで並行して走っていて、後から OOM になったジョブの再試行も、lease 切れ・時間切れ・利用者の再試行で待機に戻ったジョブも含む。会議のモデルをもう 1 段落とすことはしない）。最初に落とすときは、OOM になったジョブが使ったモデルの 1 段下にする（ジョブを作った後に設定のモデルが変わっていても、今の設定からは決めない）。試行回数を使い切っていても、落とした後のモデルをまだ試していなければ `failed` にせず、そのモデルで続ける（会議が選んだモデルを試さないまま、その Chunk が merge を止めないため。続けるたびにモデルは小さくなるので、段数を超えては続かない）。落とす前から走っていた別のジョブが後から完了しても、会議のモデルを元に戻さない。
 
 ## 7.4 モデルファイルの配置と取得 ── Zero External Data Egress の唯一の例外
 
@@ -291,6 +291,7 @@ GPU OOM で STT ジョブが失敗した場合、次の候補に落として再�
 例外の設計上の扱い：
 
 * サーバーの外向き通信はこのエンドポイントの処理中に限り、接続先ホストを allowlist（`huggingface.co` とそのリダイレクト先の CDN。ホスト名の一覧はサーバー側詳細設計 §10.2 の `DOWNLOAD_ALLOWLIST` が正）に固定する。リダイレクトは 1 段ずつたどり、要求を出す前に行き先を確かめる（Phase 1 §4.4 のサーバー側 allowlist を実装する初めての箇所）
+* 取得したファイルは作業場所に置き、全ファイルがそろってからモデルのディレクトリごと置き換える。途中で失敗しても、配置済みのモデルは前のまま使える（詳細設計 server §10.2）。同じモデルを読み込んでいる間は置き換えを待ち、置き換えの間は読み込みを待たせる（§10.3）
 * ダウンロード中は `/v1/health.status = "degraded"` とし、理由を `downloading_model` として返す
 * 音声・transcript・要約のいかなるデータも、この通信に含まれない。送信するのはモデル名だけである
 * ブラウザ側の CSP `connect-src` は変更しない（ブラウザは Hugging Face と通信しない）
@@ -390,7 +391,9 @@ CREATE TABLE IF NOT EXISTS meetings (
   stt_model_used         TEXT,                             -- §7.3 会議単位で固定
   llm_model_used         TEXT,
   created_at             INTEGER NOT NULL,
-  updated_at             INTEGER NOT NULL
+  updated_at             INTEGER NOT NULL,
+  -- 会議の行を作るたびに振る乱数。同じ ID で作り直した会議を見分ける（作成時刻は同じ値になりうる）。DELETE の If-Match に使う
+  generation             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);
 ```
@@ -437,7 +440,8 @@ v4.0 §74 との差分：`upload_status` は「サーバーに届いた時点で
 ```sql
 -- 004_processing_jobs.sql
 CREATE TABLE IF NOT EXISTS processing_jobs (
-  id            TEXT PRIMARY KEY,
+  creation_seq  INTEGER PRIMARY KEY AUTOINCREMENT,  -- 作った順の番号。消した行の番号も使い回さない（画面が、作り直したジョブと入れ替えるのに使う）
+  id            TEXT NOT NULL UNIQUE,
   meeting_id    TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
   chunk_id      TEXT REFERENCES audio_chunks(id) ON DELETE CASCADE,
   job_type      TEXT NOT NULL
@@ -565,9 +569,17 @@ CREATE TABLE IF NOT EXISTS meeting_notes (
   blocknote_json        TEXT NOT NULL,
   -- 楽観ロック：ブラウザは PUT 時に取得時の revision を送り、不一致なら 409
   revision              INTEGER NOT NULL DEFAULT 0,
-  -- 「先頭に追加」等で取り込んだ AI 議事録の版。差分表示の起点
+  -- 「先頭に追加」等で取り込んだ AI 議事録の版。差分表示の起点。NULL は取り込んでいない（PUT の null で消える。省略なら前の値のまま）
   last_applied_summary_version INTEGER,
   updated_at            INTEGER NOT NULL
+);
+
+-- 同じ ID で作り直した会議のノートの最初の revision（会議の ID と番号だけ。内容は残さない）。会議を削除するたびに、その会議の画面が
+-- 使いうるどの番号よりも大きい番号を控える（ノートを一度も保存していなくても）。0 から始めると、消した会議で待っていた保存の
+-- If-Match が一致し、新しいノートを上書きするか、まだ空のノートに前の内容を入れる
+CREATE TABLE IF NOT EXISTS retired_note_revisions (
+  meeting_id            TEXT PRIMARY KEY,
+  revision              INTEGER NOT NULL
 );
 ```
 
@@ -621,8 +633,10 @@ stateDiagram-v2
     leased --> processing : ワーカーが実行開始（heartbeat で lease 延長）
     processing --> completed : 成功（要約は保存と同じトランザクションで completed にし、lease は Runner が外す。§12.7）
     processing --> retrying : retryable エラー かつ attempts < max_attempts
+    processing --> retrying : STT が回数切れになったが、会議のモデルが使ったモデルより小さい（落とした後のモデルで続ける。§7.3。Sweeper の回収も同じ）
     processing --> failed : non-retryable エラー または attempts >= max_attempts
     retrying --> pending : next_run_at 到達（backoff）
+    leased --> retrying : Sweeper が回数切れの lease 期限切れを検出したが、会議のモデルの方が小さい（STT だけ。§7.3）
     leased --> pending : Sweeper が lease 期限切れを検出（attempts < max_attempts）
     processing --> pending : Sweeper が lease 期限切れを検出（ワーカークラッシュ、attempts < max_attempts）
     processing --> pending : 要約の合成の間に transcript の版が進んだ（要約は保存しない。§12.7）
@@ -653,6 +667,9 @@ WHERE id = (
   WHERE status IN ('pending', 'retrying')
     AND next_run_at <= :now
     AND job_type IN (:allowed_types)      -- §5.2 の排他規則で許可された種別
+    -- STT の再実行の途中（会議が transcribing）は要約を取らない（§12.7）
+    AND NOT (job_type = 'synthesize_minutes'
+             AND EXISTS (SELECT 1 FROM meetings m WHERE m.id = processing_jobs.meeting_id AND m.status = 'transcribing'))
   ORDER BY priority ASC, created_at ASC
   LIMIT 1
 )
@@ -665,10 +682,10 @@ RETURNING id, meeting_id, chunk_id, job_type, attempts, model_name;
 
 | 仕組み | 内容 |
 | --- | --- |
-| heartbeat | `processing` 中のワーカーは 60 秒ごとに `UPDATE ... SET lease_until = now + 300000 WHERE id = ? AND lease_owner = ?` を発行する。STT 1 Chunk は通常 5 分未満だが、CPU-only の large モデルなど長時間の場合に備える |
-| Sweeper | 30 秒ごとに `status IN ('leased','processing') AND lease_until < now` を `pending` に戻し、`last_error = 'lease expired'` を記録する。起動時にも 1 回実行する（§5.3）。**先に、lease の切れた要約（`synthesize_minutes`）のうち、合成に使った transcript の版（ハンドラが控えた入力の版）が今の版より古いものを、回数を見ずに `pending` に戻し、その試行の回数を返す**（古い版に対する試行なので数えない。`failed` にすると会議も `failed` になり、新しい版の要約が利用者の再試行まで作られない。Runner の失敗時の版の比較と同じ。詳細設計 server `sweeper.sweep_once`・§12.7）。**この例外に当たらず `attempts >= max_attempts` のものは `pending` に戻さず `failed`（`error_class = INTERNAL`）にし、ハンドラの失敗と同じ後続処理を行う**。lease 切れはワーカーがジョブを抱えたまま落ちたことを意味し、Runner の回数判定を通らない。回数を見ずに戻すと、実行するたびにプロセスを落とすジョブ（メモリ不足で OS に止められる等）が再起動のたびに永久に実行される |
+| heartbeat | `processing` 中のワーカーは 60 秒ごとに `UPDATE ... SET lease_until = now + 300000 WHERE id = ? AND lease_owner = ?` を発行する。STT 1 Chunk は通常 5 分未満だが、CPU-only の large モデルなど長時間の場合に備える。延長の書き込みが失敗しても（DB のロック・ディスク満杯）記録して次の周で続ける（1 回の失敗でやめると、走っているジョブの lease が切れて二重に実行される） |
+| Sweeper | 30 秒ごとに `status IN ('leased','processing') AND lease_until < now` を `pending` に戻し、`last_error = 'lease expired'` を記録する。起動時にも 1 回実行する（§5.3）。**先に、lease の切れた要約（`synthesize_minutes`）のうち、合成に使った transcript の版（ハンドラが控えた入力の版）が今の版より古いものを、回数を見ずに `pending` に戻し、その試行の回数を返す**（古い版に対する試行なので数えない。`failed` にすると会議も `failed` になり、新しい版の要約が利用者の再試行まで作られない。Runner の失敗時の版の比較と同じ。詳細設計 server `sweeper.sweep_once`・§12.7）。**この例外に当たらず `attempts >= max_attempts` のものは `pending` に戻さず `failed`（`error_class = INTERNAL`）にし、ハンドラの失敗と同じ後続処理を行う**（会議のモデルが、その試行のモデルより小さく落とされていた STT は、落とした後のモデルで続ける。§7.3）。lease 切れはワーカーがジョブを抱えたまま落ちたことを意味し、Runner の回数判定を通らない。回数を見ずに戻すと、実行するたびにプロセスを落とすジョブ（メモリ不足で OS に止められる等）が再起動のたびに永久に実行される |
 | 二重実行 | Sweeper で戻された後に旧ワーカーが完了報告を送ってきた場合、`UPDATE ... WHERE id = :id AND lease_owner = :owner AND attempts = :attempts` が 0 行になるため無視される。§9.2 の `RETURNING` が返す `attempts` を fencing token としてワーカーが持ち回り、完了報告と結果の書き込みの両方に付ける |
-| 結果の書き込み | 結果の書き込みと完了報告は別のトランザクションである。ハンドラは 1 つの書き込みトランザクションで、先に `SELECT 1 FROM processing_jobs WHERE id = :id AND lease_owner = :owner AND attempts = :attempts AND status IN ('leased','processing')` を検証し、0 行なら何も書かずに結果を破棄する（lease した直後の `leased` も、`mark_processing` の後の `processing` も正規の実行中として通す。失効した旧ワーカーは状態ではなく `lease_owner` と `attempts` で弾く。詳細設計 server `repo.lease_is_current`）。通れば、その Chunk の `transcript_segments` を新しい結果で置き換え、Chunk を `completed` にする。Chunk がまだ `completed` でなく、merge を通った行（STT 再実行が残した前の結果。§10.5）も無く、会議に実行中（`leased` / `processing`）の merge も無ければ消してから入れる。既に `completed`、または merge を通った行があれば、前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（§8.6。merge が失敗しても公開中の版は欠けない）。初めて完了する Chunk（手動 STT の無音 Chunk）でも、実行中の merge があれば同じく `staged_segments` に置く。その merge が版を書いた後に直接 `transcript_segments` へコミットすると版に入らず、merge ジョブも一意制約で作り直せないため、結果が transcript から漏れる。staged に置いた結果は、Runner が merge の完了を記録するときに入れ替え待ち（`segment_replacements` の行）を見て、残っていれば merge を作り直し、その merge が入れ替えて版を上げる（詳細設計 server §14）。完了報告（ジョブの `completed`）はその後に Runner が上記の fencing 付き UPDATE で行う。検証によって、lease 失効後の旧ワーカーが `INSERT OR IGNORE` で `UNIQUE (chunk_id, segment_index)` を先に埋め、正規の再試行（`attempts` が進んだ側）の結果が無視される事態を防ぐ。同一 attempt の重複報告は `UNIQUE` + `INSERT OR IGNORE` で冪等のまま（Invariant 5）。2 つのトランザクションの間で lease が切れると、Sweeper が回数に応じてジョブを `pending` に戻すか `failed` にする（Chunk は `completed` のまま）。どちらでも、やり直した attempt が segments を置き換えるので前の結果と混ざらない。`failed` なら再試行か除外で収束し、除外しても Chunk は `completed` なので gap にならない。前の結果で merge が終わっていた場合は、置き場への書き込みと同じトランザクションで完了済みの merge ジョブを消して作り直し、その merge が入れ替えて transcript の版を上げる（詳細設計 §14） |
+| 結果の書き込み | 結果の書き込みと完了報告は別のトランザクションである。ハンドラは 1 つの書き込みトランザクションで、先に `SELECT 1 FROM processing_jobs WHERE id = :id AND lease_owner = :owner AND attempts = :attempts AND status IN ('leased','processing')` を検証し、0 行なら何も書かずに結果を破棄する（lease した直後の `leased` も、`mark_processing` の後の `processing` も正規の実行中として通す。失効した旧ワーカーは状態ではなく `lease_owner` と `attempts` で弾く。詳細設計 server `repo.lease_is_current`）。通れば、その Chunk の `transcript_segments` を新しい結果で置き換え、Chunk を `completed` にする。Chunk がまだ `completed` でなく、merge を通った行（STT 再実行が残した前の結果。§10.5）も無く、会議に実行中（`leased` / `processing`）の merge も無ければ消してから入れる。既に `completed`、または merge を通った行があれば、前の結果が公開中の版に載っていることがあるので消さず、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（§8.6。merge が失敗しても公開中の版は欠けない）。初めて完了する Chunk（手動 STT の無音 Chunk）でも、実行中の merge があれば同じく `staged_segments` に置く。その merge が版を書いた後に直接 `transcript_segments` へコミットすると版に入らず、merge ジョブも一意制約で作り直せないため、結果が transcript から漏れる。staged に置いた結果は、Runner が merge の完了を記録するときに入れ替え待ち（`segment_replacements` の行）を見て、残っていれば merge を作り直し、その merge が入れ替えて版を上げる（詳細設計 server §14）。完了報告（ジョブの `completed`）はその後に Runner が上記の fencing 付き UPDATE で行う。検証によって、lease 失効後の旧ワーカーが `INSERT OR IGNORE` で `UNIQUE (chunk_id, segment_index)` を先に埋め、正規の再試行（`attempts` が進んだ側）の結果が無視される事態を防ぐ。同一 attempt の重複報告は `UNIQUE` + `INSERT OR IGNORE` で冪等のまま（Invariant 5）。2 つのトランザクションの間で lease が切れると、Sweeper が回数に応じてジョブを `pending` に戻すか `failed` にする。STT と要約はこれを避けるため、結果と同じトランザクションでジョブも `completed` にする（詳細設計 server `repo.mark_job_committed`。lease は完了報告が外す）。Sweeper はコミット済みの行を拾わず、結果のある Chunk のジョブが `failed` になって merge を止めることもない。VAD は、`failed` になっても結果は残っているので、後続の処理が merge の生成を確かめ直す（§9.5）。撮り直しでは、やり直した attempt が segments を置き換えるので前の結果と混ざらない。前の結果で merge が終わっていた場合は、置き場への書き込みと同じトランザクションで完了済みの merge ジョブを消して作り直し、その merge が入れ替えて transcript の版を上げる（詳細設計 §14） |
 
 ## 9.4 Retry 分類とバックオフ
 
@@ -676,23 +693,23 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 
 | `error_class` | 発生源 | retryable | 追加動作 |
 | --- | --- | --- | --- |
-| `OOM` | CUDA OOM、Ollama 5xx（メモリ） | yes | STT：会議単位でモデルを 1 段ダウングレード（§7.3）。LLM：`num_ctx` を半減、次に 1 段小さいモデル |
+| `OOM` | CUDA OOM・メモリの確保の失敗（文言がそれを名指しするものだけ。cuBLAS のほかの失敗やライブラリが無いことは含めない）、Ollama 5xx（メモリ） | yes | STT：会議単位でモデルを 1 段ダウングレード（§7.3）。LLM：`num_ctx` を半減、次に 1 段小さいモデル |
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
 | `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない。詳細設計 server §11 `ReadSlotBusyError`）。例外は STT が Overlap に使う前の Chunk の読み取りで、打ち切り・枠が無いときとも待たず、再試行にもせず、Overlap なしで続ける（§10.3。詳細設計 server §20 `handle_transcribe`） |
-| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致 | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23） |
-| `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | yes（1 回のみ） | 再生成時は temperature を下げる。2 回目失敗で `failed` |
+| `INVALID_AUDIO` | WAV ヘッダ不正、sha256 不一致、ファイルを読めない（権限・I/O エラー。読み取りの打ち切りは `TIMEOUT`） | **no** | `audio_chunks.save_status = 'missing'`、UI で該当 Chunk を表示。VAD・STT は missing を書く前に、同じ書き込みトランザクションで Chunk の行を読み直してファイルを照合し、読めなかった後に再 PUT の修復（§23 の逆同期）が書き戻していれば missing にせず、その音声で続ける。lease が失効した旧ワーカーは missing を書かない（§9.3。詳細設計 server §20 `_recover_unreadable_chunk`）。STT が Overlap に使う前の Chunk が読めないときは Overlap なしで続け、どちらの Chunk も missing にしない。録音原本はブラウザ IndexedDB から再送可能（Phase 1 §23）。同じ内容の再 PUT で録音が戻ったら、このエラーで `failed` になっていた VAD・STT を自動で待機に戻す（除外した STT は戻さない。`missing` とジョブの `failed` は同じトランザクションで記録するので、直後にワーカーが落ちても戻せる。詳細設計 server §14） |
+| `SCHEMA_VALIDATION` | LLM 出力が JSON schema 不一致 | **no**（再生成は要約の合成の中で 1 回だけ） | 再生成時は temperature を下げる。2 回目失敗で `failed`。ジョブとしては再試行しない（再試行すると、もう一度 2 回生成する。詳細設計 server §11 `SchemaValidationError`） |
 | `BUSINESS_VALIDATION` | `summary` が空 | **no** | §12.5 段 7。段 3〜6 で全項目が除外されても、`summary` があれば成功扱い |
 | `INTERNAL` | その他例外 | yes | backoff |
 
-バックオフは Phase 1 §9.3 と同じ系列（2s, 5s, 10s, 30s, 60s …）に ±20% ジッター。`max_attempts` 既定 5。上限到達は `failed` とし、v4.0 §52〜§53 の DLQ に相当する扱い（UI に「文字起こしに失敗しました [再試行]」）。DLQ という別キューは作らない。`failed` 行そのものが DLQ である。
+バックオフは Phase 1 §9.3 と同じ系列（2s, 5s, 10s, 30s, 60s …）に ±20% ジッター。`max_attempts` 既定 5。上限到達は `failed`（STT で、落とした後のモデルをまだ試していなければ続ける。§7.3）とし、v4.0 §52〜§53 の DLQ に相当する扱い（UI に「文字起こしに失敗しました [再試行]」）。DLQ という別キューは作らない。`failed` 行そのものが DLQ である。
 
 ## 9.5 ジョブの生成順序と依存関係
 
 ```mermaid
 flowchart LR
     F[POST /finalize 成功] --> V["vad_chunk × N<br/>（source 別・chunk 別）"]
-    V -->|has_voice 確定| T["transcribe_chunk × N<br/>（has_voice=false は生成時点で skipped）"]
+    V -->|has_voice 確定| T["transcribe_chunk × N<br/>（has_voice=false は生成時点で skipped。<br/>サンプリングで選んだものを除く。§13.2）"]
     T -->|全 chunk completed/skipped| M[merge_transcript × 1]
     M -->|transcript_version +1| S[synthesize_minutes × 1]
     S --> C[meetings.status = completed]
@@ -701,12 +718,12 @@ flowchart LR
 | 遷移 | 生成条件（すべて同一トランザクション内で判定） | v4.0 対応 |
 | --- | --- | --- |
 | finalize → `vad_chunk` | `audio_chunks` 全行に対し `INSERT OR IGNORE` | §44（DB → Queue の順序は不要） |
-| `vad_chunk` 完了 → `transcribe_chunk` | `has_voice=1` なら `pending`、`0` なら `audio_chunks.stt_status='skipped'` にしてジョブを作らない | §32 |
+| `vad_chunk` 完了 → `transcribe_chunk` | `has_voice=1` なら `pending`、`0` なら `audio_chunks.stt_status='skipped'` にしてジョブを作らない（`vadSamplingRatio` で選んだ Chunk は、`0` でもジョブを作る。§13.2） | §32 |
 | `transcribe_chunk` 完了 → `merge_transcript` | `SELECT COUNT(*) FROM audio_chunks WHERE meeting_id=? AND stt_status NOT IN ('completed','skipped')` が 0 | §57〜§60 |
 | `merge_transcript` 完了 → `synthesize_minutes` | 即時。ただし §5.2 の排他規則で lease は STT 完了後 | §61 |
-| いずれかが `failed` | 後続を生成しない。`transcribe_chunk` の失敗は UI で「失敗 Chunk を再試行 / 除外して生成」を選ばせる。`vad_chunk` と `merge_transcript` の失敗は再試行のみで、除外の対象ではない（`exclude-failed` が取り消すのは `transcribe_chunk` の `failed` ジョブだけ。詳細設計 §14） | §97〜§98 |
+| いずれかが `failed` | 後続を生成しない。`transcribe_chunk` の失敗は UI で「失敗 Chunk を再試行 / 除外して生成」を選ばせる。`vad_chunk` と `merge_transcript` の失敗は再試行のみで、除外の対象ではない（`exclude-failed` が取り消すのは `transcribe_chunk` の `failed` ジョブだけ。詳細設計 §14）。例外：結果をコミットした後に `failed` で確定した `vad_chunk` は、全 Chunk が終わっていれば `merge_transcript` を生成する（後に生成する完了が無く、会議が止まるため） | §97〜§98 |
 
-「除外して生成」を選んだ場合、`failed` の `transcribe_chunk` を `cancelled` にし、`audio_chunks.stt_status='failed'` のまま `merge_transcript` を生成する。要約の入力には「この区間は文字起こしに失敗しました」を明示的に挿入する（v4.0 §98：AI に黙って欠落データを渡さない）。
+「除外して生成」は確定後の会議だけで受け付ける（録音中に通すと、Chunk がまだ無い会議に merge が作られて確定済みに進み、以後の Chunk を保存できない）。選んだ場合、`failed` の `transcribe_chunk` を `cancelled` にし、`audio_chunks.stt_status='failed'` のまま `merge_transcript` を生成する。要約の入力には「この区間は文字起こしに失敗しました」を明示的に挿入する（v4.0 §98：AI に黙って欠落データを渡さない）。
 
 ## 9.6 Meeting State Machine（Phase 2 拡張）
 
@@ -738,8 +755,8 @@ stateDiagram-v2
 
 | 項目 | 内容 |
 | --- | --- |
-| 入力 | `audio_chunks` 1 行（`local_path`、`sha256`、`start_offset_ms`、`source`）と、同一 `source` の直前 Chunk（Overlap 用、存在すれば） |
-| 前処理 | (1) ファイルの SHA-256 を再計算し `sha256` と照合。不一致は `INVALID_AUDIO`（non-retryable）。(2) WAV ヘッダ検証（Phase 1 §16 と同じ 13 フィールド）。(3) 直前 Chunk の末尾 3 秒（48,000 サンプル）を先頭に連結 |
+| 入力 | `audio_chunks` 1 行（`local_path`、`sha256`、`start_offset_ms`、`source`）と、同一 `source` の直前 Chunk（Overlap 用。存在し、終わりが今の Chunk の始まりと一致すれば。§10.3） |
+| 前処理 | (1) ファイルの SHA-256 を再計算し `sha256` と照合。不一致は `INVALID_AUDIO`（non-retryable）。(2) WAV ヘッダ検証（Phase 1 §16 と同じ 13 フィールド）。(3) 続いている直前 Chunk があれば、その末尾 3 秒（48,000 サンプル）を先頭に連結（§10.3） |
 | 実行 | faster-whisper `WhisperModel.transcribe()`。モデルは `meetings.stt_model_used`（未設定なら `capabilities` の推奨）。プール内でモデルはプロセスごとに 1 回ロードしキャッシュする |
 | 後処理 | Overlap 分のセグメントを除去（§10.3）、絶対時刻へ補正、`confidence` 算出（§10.4）、`transcript_segments` へ `INSERT OR IGNORE` |
 | 出力 | `audio_chunks.stt_status = 'completed'`、`processing_jobs.duration_ms`、`usage_metrics(stt_seconds, stt_duration_ms)` |
@@ -759,11 +776,11 @@ stateDiagram-v2
 
 ## 10.3 Overlap の扱い
 
-v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ、前 Chunk が無い（最初の Chunk）・読めない・読み取りを打ち切った・読み取りの枠が無かったときは 0（Overlap なしで続ける。§9.4）。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
+v4.0 §38 の通り、録音ファイルは Overlap しない。STT 入力を組む際に前 Chunk 末尾 3 秒を連結し、結果から先頭に付けた分（`prefix_ms`）に**完全に収まる**（`end ≤ prefix_ms`）セグメントを捨てる。境界を跨ぐセグメントは保持し、`start_ms` / `end_ms` を `chunk.start_offset_ms - prefix_ms + segment.start` / `+ segment.end` で絶対時刻に補正する。`prefix_ms` は実際に付けた長さで、3 秒（`overlap_ms`）とは限らない：前 Chunk が 3 秒より短ければその長さ（1 ms 未満の端数は付けない。付けると、整数の `prefix_ms` と付けた長さが食い違う）、前 Chunk が無い（最初の Chunk）・前 Chunk の終わりが今の Chunk の始まりと一致しない・読めない・読み取りを打ち切った・読み取りの枠が無かったときは 0（Overlap なしで続ける。§9.4）。離れた音声をつなぐと、またいだセグメントの時刻が録音の無い区間に入り、離れた発話が 1 つの文になる。0 のときは、今の Chunk の冒頭のセグメントを前 Chunk の担当とみなして捨てず、先頭に付けた分のずらしもしない（`start_ms = chunk.start_offset_ms + segment.start`。`end ≤ 0` で捨てるのは 0 ms で終わる長さ 0 のものだけ）。詳細設計 server §16.4 `build_input`・`to_absolute`。
 
 ```mermaid
 flowchart LR
-    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・読めない・枠が無ければ 0）"] --- B["Chunk N（30s）"]
+    A["Chunk N-1 末尾 P ms<br/>（P = prefix_ms：min(overlap_ms = 3000, N-1 の長さ)。<br/>N-1 が無い・続いていない・読めない・枠が無ければ 0）"] --- B["Chunk N（30s）"]
     A -.->|"連結して STT 入力（30s + P）"| C["セグメント列"]
     C --> D{"end ≤ P?"}
     D -->|yes| E["捨てる<br/>（N-1 が担当済み。P = 0 なら長さ 0 のものだけ）"]
@@ -806,17 +823,17 @@ Phase 1 §3.10 で先送りした重複排除アルゴリズムを確定する�
 
 1. Unicode NFKC 正規化
 2. 全角英数字 → 半角、カタカナは全角に統一
-3. 句読点・記号（`。、，．,.!?！？「」()（）`）と空白を除去
+3. 句読点・記号（`。、，．,.!?！？「」()（）`）と空白を除去（英語の類似度に使う単語は、除去する位置で区切って別に取る。§11.3）
 4. 英字を小文字化
 5. 日本語の長音・促音のゆれは扱わない（Phase 2 では過剰な同一視を避ける）
 
 ## 11.3 Overlap 重複排除（同一 source 内）
 
-隣接 Chunk 境界（`chunk N-1` の末尾 3 秒と `chunk N` の先頭 3 秒に相当する時間窓）にあるセグメント対だけを比較対象にする。会議全体で総当たりはしない。
+隣接 Chunk 境界（`chunk N-1` の末尾 3 秒と `chunk N` の先頭 3 秒に相当する時間窓）にあるセグメント対だけを比較対象にする。会議全体で総当たりはしない。比べるのは、連番が隣り合い、前の Chunk の終わりが次の Chunk の始まりと一致する組だけ（§10.3 で Overlap を付ける条件と同じ）。それ以外の行は、時刻と文面が重なっても同じ音声ではない。行は窓に一部でも掛かれば対象にする（境界をまたぐ長い発話を外さない）。
 
 ```mermaid
 flowchart TB
-    S["同一 source のセグメントを start_ms 順に走査"] --> W{"隣接 Chunk 境界の<br/>±3.5s 窓に両方入る?"}
+    S["同一 source のセグメントを start_ms 順に走査"] --> W{"続いた Chunk の境界の<br/>±3.5s 窓に両方掛かる?"}
     W -->|no| K1[kept]
     W -->|yes| T{"時間重なり率 ≥ 0.5?"}
     T -->|no| K2[kept]
@@ -830,7 +847,7 @@ flowchart TB
 | 判定 | 定義 | 既定値（設定値） |
 | --- | --- | --- |
 | 時間重なり率 | `overlap_ms / min(dur_a, dur_b)` | 0.5 |
-| 類似度 | `1 − levenshtein(norm_a, norm_b) / max(len_a, len_b)`。日本語は文字単位、英語は単語単位。正規化後に `norm_a` または `norm_b` が空（記号やフィラーだけの発話）なら類似度 0 として扱い、この式を評価しない（`max(len_a, len_b) = 0` での除算を起こさない） | 0.8 |
+| 類似度 | `1 − levenshtein(norm_a, norm_b) / max(len_a, len_b)`。日本語は文字単位、英語は単語単位（`normalized_text` には空白が無いので、単語は `text` を同じ規則で正規化しながら区切って取る）。正規化後に `norm_a` または `norm_b` が空（記号やフィラーだけの発話）なら類似度 0 として扱い、この式を評価しない（`max(len_a, len_b) = 0` での除算を起こさない） | 0.8 |
 | 包含 | `norm_a` が `norm_b` の部分文字列（またはその逆）で、長さ比が 0.3〜0.95 | — |
 
 「部分重複」は Chunk 境界で発話が切れ、N-1 側が前半だけ、N 側が全文を拾ったケースである。長い方を残すことで文が復元される。「表記ゆれ」は類似度しきい値 0.8 で吸収する範囲にとどめ、しきい値未満は別発話として両方残す（取りこぼしより二重残しを選ぶ。利用者が UI で削除できる）。
@@ -851,7 +868,7 @@ v4.0 §62 に従い、確定 transcript は次の行形式で要約ジョブに�
 [05:30] [mic] [seg:—] （この区間は文字起こしに失敗しました）
 ```
 
-`[seg:<id 先頭 8 桁>]` を含めるのは、`sourceSegmentIds` の実在チェック（§12.5）で LLM が参照できる ID を与えるためである。8 桁への短縮は、ローカル LLM のコンテキスト長を節約するためで、サーバー側で完全 ID に復元する（衝突時は 12 桁に伸ばす）。
+`[seg:<id 先頭 8 桁>]` を含めるのは、`sourceSegmentIds` の実在チェック（§12.5）で LLM が参照できる ID を与えるためである。8 桁への短縮は、ローカル LLM のコンテキスト長を節約するためで、サーバー側で完全 ID に復元する。先頭 8 桁が衝突する行は（何件でも）すべて 12 桁に伸ばし、12 桁でも衝突すれば完全 ID を使う。行に出す側と復元する側は同じ対応を使い、復元するのは行に出した形か完全 ID とちょうど一致するものだけとする（詳細設計 server §18.1 `segment_refs`）。
 
 ---
 
@@ -890,7 +907,7 @@ COMMIT;
 | `options.num_ctx` | transcript のトークン数 + 出力余裕（2,048）。モデル上限を超える場合は §12.3 の分割 |
 | `keep_alive` | `"5m"`。要約完了後に VRAM を解放し STT と競合しないようにする |
 | タイムアウト | 接続 10 秒、応答 600 秒（`cpu_only` は 1,800 秒）。設定値 |
-| 接続先の allowlist | `127.0.0.1` / `localhost` のみ。Ollama の URL は設定可能だが Phase 1 §4.4 の allowlist を通す |
+| 接続先の allowlist | `127.0.0.1` / `localhost` のみ。Ollama の URL は設定可能だが Phase 1 §4.4 の allowlist を通す。環境変数・OS のプロキシは使わない（URL が `127.0.0.1` でも、ループバックを除外していないプロキシの設定があると transcript がプロキシへ届く。詳細設計 server §19.1） |
 
 ## 12.3 長い会議の分割
 
@@ -898,7 +915,7 @@ COMMIT;
 
 1. transcript を `num_ctx` の 60% 以内に収まる時間窓に分割（発話境界で切る）
 2. 各窓で「窓内の要約 + 決定事項 + アクションアイテム」を `MeetingSummary` と同じスキーマで生成（Map）
-3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds` は Map 段階の値を保持させる
+3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds`・`quote`・`evidenceSpan` は Map 段階の値を保持させる。Reduce の入力も指示文を含めて予算に収め、全部が入らなければ、収まる組ごとに段階を分けて統合する。どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ（超えて送ると Ollama が入力を黙って切り、前の区間の決定事項が消える。詳細設計 server §19.5）
 4. Reduce の出力に対して §12.5 の検証を行う
 
 窓が 1 つで済む会議は Map = 最終出力とし Reduce を省く。分割数は `meeting_summary_versions.validation_json` に記録する。
@@ -993,11 +1010,11 @@ v4.0 §65〜§66 の Schema Validation + Business Validation を次の順で実�
 | --- | --- | --- |
 | 1 | JSON としてパース可能 | `SCHEMA_VALIDATION`。temperature 0 で 1 回再生成。再失敗は `failed` |
 | 2 | JSON Schema 準拠（必須キー・型・配列） | 同上 |
-| 3 | 各項目の `sourceSegmentIds` が非空で、全 ID が `transcript_segments`（`merged_version = 現在版`）に実在 | **該当項目を `rejected` へ移す**（`SEGMENT_ID_NOT_FOUND` / `SEGMENT_ID_EMPTY`）。再生成しない |
+| 3 | 各項目の `sourceSegmentIds` が非空で、全 ID が `transcript_segments`（`merged_version = 現在版`）に実在（行に出した短縮 ID か完全 ID とちょうど一致。長い ID を切り詰めて合わせない。§11.5） | **該当項目を `rejected` へ移す**（`SEGMENT_ID_NOT_FOUND` / `SEGMENT_ID_EMPTY`）。再生成しない |
 | 3a | `decisions` / `actionItems` の逐語引用（v4.0 §66.2 段階2。詳細設計 server §19.4 `_check_evidence`・`_supported_by`）。上から順に見て、最初に落ちた検査の理由を付ける：(1) `evidenceSpan.segmentId` が `sourceSegmentIds`（解決後）のどれかで、`[start, end)` がそのセグメント本文の範囲内 → (2) `quote` が空でなく、そのセグメント本文に逐語で出現 → (3) 本文の `[start, end)` が `quote` と一致 → (4) (1)〜(3) を通ったときだけ、決定内容（`text`）・タスク（`task`）の正規化後の文字バイグラムの 50% 以上が `quote` に出現。(4) が測るのは語彙の重なりで、含意ではない：`quote` を否定・反転した主張（「据え置きで決定しました」に対する「据え置きで決定しなかった」）も文字が重なれば通る。否定・極性の検査は入れず、既知の制限として受け入れる（日本語の否定は語尾・助詞・言い換えで表れ、決定的な規則では誤検出と見逃しが多い。逐語の `quote` と根拠の位置は (1)〜(3) で保証され、UI は採用した項目ごとに根拠リンク（`sourceSegmentIds` から Transcript の該当行へスクロール。§18）を出すので、利用者が元発言と照らして矛盾に気づける） | 該当項目を `rejected`。(1)・(3) は `EVIDENCE_SPAN_MISMATCH`、(2) は `QUOTE_NOT_VERBATIM`、(4) は `CLAIM_NOT_SUPPORTED`。再生成しない |
 | 4 | `assignee` が非 null なら、その文字列（正規化後）が `quote`（正規化後）に出現。参照セグメント全体ではなく引用の中を見る（同じセグメントに出る別人の名前を担当者にさせない）。確かめるのは名前が `quote` にあることで、その人がこの項目のタスクに掛かることではない：1 つの `quote` に複数の人とタスクがある（「田中さんが資料を作り、鈴木さんが会場を予約」）と、別のタスクの人も通る。どの人がどのタスクに掛かるかは係り受けの解析が要り、決定的な規則では誤検出と見逃しが多いので、既知の制限として受け入れる（段 3a (4) の否定と同じ扱い。UI の根拠リンクで利用者が元発言と照らす） | 該当項目を `rejected`（`ASSIGNEE_NOT_IN_TRANSCRIPT`）。v4.0 §63「AI に話者名を推定させない」の実装 |
-| 5 | `deadline` が非 null なら、`deadline` の期限表現（日付・曜日・相対表現。「来週」「月末」等）のすべてが `quote` にも出現する。期限表現を含まない `deadline`（「次回の定例まで」）は、正規化後の文字列がそのまま `quote` に出現する。`quote` に期限表現があるだけでは通さない（`quote` の「来週」は `deadline` の「月末」を裏付けない）。月・週と時期の組（「来月上旬」「今週末」）は 1 つの表現として比べ、`quote` の別の日付の部品を寄せ集めて通さない（「今月上旬に確認し、来月下旬に提出」は「来月上旬」を裏付けない）。週と曜日の組（「来週金曜」「next week friday」）も 1 つの表現として比べ、`quote` の「今週金曜」と別の「来週」を寄せ集めて通さない（「next friday」「this friday」も週の修飾まで 1 つの表現として比べ、`quote` の「this friday」で `deadline` の「next friday」を通さない。「の」の有無と英語の語順「friday next week」は同じ表現とみなす。英語の組は正規化で空白が落ちた形でも切り出す。空白を必須にすると「next week friday」が「friday」だけに縮んで「this week friday」に通る。組でない英語の「next week」「end of」は部品として切り出さず、文字列そのものが `quote` に現れることを求める。部品にすると「end of month」が「end of the week」に、「next weekend」が「next week」に通る。組でない週の修飾と時刻を併せ持つ `deadline`（「next week 5pm」）は、時刻に加えて `deadline` 全体が句として `quote` に現れることを求め、`quote` の「this week 5pm」で通さない（時刻だけで比べると週の修飾が落ちる）。「day after tomorrow」は「明後日」と同じく 1 つの表現として比べ、その中の「tomorrow」で `deadline` の「tomorrow」を通さない。`quote` の英語の期限表現は、正規化前の `quote` で語として現れるもの（前後が英数字でない）だけを数える。正規化で空白が落ちると「Simon day」が「monday」に、「meow」が「eow」に当たる）。「再来月」「再来週」は組（「再来月末」「再来週末」）も単独も 1 つの表現として比べ、その中の「来月末」「再来週」で `deadline` の「来月末」「再来週末」を通さない。年の付いた日付（「2026年11月20日」「26年11月20日」「2026/11/20」「26/11/20」）も年まで 1 つの表現として比べ、年の違う同じ月日を通さない。元号の付いた年（「令和8年」「令和元年」）は元号まで比べ、元号の違う同じ年・月日を通さない。相対の年（「再来年」「来年」「今年」「去年」。「の」の有無は問わない）も月日と 1 つの表現として比べ、`quote` の「再来年11月20日」で `deadline` の「来年11月20日」を通さない。月日の付かない相対の年（「来年」「来年11月」「来年度末」「来年春」）も、後ろの月・年度・時期と 1 つの表現として比べ、`quote` の「再来年」で `deadline` の「来年」を、「来年3月」で「来年11月」を通さない（部分文字列で比べると「来年」が「再来年」の中に当たる）。年の無い月日の `deadline` は、年の付いた `quote` では裏付けない。日付に付いた時刻（「11月20日午後5時」「11/21 17:00」。「の」の有無は問わない）も日付と 1 つの表現として比べ、同じ日付の別の時刻（`quote` の「11月20日午前9時」）を通さない。時刻の無い日付・時刻だけの `deadline` も、時刻の付いた `quote` では裏付けない（年と同じ扱い。英語の時刻も同じで、`quote` の「11/20 5pm」は `deadline` の「5pm」を裏付けない）。日本語の曜日に付いた時刻（「来週金曜9時」「月曜日の17時」。「金曜日」と「金曜」は同じ表現とみなす）も曜日と 1 つの表現として比べ、`quote` の「来週金曜9時、月曜17時」の別の句の曜日と時刻を寄せ集めて `deadline` の「来週金曜17時」を通さない。日付・曜日などに付いた日本語の時間帯（「来週金曜午後」「11月20日の午後」。時刻の付かない「午前」「午後」に限り、「午前中」は「午前」と同じとみなす）も時刻と同じく 1 つの表現として比べ、`quote` の「来週金曜午前」や、別の句の「午後」との寄せ集め（「来週金曜に確認し、午後に提出」）で通さない（時間帯の無い `deadline` も、時間帯の付いた `quote` では裏付けない。「朝」「昼」「夜」は「朝会」「昼休み」「今夜」のように語の中に現れるので比べない）。相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現として比べ、`quote` の「来月21日」の「来月」で `deadline` の「来月20日」を通さない（日の付いた `quote` は日の無い「来月」を裏付けない）。英語の時刻（「5pm」「9 am」「5:30pm」）も、日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」。「at」の有無は問わない）と 1 つの表現として比べ、`quote` の「next Friday 9am」で `deadline` の「next Friday 5pm」を通さない（別の句の曜日と時刻も寄せ集めない）。英語の曜日の後ろの 24 時間制の時刻（「friday 17:00」）も曜日と 1 つの表現とし、`quote` の「friday 9:00 … monday 17:00」の寄せ集めで通さない。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず別の表現とする。相対表現を日付に換算した `deadline`（`quote` は「来週」、`deadline` は「11月20日」）も通さない：換算の基準（会議の日付・タイムゾーン）を検証は持たず、換算の正しさを確かめられない。期限表現を含まない `deadline` が英数字で始まる・終わるときは、`quote` の中でも英数字に挟まれない句全体として現れることを求める（「next week」は「next weekend」に、「end of month」は「end of monthly」に通らない）。日本語は語の境目を文字から決められないので部分文字列で比べる。確かめるのは期限表現が `quote` にあることで、その期限がこの項目のタスクに掛かることではない：1 つの `quote` に複数のタスクと期限がある（「今月上旬に確認し、来月下旬に提出」）と、別のタスクの期限も通る。段 4 と同じ理由で既知の制限とする。期限表現の前後の向き・範囲の語（「まで」「以降」「から」「以前」「by」「after」）も比べない：`deadline` の「11月20日まで」は `quote` の「11月20日以降」でも通る。向きは期限表現の外の助詞・語で表れ、言い換え（「以後」「より後」）も多く、決定的な規則では誤検出と見逃しが多いので、段 3a (4) の否定・極性と同じく既知の制限とする（UI の根拠リンクで利用者が元発言と照らす）。詳細設計 server §19.4 `_deadline_supported` | 該当項目を `rejected`（`DEADLINE_NOT_IN_TRANSCRIPT`） |
-| 6 | `topics` / `decisions` / `actionItems` 内の正規化テキスト重複 | 後続を `rejected`（`DUPLICATE`） |
+| 5 | `deadline` が非 null なら、`deadline` の期限表現（日付・曜日・相対表現。「来週」「月末」等）のすべてが `quote` にも出現する。期限表現を含まない `deadline`（「次回の定例まで」）は、正規化後の文字列がそのまま `quote` に出現する。`quote` に期限表現があるだけでは通さない（`quote` の「来週」は `deadline` の「月末」を裏付けない）。月・週と時期の組（「来月上旬」「今週末」）は 1 つの表現として比べ、`quote` の別の日付の部品を寄せ集めて通さない（「今月上旬に確認し、来月下旬に提出」は「来月上旬」を裏付けない）。週と曜日の組（「来週金曜」「next week friday」）も 1 つの表現として比べ、`quote` の「今週金曜」と別の「来週」を寄せ集めて通さない（「next friday」「this friday」も週の修飾まで 1 つの表現として比べ、`quote` の「this friday」で `deadline` の「next friday」を通さない。「の」の有無と英語の語順「friday next week」は同じ表現とみなす。英語の組は正規化で空白が落ちた形でも切り出す。空白を必須にすると「next week friday」が「friday」だけに縮んで「this week friday」に通る。組でない英語の「next week」「end of」は部品として切り出さず、文字列そのものが `quote` に現れることを求める。部品にすると「end of month」が「end of the week」に、「next weekend」が「next week」に通る。組でない週の修飾と時刻を併せ持つ `deadline`（「next week 5pm」）は、時刻に加えて `deadline` 全体が句として `quote` に現れることを求め、`quote` の「this week 5pm」で通さない（時刻だけで比べると週の修飾が落ちる）。期限表現として切り出さない日付が残る `deadline`（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、略記の曜日「Fri. 5pm」、曜日に添えた日「来週金曜(20日)」）も同じく全体を句として求め、曜日だけが同じ `quote` の「Friday, November 27」や、時刻だけが同じ `quote` の「Mon. 5pm」で通さない（略記の曜日と略さない曜日は別の書き方として通さない。月名の略記「Nov」・序数「20th」・時刻の前の「at」の違いは問わない。日と月の順序の違いは別の書き方として通さない。年は `deadline` にあれば `quote` にも求めるが、年の無い英語の月名の日付は、日本語・数字の日付と違い、年の付いた `quote` でも通る）。「day after tomorrow」は「明後日」と同じく 1 つの表現として比べ、その中の「tomorrow」で `deadline` の「tomorrow」を通さない（「today」「yesterday」「day before yesterday」も同じ。後ろの時刻とも 1 つの表現とし、`quote` の「yesterday at 5pm」で `deadline` の「today 5pm」を通さない。日本語の「今日」「昨日」「一昨日」も同じで、`quote` の「昨日午後5時」で `deadline` の「今日午後5時」を通さない。「本日」は「今日」と同じ表現とみなす）。`quote` の英語の期限表現は、正規化前の `quote` で語として現れるもの（前後が英数字でない）だけを数える。正規化で空白が落ちると「Simon day」が「monday」に、「meow」が「eow」に当たる）。「再来月」「再来週」は組（「再来月末」「再来週末」）も単独も 1 つの表現として比べ、その中の「来月末」「再来週」で `deadline` の「来月末」「再来週末」を通さない。年の付いた日付（「2026年11月20日」「26年11月20日」「2026/11/20」「26/11/20」）も年まで 1 つの表現として比べ、年の違う同じ月日を通さない（年と月日の間の「の」の有無は問わない。「2026年の11月20日」）。元号の付いた年（「令和8年」「令和元年」）は元号まで比べ、元号の違う同じ年・月日を通さない。相対の年（「再来年」「来年」「今年」「去年」。「の」の有無は問わない）も月日と 1 つの表現として比べ、`quote` の「再来年11月20日」で `deadline` の「来年11月20日」を通さない。月日の付かない相対の年（「来年」「来年11月」「来年度末」「来年春」）も、後ろの月・年度・時期と 1 つの表現として比べ、`quote` の「再来年」で `deadline` の「来年」を、「来年3月」で「来年11月」を通さない（部分文字列で比べると「来年」が「再来年」の中に当たる）。年の無い月日の `deadline` は、年の付いた `quote` では裏付けない。日付に付いた時刻（「11月20日午後5時」「11/21 17:00」。「の」の有無は問わない）も日付と 1 つの表現として比べ、同じ日付の別の時刻（`quote` の「11月20日午前9時」）を通さない。時刻の無い日付・時刻だけの `deadline` も、時刻の付いた `quote` では裏付けない（年と同じ扱い。英語の時刻も同じで、`quote` の「11/20 5pm」「11/20 at 5pm」は `deadline` の「5pm」を裏付けない。「at」の有無は問わず、「reviews it 11/20 and calls at 5pm」の別の句の日付と時刻は `deadline` の「11/20 at 5pm」を裏付けない）。日本語の曜日に付いた時刻（「来週金曜9時」「月曜日の17時」。「金曜日」と「金曜」は同じ表現とみなす）も曜日と 1 つの表現として比べ、`quote` の「来週金曜9時、月曜17時」の別の句の曜日と時刻を寄せ集めて `deadline` の「来週金曜17時」を通さない。日付・曜日などに付いた日本語の時間帯（「来週金曜午後」「11月20日の午後」。時刻の付かない「午前」「午後」に限り、「午前中」は「午前」と同じとみなす）も時刻と同じく 1 つの表現として比べ、`quote` の「来週金曜午前」や、別の句の「午後」との寄せ集め（「来週金曜に確認し、午後に提出」）で通さない（時間帯の無い `deadline` も、時間帯の付いた `quote` では裏付けない。「朝」「昼」「夜」は「朝会」「昼休み」「今夜」のように語の中に現れるので比べない）。相対の月と日（「来月20日」「再来月の5日」）も 1 つの表現として比べ、`quote` の「来月21日」の「来月」で `deadline` の「来月20日」を通さない（日の付いた `quote` は日の無い「来月」を裏付けない）。英語の時刻（「5pm」「9 am」「5:30pm」）も、日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」。「at」の有無は問わない。「5 p.m.」「5 P.M.」は「5pm」と同じとみなす）と 1 つの表現として比べ、`quote` の「next Friday 9am」で `deadline` の「next Friday 5pm」を通さない（別の句の曜日と時刻も寄せ集めない）。英語の曜日の後ろの 24 時間制の時刻（「friday 17:00」）も曜日と 1 つの表現とし、`quote` の「friday 9:00 … monday 17:00」の寄せ集めで通さない。期限表現は、日本語・数字・英語のどれも、文の終わり（「。」「！」「？」と英語の「.」）をまたいで 1 つの表現にしない：`quote` の「来年11月末。金曜に提出」「11/20。17:00」は別の文の部品の寄せ集めで、`deadline` の「来年11月末金曜」「11/20 17:00」を通さない。英語も同じで、`quote` の「Friday. 5pm is the call」「November 20. 5pm is the call」は `deadline` の「Friday 5pm」「November 20 5pm」を通さず、1 つの文の「Friday at 5pm」は通す（読点「、」と「の」は区切りの違いとして問わない。「.」は、後ろが空白・文末か、英字の後ろの数字のときだけ文の終わりとみなし、月・曜日の略記「Nov.」「Fri.」と「p.m.」、数字の間の「.」は除く）。12 時間制と 24 時間制（「5pm」と「17:00」）は換算せず別の表現とする。相対表現を日付に換算した `deadline`（`quote` は「来週」、`deadline` は「11月20日」）も通さない：換算の基準（会議の日付・タイムゾーン）を検証は持たず、換算の正しさを確かめられない。期限表現を含まない `deadline` が英数字で始まる・終わるときは、`quote` の中でも英数字に挟まれない句全体として現れることを求める（「next week」は「next weekend」に、「end of month」は「end of monthly」に通らない）。日本語は語の境目を文字から決められないので部分文字列で比べる。確かめるのは期限表現が `quote` にあることで、その期限がこの項目のタスクに掛かることではない：1 つの `quote` に複数のタスクと期限がある（「今月上旬に確認し、来月下旬に提出」）と、別のタスクの期限も通る。段 4 と同じ理由で既知の制限とする。期限表現の前後の向き・範囲の語（「まで」「以降」「から」「以前」「by」「after」）も比べない：`deadline` の「11月20日まで」は `quote` の「11月20日以降」でも通る。向きは期限表現の外の助詞・語で表れ、言い換え（「以後」「より後」）も多く、決定的な規則では誤検出と見逃しが多いので、段 3a (4) の否定・極性と同じく既知の制限とする（UI の根拠リンクで利用者が元発言と照らす）。詳細設計 server §19.4 `_deadline_supported` | 該当項目を `rejected`（`DEADLINE_NOT_IN_TRANSCRIPT`） |
+| 6 | `topics` / `decisions` / `actionItems` 内で、既に採用した項目と正規化テキストが重複 | 後続を `rejected`（`DUPLICATE`）。段 3〜5 で落ちた項目は重複の基準にしない（根拠の無い項目が先に来ても、同じ内容の正しい項目を採用する） |
 | 7 | `summary` が空でない | `BUSINESS_VALIDATION`（non-retryable）。ただし 3〜6（3a を含む）で全項目が除外されても `summary` があれば成功扱い |
 
 「再生成ではなく除外」を採る理由は Phase 1 §3.8 の通り（軽量モデルは再生成でも同種の幻覚を再現しやすく、時間もかかる）。除外された項目は UI（§18）で「AI が生成したが根拠を確認できなかった項目」として折りたたみ表示し、利用者が元発言を見て手動で採用できる。採用操作は `meeting_notes` への書き込みであり、`meeting_summary_versions` は変更しない。
@@ -1018,7 +1035,7 @@ Phase 1 §3.8 で先送りした注記テーブルを、静的な設定ファイ
 
 ## 12.7 版管理と再生成
 
-v4.0 §67〜§68 を継承する。再生成は新しい `version` 行を追加し、旧版を削除しない。`transcript_version` が進んだ後の再生成は自動では起動せず、UI の「再生成」操作でのみ起動する（利用者が transcript を修正した直後に AI が勝手に上書きする体験を避ける）。
+v4.0 §67〜§68 を継承する。再生成は新しい `version` 行を追加し、旧版を削除しない。`transcript_version` が進んだ後の再生成は自動では起動せず、UI の「再生成」操作でのみ起動する（利用者が transcript を修正した直後に AI が勝手に上書きする体験を避ける）。STT の再実行の途中（会議が `transcribing`）で受け付けた再生成は、再実行の merge が終わるまで始めず、新しい版の要約として 1 回だけ走らせる（詳細設計 server §8 `repo.lease_job`）。始めると、やり直しが残っているのに会議が `completed` になる。その間も前の版の transcript と要約は読める。再実行の STT が失敗したまま残っていれば、再試行か除外で merge が終わるまで待つ。
 
 **合成の間に transcript が進んだとき。** 要約の合成中に merge（撮り直しの入れ替え・手動 STT の後）が `transcript_version` を進めたら、その要約は保存せず、会議も `completed` にしない。同じ要約ジョブを `pending` に戻し、新しい版で合成し直す（詳細設計 server §20 `handle_summary`、§8 `repo.requeue_job`）。合成・検証が失敗したときも、版が進んでいれば失敗として記録せずに同じく戻す（試行回数は使わない。版の比較は失敗を記録するのと同じトランザクションで行う）。合成の途中でワーカーが落ちて lease が切れたとき（失敗の報告が無い）も同じで、合成の前にジョブの行へ控えた版（`processing_jobs.input_transcript_version`。lease のたびに消す）を Sweeper が回収と同じトランザクションで今の版と比べ、進んでいれば回数切れでも `failed` にせずに戻す（詳細設計 server §14）。控える前に落ちた試行は比べず、従来どおり回数を数える。要約を保存した試行は、保存と同じトランザクションでジョブを `completed` にするので、その後にワーカーが落ちても Sweeper は回収せず、版が進んでいても作り直さない（上の「進んだ後の再生成」は利用者の操作に限る）。古い版に対する失敗で `failed` にすると、会議も `failed` になり、新しい版の要約は利用者が再試行するまで作られない。版が同じなら従来どおり失敗として扱う。merge は要約ジョブを作ろうとするが、実行中の行が一意制約で先にあるので作れず、そのまま保存すると新しい版の transcript に古い版の要約が組になる。まだ要約を保存していないので、上の「進んだ後の再生成」ではなく元の要求（初回の要約・利用者の再生成）の続きとして扱う。
 
@@ -1051,14 +1068,14 @@ v4.0 §67〜§68 を継承する。再生成は新しい `version` 行を追加�
 | --- | --- |
 | モデル | Silero VAD（ONNX、約 2 MB）。`{dataDir}/models/vad/` に配置。CPU で実行（GPU 不要） |
 | 入力 | Chunk の WAV（16kHz mono。Silero の要求と一致） |
-| 判定 | 512 サンプル窓の確率列から、`threshold`（既定 0.5）以上が `min_speech_ms`（既定 250ms）以上続く区間を音声とし、Chunk 内の音声区間合計が `min_voiced_ms`（既定 500ms）以上なら `has_voice=1` |
+| 判定 | 512 サンプル窓の確率列から、`threshold`（既定 0.5）以上が `min_speech_ms`（既定 250ms。満たす最小は 8 窓 = 256ms）以上続く区間を、その始まりの窓から音声とし、Chunk 内の音声区間合計が `min_voiced_ms`（既定 500ms）以上なら `has_voice=1`。512 サンプルに満たない最後の窓は 0 で埋めて判定し、長さには埋めた分を数えない（捨てると、ちょうど 500ms の発話が 480ms になり無音と判定される） |
 | 出力 | `audio_chunks.has_voice`、`server_vad_score`（音声区間の割合 0..1）、`vad_source='server_silero'` |
 | 優先度 | STT より先（`priority=50`）。VAD は軽いので全 Chunk の VAD を先に終わらせ、STT ジョブ数を確定させる |
 | モデル未配置 | VAD を実行せず、ブラウザ側の `has_voice` をそのまま採用して `vad_source='browser_rms'` のまま `processing_jobs.status = 'completed'` にし、§9.5 の `transcribe_chunk` 生成へ進む（VAD 不在で処理を止めない）。`skipped` は `audio_chunks.stt_status` にのみ使う値であり、`processing_jobs.status` に `skipped` は存在しない。モデル配置を待って再試行する設定（既定オフ）では §9.4 の `MODEL_MISSING` として `retrying` にし、`attempts` を増やさない |
 
 ## 13.2 false negative 率の実測
 
-Phase 1 §3.2 の指標を実装する。`has_voice=0` の Chunk も利用者が UI で「この区間を文字起こし」を選べるようにし、その結果が非空だった件数を `usage_metrics(vad_false_negative)` に記録する。加えて、設定で「無音判定 Chunk の 10% をサンプリングして STT にかける」オプションを持ち、`skipped` の妥当性を継続的に測る。この設定は既定オフ（CPU/GPU 時間を消費するため）。
+Phase 1 §3.2 の指標を実装する。`has_voice=0` の Chunk も利用者が UI で「この区間を文字起こし」を選べるようにし、その結果が非空だった件数を `usage_metrics(vad_false_negative)` に記録する。加えて、設定で「無音判定 Chunk の 10% をサンプリングして STT にかける」オプションを持ち、`skipped` の妥当性を継続的に測る。この設定は既定オフ（CPU/GPU 時間を消費するため）。`PUT /v1/settings` の `vadSamplingRatio`（0〜1）で割合を決め、選ぶかは Chunk の ID で決める（やり直しても同じ結果になる）。選んだ Chunk は `has_voice=0` のまま STT に回し、結果は手動のときと同じく transcript に入る。非空なら `vad_false_negative` に数える（手動の結果は今は数えていない。詳細設計 server §26 R2）。
 
 ---
 
@@ -1072,21 +1089,21 @@ Phase 1 §12 のエンドポイントは変更しない。以下を追加する�
 | `GET` | `/v1/models` | STT / LLM の候補一覧と選択状態 | `200 ModelsResponse` |
 | `POST` | `/v1/models/download` | §7.4 の明示ダウンロード。`{ kind: "stt", name }` | `202` |
 | `PUT` | `/v1/settings` | 言語、モデル選択、しきい値等 | `200` |
-| `GET` | `/v1/meetings` | 一覧（status、作成日時） | `200` |
+| `GET` | `/v1/meetings` | 一覧（status、作成日時、世代 `generation`） | `200` |
 | `GET` | `/v1/meetings/{id}` | 詳細（status、chunk 数、ジョブ集計、モデル） | `200 MeetingDetailResponse` |
-| `DELETE` | `/v1/meetings/{id}` | 会議と録音ファイルの削除（確認付き） | `204` |
+| `DELETE` | `/v1/meetings/{id}` | 会議と録音ファイルの削除（確認付き）。`If-Match: <generation>` 必須（`GET` で読んだ世代。無ければ `428`、違えば `404`。応答が失われて送り直した削除が、同じ ID で作り直した会議を消さない）。録音を消せなければ `500` で会議を残し、もう一度の削除でやり直せる（残った会議の、無くなった録音は `GET /chunks` が `registered: false` で返す）。大文字小文字だけが違う ID の会議と録音のディレクトリを共有していれば `422` で断る（詳細設計 server §21.3） | `204` |
 | `GET` | `/v1/meetings/{id}/transcript?version=` | 確定 transcript（既定は最新版） | `200 TranscriptResponse` |
 | `GET` | `/v1/meetings/{id}/segments?includeRejected=` | Merger 前の全セグメント（デバッグ・重複確認用） | `200` |
 | `GET` | `/v1/meetings/{id}/summary?version=` | AI 議事録 | `200 SummaryResponse` |
-| `POST` | `/v1/meetings/{id}/summary/regenerate` | 再生成（新 version） | `202 { jobId }` |
+| `POST` | `/v1/meetings/{id}/summary/regenerate` | 再生成（新 version）。STT の再実行の途中なら、その merge の後に始める（§12.7） | `202 { jobId }` |
 | `POST` | `/v1/meetings/{id}/transcript/rerun` | STT 再実行（モデル変更時）。`{ sttModel?: string }` | `202` |
 | `GET` | `/v1/meetings/{id}/jobs` | ジョブ一覧と状態 | `200 JobListResponse` |
 | `POST` | `/v1/jobs/{jobId}/retry` | `failed` → `pending` | `200` |
-| `POST` | `/v1/meetings/{id}/jobs/exclude-failed` | 失敗 Chunk を除外して続行（§9.5） | `200` |
+| `POST` | `/v1/meetings/{id}/jobs/exclude-failed` | 失敗 Chunk を除外して続行（§9.5）。確定前の会議は `422` | `200` |
 | `GET` | `/v1/meetings/{id}/notes` | BlockNote JSON | `200 NotesResponse` |
-| `PUT` | `/v1/meetings/{id}/notes` | 保存。`If-Match: <revision>` 必須 | `200` / `409` |
+| `PUT` | `/v1/meetings/{id}/notes` | 保存。`If-Match: <revision>` 必須（無ければ `428`、revision として読めなければ `422`。無条件の上書きにしない）。ノートがまだ無いときも `GET` の `revision` を付ける（ふつうは 0。同じ ID の会議を前に削除していれば 0 ではない） | `200` / `409` |
 | `POST` | `/v1/meetings/{id}/chunks/{source}/{seq}/transcribe` | `has_voice=0` の Chunk を手動で STT（§13.2） | `202` |
-| `GET` | `/v1/meetings/{id}/events` | SSE。ジョブ状態変化・進捗 | `text/event-stream` |
+| `GET` | `/v1/meetings/{id}/events` | SSE。ジョブ状態変化・進捗。STT 再実行と無音 Chunk の手動 STT はジョブを消して作り直すので、全件（`jobs`）を流して画面のジョブを置き換えさせる。読み取りが遅れて購読のキューがあふれたら、サーバーから接続を閉じる（画面はつなぎ直して補完する） | `text/event-stream` |
 
 ```typescript
 // src/api/contracts-phase2.ts（続き）
@@ -1104,6 +1121,8 @@ export type MeetingStatusV2 =
 
 export interface JobSummary {
   readonly jobId: string;
+  /** ジョブを作った順の番号（processing_jobs.creation_seq）。作り直したジョブの番号は、消えた前のジョブより必ず大きい */
+  readonly creationSeq: number;
   readonly jobType: JobType;
   readonly status: JobStatus;
   readonly chunkId: string | null;
@@ -1133,6 +1152,8 @@ export interface MeetingDetailResponse {
   readonly llmModelUsed: string | null;
   /** §16.3 で実測した mic/system 同期誤差（system なしなら null） */
   readonly syncDriftMs: { readonly p95: number; readonly p99: number } | null;
+  /** 会議の行ごとの乱数。DELETE の If-Match に使う（ブラウザ側の型には、削除の画面を作るときに足す） */
+  readonly generation: string;
 }
 
 export interface TranscriptSegmentView {
@@ -1179,6 +1200,8 @@ export interface ModelsResponse {
 /** SSE のイベント。event: フィールドに type、data: に JSON */
 export type MeetingEvent =
   | { readonly type: "job"; readonly job: JobSummary }
+  /** 会議の今のジョブの全件。手元のジョブをこの一覧で置き換える（STT の再実行で作り直され、前の jobId は消える） */
+  | { readonly type: "jobs"; readonly jobs: ReadonlyArray<JobSummary> }
   | { readonly type: "meeting_status"; readonly status: MeetingStatusV2 }
   | { readonly type: "transcript_version"; readonly transcriptVersion: number }
   | { readonly type: "summary_version"; readonly version: number }
@@ -1187,7 +1210,7 @@ export type MeetingEvent =
 
 SSE を選ぶ理由：進捗はサーバー → ブラウザの一方向で十分であり、WebSocket より CSP と実装が単純。`connect-src` に既に `127.0.0.1:43117` が含まれるため追加設定は不要。
 
-ただしブラウザ標準の `EventSource` は使わず、`fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンを IndexedDB に置く本設計（Phase 1 §4.3 の `Set-Cookie` は任意扱い）では `Authorization: Bearer` を送れないためである。Phase 3 のマルチユーザーは利用者ごとに別トークンを持つため、Cookie 1 本での代替も成立しない。`EventSource` の自動再接続が失われるぶんは指数バックオフ（1s → 最大 30s）を自前で持つ。切断中の取りこぼしは、再接続時に `GET /meetings/{id}`（`status` と `transcriptVersion` / `latestSummaryVersion`）と `GET /jobs` で埋める。transcript / summary の本文は取りに行かず版だけを反映し、UI が必要とした時点で取得する。
+ただしブラウザ標準の `EventSource` は使わず、`fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンを IndexedDB に置く本設計（Phase 1 §4.3 の `Set-Cookie` は任意扱い）では `Authorization: Bearer` を送れないためである。Phase 3 のマルチユーザーは利用者ごとに別トークンを持つため、Cookie 1 本での代替も成立しない。`EventSource` の自動再接続が失われるぶんは指数バックオフ（1s → 最大 30s）を自前で持つ。切断中の取りこぼしと、読み取りが遅れて購読のキューからあふれた分（サーバーが接続を閉じる。詳細設計 server §13.1 `EventBroker`）は、再接続時に `GET /meetings/{id}`（`status` と `transcriptVersion` / `latestSummaryVersion`）と `GET /jobs` で埋める。transcript / summary の本文は取りに行かず版だけを反映し、UI が必要とした時点で取得する。
 
 ---
 
@@ -1255,7 +1278,7 @@ minutes_local/
 | パッケージング | 内容 |
 | --- | --- |
 | 配布 | `pipx install minutes-local`（PyPI または wheel ファイル）。GPU 向けは `minutes-local[cuda]` extra で CTranslate2 の CUDA ビルドを引く |
-| Python | 3.11 以上 |
+| Python | 3.11 以上。Windows では 3.11.10 以上（3.12 系は 3.12.4 以上、3.13 系は先行版の 3.13.0b1 以上）が要り、それより前の版（先行版の 3.11.10rc1・3.12.4rc1・3.13.0a1〜a6 を含む。版の番号は正式版と同じなので、リリースレベルで見分ける）ではどのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（`require_windows_mkdir_acl`）。Windows の `mkdir(mode=0o700)` が新しいデータディレクトリを作成の瞬間から現在のユーザーと管理者だけに開く ACL にするのがこの版からで（CVE-2024-4030）、それより前は mode を無視して親の ACL を継承し、`restrict_to_current_user` で締めるまでの間、他の利用者から開ける。ただし英語以外の Windows では、3.13.0b1 の `mkdir(mode=0o700)` が ACL の作成に失敗して `OSError`（WinError 1332）を投げ、新しいデータディレクトリを確実には作れないので、3.13.0b2 以上を勧める（gh-118773。3.13.0b2 で修正された。ACL を締めないまま作るのではなく作成が失敗するので、`require_windows_mkdir_acl` は 3.13.0b1 を断らない。3.11・3.12 の境目と英語の Windows はこのまま）。Windows 以外は mode が効くので版を問わない（`requires-python` で上げると、修正を版を変えずに取り込むディストリビューションの Python まで締め出す。詳細設計 server §22） |
 | 主要依存 | fastapi, uvicorn, faster-whisper, onnxruntime（Silero）, httpx（Ollama）, psutil |
 | 起動 | `minutes-local serve`。初回は `minutes-local doctor` でハードウェア・モデル配置・Ollama 到達性を診断 |
 | 静的ファイル | ブラウザアプリのビルド成果物を同梱し `GET /` で配信する（Phase 1 §4.3 の Cookie 方式が使える） |
@@ -1550,7 +1573,7 @@ Phase 1 §27 で「Phase 1 対象外」だった 2, 4, 5, 6 が Phase 2 で実�
 | STT 所要時間（1 時間会議、Mic のみ） | `60 min × (1 − skip率) × RTF`。RTF（実時間比）は `gpu_large` + large-v3 で 0.05〜0.1、`gpu_small` + small で 0.1〜0.3、`cpu_only` + base で 0.3〜1.0 程度が一般に報告される範囲 | `usage_metrics(stt_duration_ms) / stt_seconds` をモデル・区分別に集計 |
 | STT 所要時間（Mic + System） | 上記 × 2（VAD スキップで削減） | 同上 |
 | 要約所要時間 | transcript トークン数 / 生成速度 + Map-Reduce の窓数 × 出力トークン | `usage_metrics(llm_duration_ms)` |
-| VRAM | §7.2 の表。STT + LLM 同時実行時は合算 | OOM 回数 |
+| VRAM | §7.2 の表。STT（ワーカーの本数分）+ LLM 同時実行時は合算 | OOM 回数 |
 | ディスク（録音） | Phase 1 §26 と同じ。1 時間 Mic+System 約 220 MiB | — |
 | ディスク（モデル） | whisper large-v3 約 3 GB、medium 約 1.5 GB、small 約 0.5 GB、LLM 7B q4 約 4.5 GB、Silero 約 2 MB | — |
 | SQLite | `transcript_segments` 1 時間会議で約 1,000〜3,000 行、数 MB | — |

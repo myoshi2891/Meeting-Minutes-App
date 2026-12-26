@@ -5,7 +5,7 @@
 **対となる文書:** Phase 2 詳細設計書 ── サーバー側（`docs/design-local-phase2-server.md`）。API 契約はそちらの §21 と 1 対 1。
 **配置:** `docs/design-local-phase2-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** ブラウザ標準 API（`MediaStream` / `AudioContext` / `AudioWorklet` / `IndexedDB` / `fetch` / `EventSource`）と TypeScript のみ。UI フレームワークは本書で選定せず、状態モデル（§11）をフレームワーク非依存の reducer として定義する。
-**検証状態:** 本書の全 `typescript` コードブロック（18 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 31 ファイル 557 件が全件通過することを確認している（2026-11-13）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
+**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 715 件が全件通過することを確認している（2026-12-26）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
 
 ---
 
@@ -42,7 +42,7 @@ Phase 2 のブラウザ側の責務は次の 3 つである。
 
 ## 1.2 検証状態
 
-本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-11-13 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 31 ファイル 557 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
+本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-26 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 715 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
 
 Phase 1 のファイルを全文で載せているブロック（`recording-controller.ts`・`finalizer.ts`・`types/recording.ts`）は、**Phase 1 の現行ソースに Phase 2 の差分を当てたもの**である。Phase 1 側を直したら、同じ修正を本書のブロックにも当てて上の検証をやり直す（CLAUDE.md ルール 3）。
 
@@ -443,6 +443,8 @@ export type MeetingStatusV2 =
 
 export interface JobSummary {
   readonly jobId: string;
+  /** ジョブを作った順の番号。作り直したジョブ（別の jobId）の番号は、消えた前のジョブより必ず大きい（時刻と違い、時計が戻っても逆転しない） */
+  readonly creationSeq: number;
   readonly jobType: JobType;
   readonly status: JobStatus;
   readonly chunkId: string | null;
@@ -530,6 +532,8 @@ export interface ModelsResponse {
 
 export type MeetingEvent =
   | { readonly type: "job"; readonly job: JobSummary }
+  /** 会議の今のジョブの全件。手元のジョブをこの一覧で置き換える（一覧に無い id は、STT の再実行などで作り直されて消えた） */
+  | { readonly type: "jobs"; readonly jobs: ReadonlyArray<JobSummary> }
   | { readonly type: "meeting_status"; readonly status: MeetingStatusV2 }
   | { readonly type: "transcript_version"; readonly transcriptVersion: number }
   | { readonly type: "summary_version"; readonly version: number }
@@ -552,6 +556,8 @@ export function isMeetingEvent(value: unknown): value is MeetingEvent {
   switch (v.type) {
     case "job":
       return typeof v.job === "object" && v.job !== null && typeof (v.job as { jobId?: unknown }).jobId === "string";
+    case "jobs":
+      return Array.isArray(v.jobs) && v.jobs.every(isJobSummary);
     case "meeting_status":
       return typeof v.status === "string" && MEETING_STATUSES.includes(v.status);
     case "transcript_version":
@@ -598,7 +604,7 @@ function isSource(value: unknown): value is "mic" | "system" {
 
 export function isJobSummary(value: unknown): value is JobSummary {
   if (!isRecord(value)) return false;
-  return typeof value.jobId === "string" && typeof value.jobType === "string"
+  return typeof value.jobId === "string" && typeof value.creationSeq === "number" && typeof value.jobType === "string"
     && typeof value.status === "string" && JOB_STATUSES.includes(value.status)
     && isNullOr(value.chunkId, "string") && typeof value.attempts === "number"
     && isNullOr(value.errorClass, "string") && isNullOr(value.lastError, "string") && isNullOr(value.modelName, "string")
@@ -697,28 +703,32 @@ export function decodeUpdated(value: unknown): { updated: string[] } | null {
   return updated.length === value.updated.length ? { updated } : null;
 }
 
-/** サーバー側 §13.2：JobRunner が publish する job は snake_case の DB 行なので、ここで camelCase に変換する。 */
+/**
+ * サーバー側 §13.2：JobRunner が publish する job は snake_case の DB 行なので、ここで camelCase に変換する。
+ * REST の応答（decodeJobList）と同じ isJobSummary で検査し、形の違う行は null にする。値は既定値で補わずに検査へ渡す
+ * （補うと検査を通り、壊れた行が今の行を上書きする）。値の無い列をサーバーは null で送るので、列が無い行も壊れた行として扱う。
+ * ?? で選ぶと null の列を「無い」とみなし、欠けた列（undefined）と区別できない
+ */
 export function jobFromServerRow(row: Record<string, unknown>): JobSummary | null {
-  const id = row.id ?? row.jobId;
-  const jobType = row.job_type ?? row.jobType;
-  const status = row.status;
-  if (typeof id !== "string" || typeof jobType !== "string" || typeof status !== "string") return null;
-  return {
-    jobId: id,
-    jobType: jobType as JobType,
-    status: status as JobStatus,
-    chunkId: typeof row.chunk_id === "string" ? row.chunk_id : typeof row.chunkId === "string" ? row.chunkId : null,
-    attempts: typeof row.attempts === "number" ? row.attempts : 0,
-    errorClass: (row.error_class ?? row.errorClass ?? null) as JobErrorClass | null,
-    lastError: (row.last_error ?? row.lastError ?? null) as string | null,
-    modelName: (row.model_name ?? row.modelName ?? null) as string | null,
-    durationMs: (row.duration_ms ?? row.durationMs ?? null) as number | null,
-    updatedAt: typeof row.updated_at === "number" ? row.updated_at : typeof row.updatedAt === "number" ? row.updatedAt : 0,
+  const column = (snake: string, camel: string): unknown => (row[snake] !== undefined ? row[snake] : row[camel]);
+  const job = {
+    jobId: column("id", "jobId"),
+    creationSeq: column("creation_seq", "creationSeq"),
+    jobType: column("job_type", "jobType"),
+    status: row.status,
+    chunkId: column("chunk_id", "chunkId"),
+    attempts: row.attempts,
+    errorClass: column("error_class", "errorClass"),
+    lastError: column("last_error", "lastError"),
+    modelName: column("model_name", "modelName"),
+    durationMs: column("duration_ms", "durationMs"),
+    updatedAt: column("updated_at", "updatedAt"),
   };
+  return isJobSummary(job) ? job : null;
 }
 ```
 
-サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
+サーバー側 §13.2 の `JobRunner._publish_job` は `job.model_dump()`（snake_case）をそのまま publish し（全件を流す `jobs` イベントの各行も同じ形。サーバー §21.4 `jobs_event`）、REST の `GET /jobs` は `job_view`（camelCase）を返す。この不一致は SSE クライアント（§8）が `jobFromServerRow` で吸収する（変換した行は REST と同じ `isJobSummary` で検査し、形の違う行は捨てる。サーバーは値の無い列を `null` で送るので、列が無い行も形の違う行として捨てる。全件の `jobs` に 1 行でも混ざれば、一覧ごと捨てる。Phase 3 の `events.ts` も同じ関数を使う）。サーバー側で統一する方が望ましいが、Phase 1 API 契約と同様に「追加のみ」の原則を守るため、ブラウザ側の変換で対応する（**基本設計 §14 からの補足**）。
 
 ---
 
@@ -1826,7 +1836,7 @@ SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエスト�
 ```typescript
 // src/api/events.ts
 import { assertLocalHost } from "./local-saver";
-import { isMeetingEvent, jobFromServerRow, type JobListResponse, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
+import { isMeetingEvent, jobFromServerRow, type JobListResponse, type JobSummary, type MeetingDetailResponse, type MeetingEvent } from "./contracts-phase2";
 
 /** EventSource のうち使う面だけ。テストで Fake に差し替える。 */
 export interface EventSourceLike {
@@ -1851,7 +1861,7 @@ export interface EventsClientDeps {
   readonly onError: (error: Error) => void;
 }
 
-const EVENT_TYPES = ["job", "meeting_status", "transcript_version", "summary_version", "progress"] as const;
+const EVENT_TYPES = ["job", "jobs", "meeting_status", "transcript_version", "summary_version", "progress"] as const;
 
 export class MeetingEventsClient {
   private source: EventSourceLike | null = null;
@@ -1941,7 +1951,8 @@ export class MeetingEventsClient {
       }
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
-      for (const job of list.jobs) this.deps.onEvent({ type: "job", job });
+      // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
+      this.deps.onEvent({ type: "jobs", jobs: list.jobs });
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
@@ -1987,13 +1998,23 @@ export class MeetingEventsClient {
   }
 }
 
-/** サーバーの job イベントは snake_case 行なので camelCase に変換する（§3）。 */
+/** サーバーの job・jobs イベントは snake_case 行なので camelCase に変換する（§3）。 */
 export function normalizeEvent(value: unknown): MeetingEvent | null {
   if (typeof value !== "object" || value === null) return null;
   const v = value as Record<string, unknown>;
   if (v.type === "job" && typeof v.job === "object" && v.job !== null) {
     const job = jobFromServerRow(v.job as Record<string, unknown>);
     return job === null ? null : { type: "job", job };
+  }
+  if (v.type === "jobs" && Array.isArray(v.jobs)) {
+    // 一覧に無い id は「消えた」と読まれる。読めない行だけを除いて通すと、実在するジョブを画面から消すので、全体を捨てる
+    const jobs: JobSummary[] = [];
+    for (const row of v.jobs as unknown[]) {
+      const job = typeof row === "object" && row !== null ? jobFromServerRow(row as Record<string, unknown>) : null;
+      if (job === null) return null;
+      jobs.push(job);
+    }
+    return { type: "jobs", jobs };
   }
   return isMeetingEvent(value) ? value : null;
 }
@@ -2346,6 +2367,10 @@ function enc(s: string): string {
 
 基本設計 §19。debounce 1〜2 秒で `PUT /notes`、同時に IndexedDB `settings` ストアへ一時保存し、サーバー未起動時の編集を失わない。`409` は上書きせず差分 UI に委ねる。IndexedDB への書き込み（編集の下書き・保存後の控え）は発行順に 1 本ずつ流す。`DraftStore` は完了順を保証しないので、並行に書くと、後から終わった保存後の控え（古い内容）がその間の編集の下書きを上書きし、作り直したインスタンスの `load()` が編集を黙って失う。
 
+エディタは、渡された内容（`state.json`）のオブジェクトをその場で書き換えることがある。`NotesStore` は受け付けた内容の控え（`accepted`）を別に持ち、下書き・`PUT`・保存後の控え・`dispose()` の戻り値はどれもそこから作る。退避分を取り込んだ後に項目を消してよいか（取り込んだ内容がまだ今の内容か）も、表示中の `state.json` ではなくそこと比べる。エディタへ渡したオブジェクトから作ると、まだ返していない（取り消すかもしれない）編集が、鎖に並んだ下書きや、`IdbDraftStore` が読んで判定してから書くまでの下書きに入り、IndexedDB かサーバーに残る。
+
+保存に付ける `revision` は、ノートがまだ無いときもサーバーの `GET` の値を使う。ふつうは 0 だが、同じ ID の会議を前に削除していれば 0 ではない（サーバー §21.3）。「`revision` が 0 より大きければノートがある」とは限らないが、`NotesStore` が `revision > 0` を見る箇所はどれも、空にした編集を未送信と扱う側（置き換える前に確かめる側）に倒れるので、ノートが無くても失うものは無い。
+
 ```typescript
 // src/notes/notes-store.ts
 import type { ApiResult } from "../api/phase2-client";
@@ -2522,7 +2547,15 @@ function sameDraft(stored: Draft, id: DraftIdentity): boolean {
  * それ以外の違い（既定値の補完・ブロック ID の振り直し）は別の内容とみなす。迷ったら項目を残す側に倒し、重複は出ても内容は失わない
  */
 function sameContent(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a, sortKeys) === JSON.stringify(b, sortKeys);
+  return contentKey(a) === contentKey(b);
+}
+
+/**
+ * sameContent が比べる値（キーを並べ替えた JSON）。applyDraft のエコーの判定が、エディタに渡した内容を渡した時点で控えるのにも使う。
+ * undefined などの JSON にならない値は undefined になる（その値どうしは同じ内容とみなす）
+ */
+function contentKey(value: unknown): string | undefined {
+  return JSON.stringify(value, sortKeys);
 }
 
 /** JSON.stringify の replacer。配列以外のオブジェクトのキーを並べ替える（戻した値の中も同じ replacer で書き出される） */
@@ -2659,13 +2692,16 @@ function withHeld(list: NotesState["heldDrafts"], entry: HeldEntry): NotesState[
 
 /**
  * 書き込みに失敗した編集と、書かずに持った編集（writeDraft の hold）を書き直すまでの待ち時間。
- * この回数で止める（以後は次の編集か dispose() の引き継ぎに任せる）
+ * この回数で止める（以後は次の編集か dispose() の引き継ぎに任せる）。書き直せたら、印の書き込みの失敗で止めた保存も再開する（retryHeldEdit）
  */
 const HELD_EDIT_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000];
 
 /**
- * 最初のノートを作る PUT の前の印の書き込み（doSave）が続けて失敗したとき、保存を試す回数。尽きたら印を書きにいかずに offline で止め、
- * 書き込みの失敗を知らせる onError の外の編集か resume() を待つ（その onError の中の編集と、今の内容をそのまま返したエディタのエコーでは試し直さない。markWriteFailures）
+ * 最初のノートを作る PUT の前の印の書き込み（doSave）が続けて失敗したとき、保存を試す回数の上限。予約し直すのは書き込みを待つ間に編集
+ * （失敗を知らせる onError の中の編集、エディタのエコーを含む）が入ったときだけで、入らなければ 1 回の失敗で offline にし、
+ * 下書きの書き直し（scheduleHeldRetry。1・5・30 秒後で、onError は呼ばない）が成功したら再開する（retryHeldEdit が resume() を呼ぶ）。
+ * 尽きたら印を書きにいかずに offline で止め、書き込みの失敗を知らせる onError の外の編集か resume()（書き直しの成功を含む）を待つ（その onError の中の編集と、今の内容をそのまま返したエディタのエコーでは試し直さない。
+ * 尽きた後のエコーは何もしない（dirty にせず、知らせず、保存も予約しない）。markWriteFailures）。数えるのは、今の編集の世代（markWriteGeneration）で始めた書き込みの失敗だけ
  */
 const MARK_WRITE_ATTEMPTS = 3;
 
@@ -2678,6 +2714,19 @@ type DraftWriteResult = "written" | "held" | "unwritten";
 
 export class NotesStore {
   private state: NotesState;
+  /**
+   * エディタに渡した内容（state.json）の contentKey。state.json を置き換えるたびに、渡す前に控える（コンストラクタ・set()・applyDraft・acceptServer）。
+   * applyDraft のエコーの判定は this.state.json ではなくこれと比べる。onChange で渡した state.json はこのインスタンスが持つ
+   * オブジェクトそのもので、エディタがその場で書き換えると this.state.json も書き換わり、書き換えた後の内容を返す編集をエコーと取り違える
+   */
+  private shownContent: string | undefined;
+  /**
+   * 受け付けた最新の内容の控え。state.json と同じ内容の別のオブジェクトで、エディタにも UI にも渡さない（shownContent と同じところで置き換える）。
+   * 下書き・控え・PUT・dispose() の戻り値の内容は、state.json ではなくここから取る（取り込んだ下書きがまだ今の内容かも、ここと比べる。holdsImported）。state.json から取ると、エディタがその場で書き換えて
+   * まだ返していない（取り消すかもしれない）内容が、鎖に並んだ下書き・書き込み中の下書き・送信に入り、IndexedDB かサーバーに残る。
+   * この値は書き換えずに置き換えるだけなので、書き込みごとに写し取る必要はない
+   */
+  private accepted: unknown = null;
   private timer: unknown = null;
   private inflight: Promise<void> | null = null;
   /**
@@ -2739,10 +2788,15 @@ export class NotesStore {
   /**
    * doSave の印の書き込みが続けて失敗した回数。MARK_WRITE_ATTEMPTS に達したら、doSave は印を書きにいかずに offline にする。
    * 印を書けた（"written"・"held"）か印の要らない保存に進んだら 0 に戻し、書き込みの失敗を知らせる onError の外の編集（applyDraft。今の内容と要約の版をそのまま返したエコーは除く）と
-   * resume() でも 0 に戻す（後の利用者の編集・復帰で、また保存を試す）。onError の中の編集では戻さない：その編集も保存を予約するので、
+   * resume()（サーバーの復帰と、下書きの書き直しの成功で呼ぶ）でも 0 に戻す（後の利用者の編集・復帰・書き直しで、また保存を試す）。onError の中の編集では戻さない：その編集も保存を予約するので、
    * onError が毎回編集すると、書き込みが失敗し続ける間、印の書き込み → 失敗 → onError → 編集 → 保存 → 印の書き込み … が止まらない
    */
   private markWriteFailures = 0;
+  /**
+   * markWriteFailures を 0 に戻す編集・resume() のたびに進める世代。doSave は印の書き込みを始めるときの世代を控え、失敗が同じ世代のときだけ数える。
+   * 書き込みを待つ間に入った編集が数え直した後、その前に始めた書き込みの失敗を数えると、後の編集が試せる回数を前の書き込みが使ってしまう
+   */
+  private markWriteGeneration = 0;
   /**
    * importHeldDraft が退避先の項目を消して確かめ直し、必要なら戻すまでの間（consumeHeld の呼び出しから restoreHeld の決着まで）。
    * 間に並んだ下書きの書き込みは、これが決着するまで書き始めない（writeDraft の run）。IndexedDB は先に作ったトランザクションから
@@ -2808,6 +2862,7 @@ export class NotesStore {
 
   constructor(private readonly deps: NotesStoreDeps, meetingId: string) {
     this.state = { meetingId, json: null, revision: 0, lastAppliedSummaryVersion: null, sync: "idle", serverNotes: null, heldDrafts: [] };
+    this.shownContent = contentKey(null);
   }
 
   get current(): NotesState {
@@ -3006,6 +3061,8 @@ export class NotesStore {
     }
     const server = res.value;
     // サーバーにノートがある（revision > 0）。作成の PUT が届いたかは revision で分かるので、以後は creatingNotes で見分けない。
+    // 前に削除した ID で作り直した会議は、ノートがまだ無くても revision > 0 で始まる（サーバー §21.3）。そのときも下ろしてよい：以後の保存は
+    // revision 0 で送らず、空にした編集は hasUnsentEdits() が revision > 0 だけで未送信と扱う（断る側に倒れる）。
     // revision 0 では下ろさない：届いたか分からない作成の PUT がこの読み込みの後に確定しうる（下ろすと、空にした編集を確かめずに置き換える）。
     // 立てたままなら、未送信の編集の PUT（revision 0）は先に印を書いてから送り、成功で下ろす。作成の PUT が先に確定していれば 409 で差分 UI になる。
     // 読んだ下書き（carry を含む）が revision 0 のまま（下の差分 UI になる）なら、revision > 0 でも下ろさない。その下書きを空にした編集は
@@ -3045,7 +3102,7 @@ export class NotesStore {
   private applyDraft(json: unknown, lastAppliedSummaryVersion: number | null): Promise<boolean> {
     // 呼んだ時点の内容に固定する。エディタが同じオブジェクトを後から書き換えても、並んだ書き込みと doSave の snapshot は変わらない。
     // オブジェクトは呼び出しごとに別のものになるので、doSave の stillSame（参照の比較）も編集の有無を見分けられる。
-    // null などの値はクローンしても同じなので、doSave は要約の版も比べる
+    // null などの値はクローンしても同じなので、doSave は要約の版も比べる。content は accepted に置き、state.json にはその写しを渡す
     const content = structuredClone(json);
     if (this.handedOff) {
       // onError の中で呼ばれた setDraft は知らせ直さない（知らせると onError → setDraft → reportError の再帰が止まらない）。
@@ -3059,12 +3116,30 @@ export class NotesStore {
       }
       return Promise.resolve(false);
     }
-    // 今の内容と要約の版をそのまま返した呼び出し（エディタのエコー。sameContent で比べる。作り直したオブジェクトは参照では見分けられない）。
+    // 今の内容と要約の版をそのまま返した呼び出し（エディタのエコー。sameContent と同じ contentKey で比べる。作り直したオブジェクトは参照では見分けられない）。
+    // 内容は this.state.json ではなく、エディタに渡した時点で控えた shownContent と比べる。エディタが渡された state.json をその場で書き換えて
+    // 返すと this.state.json も書き換わっていて、新しい編集をエコーと取り違える（回数が尽きた後なら、下の早期リターンでその編集を捨てる）。
     // 状態を置き換える前に比べる
-    const echo = sameContent(content, this.state.json) && lastAppliedSummaryVersion === this.state.lastAppliedSummaryVersion;
+    const key = contentKey(content);
+    const echo = key === this.shownContent && lastAppliedSummaryVersion === this.state.lastAppliedSummaryVersion;
+    // 印の書き込みの回数が尽きて止まった後のエコー（doSave が offline を知らせた onChange の中でエディタが今の内容を返すなど）は何もしない
+    // （下書きを書かず、知らせず、保存も予約しない。状態も、エディタがその場で書き換えた内容を戻すほかは変えない。戻り値は書いていないので false）。dirty にして予約すると、doSave の入口で止める →
+    // offline を知らせる → エコー → … が止まらない。offline のまま知らせても、その通知の中のエコーがまた呼ばれて再帰が止まらない。
+    // エコーは新しい内容を持ち込まず、今の内容の下書きは前の編集が書いた（書けなければ書き直し（scheduleHeldRetry）と dispose() の引き継ぎに任せてある）。
+    // もう一度試すのは内容の違う編集と resume() に任せる（どちらも markWriteFailures を戻す）。importHeldDraft が今と同じ内容と版を取り込んだときも
+    // 同じで、書かずに false を返すので、取り込みは "kept" になり項目は残る（失うものは無い。内容の違う編集・resume() の後に取り込み直せる）
+    if (echo && this.markWriteFailures >= MARK_WRITE_ATTEMPTS) {
+      // エディタが渡された state.json をその場で書き換えてから取り消し、作り直したオブジェクトで返すと、内容はエコーと同じでも this.state.json には
+      // 取り消した編集が残っている。知らせずに、返された内容へ戻す（知らせないので再帰は起きない）。並んだ・書き込み中の下書き、書けずに
+      // 持っている下書き（unwrittenDraft）、後の保存は accepted から作るので、取り消した編集は入っていない
+      if (contentKey(this.state.json) !== key) this.state = { ...this.state, json: content };
+      return Promise.resolve(false);
+    }
     // 状態の更新 → 書き込みを鎖に並べる → onChange の順にする。set() で先に知らせると、onChange の中で呼ばれた setDraft の
     // 書き込み（後の編集）が先に並び、戻ってから並べるこの編集（前の編集）が下書きを上書きする
-    this.state = { ...this.state, json: content, lastAppliedSummaryVersion, sync: this.state.sync === "conflict" ? "conflict" : "dirty" };
+    this.state = { ...this.state, json: structuredClone(content), lastAppliedSummaryVersion, sync: this.state.sync === "conflict" ? "conflict" : "dirty" };
+    this.accepted = content;
+    this.shownContent = key;
     if (this.disposed) {
       // dispose() の待機中（handedOff の前）。dispose() が最新の状態を戻り値で引き継ぐ。
       // 書き込みも鎖に足す：待機中（送信中の PUT・前の書き込みの完了待ち）にページを閉じる・リロードすると、
@@ -3078,8 +3153,12 @@ export class NotesStore {
     const hold = this.reportingWriteFailure === "retry";
     // 書き込みの失敗を知らせる onError の外の編集は、印の書き込みが続けて失敗して止まった保存をもう一度試させる（markWriteFailures）。
     // エコーでは戻さない：doSave の set({ sync: "saving" }) を知らせた onChange の中でエディタが今の内容を返すと、保存のたびに数え直し、
-    // 印の書き込みが失敗し続ける間、予約し直しが止まらない。内容の同じ編集は新しい内容を持ち込まないので、もう一度試すのは内容の違う編集と resume() に任せる
-    if (this.reportingWriteFailure === null && !echo) this.markWriteFailures = 0;
+    // 印の書き込みが失敗し続ける間、予約し直しが止まらない。内容の同じ編集は新しい内容を持ち込まないので、もう一度試すのは内容の違う編集と resume() に任せる。
+    // 世代も進め、待っている前の書き込みの失敗をこの編集の回数に数えさせない（markWriteGeneration）
+    if (this.reportingWriteFailure === null && !echo) {
+      this.markWriteFailures = 0;
+      this.markWriteGeneration++;
+    }
     const written = this.writeDraft({ json: content, revision: this.state.revision, lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() }, hold ? "hold" : "write");
     this.deps.onChange(this.state);
     if (this.state.sync !== "conflict") this.schedule();
@@ -3208,12 +3287,14 @@ export class NotesStore {
   }
 
   /**
-   * 取り込んだ下書きの内容と要約の版が、まだ今の状態か（importHeldDraft が項目を消す前に確かめる）。
+   * 取り込んだ下書きの内容と要約の版が、まだ受け付けた最新のものか（importHeldDraft が項目を消す前に確かめる）。
+   * 内容は state.json ではなく accepted と比べる。下書きに書いたのは accepted で、state.json はエディタがその場で書き換えうる
+   * （後の編集を受け付けた後に、表示だけが取り込んだ内容と同じ形になることも、取り込んだ内容の表示だけが変わることもある）。
    * 作り直しが始まった・後の編集の書き込みが失敗したときも false（取り込んだ内容が IndexedDB の最新の下書きだと言えない）
    */
   private holdsImported(draft: Draft): boolean {
     if (this.disposed || this.unwrittenDraft !== null) return false;
-    return sameContent(this.state.json, draft.json) && this.state.lastAppliedSummaryVersion === draft.lastAppliedSummaryVersion;
+    return sameContent(this.accepted, draft.json) && this.state.lastAppliedSummaryVersion === draft.lastAppliedSummaryVersion;
   }
 
   /**
@@ -3270,8 +3351,10 @@ export class NotesStore {
     // - onChange は最後に呼ぶ：その中の setDraft の書き込みを採用した版の後ろに並べ、待機中なら editedWhileDisposing を立て直させる。
     //   知らせるのはその時点の this.state（入れ子の setDraft が進めていれば、その編集を含む）
     this.state = { ...this.state, json: s.blocknoteJson, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, sync: "saved", serverNotes: null };
+    this.accepted = structuredClone(s.blocknoteJson);
+    this.shownContent = contentKey(s.blocknoteJson);
     this.editedWhileDisposing = false;
-    void this.writeDraft({ json: s.blocknoteJson, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: true });
+    void this.writeDraft({ json: this.accepted, revision: s.revision, lastAppliedSummaryVersion: s.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: true });
     this.deps.onChange(this.state);
   }
 
@@ -3283,11 +3366,12 @@ export class NotesStore {
     this.schedule();
   }
 
-  /** サーバー復帰時に呼ぶ。 */
+  /** サーバー復帰時に呼ぶ。印の書き込みの失敗で offline にした保存を、下書きの書き直しが成功したときに再開するのにも使う（retryHeldEdit）。 */
   resume(): void {
     if (this.state.sync === "offline" || this.state.sync === "dirty") {
-      // 印の書き込みが続けて失敗して止まった保存も、復帰でもう一度試す（markWriteFailures）
+      // 印の書き込みが続けて失敗して止まった保存も、復帰でもう一度試す（markWriteFailures。待っている前の書き込みの失敗は数えない）
       this.markWriteFailures = 0;
+      this.markWriteGeneration++;
       this.set({ sync: "dirty" });
       this.schedule();
     }
@@ -3330,7 +3414,7 @@ export class NotesStore {
       await (this.heldSettling.size > 0 ? Promise.all(this.heldSettling) : this.draftWrites);
     }
     const carry: Draft | null = this.editedWhileDisposing
-      ? { json: this.state.json, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() }
+      ? { json: this.accepted, revision: this.state.revision, lastAppliedSummaryVersion: this.state.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() }
       : this.unwrittenDraft;
     this.handedOff = true;
     if (carry !== null && this.pendingRestore !== null) return { ...carry, pendingRestore: this.pendingRestore };
@@ -3338,7 +3422,8 @@ export class NotesStore {
   }
 
   /**
-   * 下書き・控えを書く。内容は呼んだ時点で確定させ、書き込みは発行順に 1 本ずつ流す。
+   * 下書き・控えを書く。内容は呼んだ時点で確定させ、書き込みは発行順に 1 本ずつ流す。呼び出し側は accepted（書き換えない控え）から作った
+   * 内容を渡す。鎖に並ぶ間も、DraftStore が読んで判定してから書くまでの間も、エディタの書き換えは入らない。
    * 前の書き込みがなければ、この呼び出しの中で書き始める（IndexedDB のトランザクションを直後の load() より先に作る。
    * then で 1 回遅らせると、待たずに作り直したインスタンスの load() が書き込み前の下書きを読む）
    * mode の "hold" は IndexedDB に書かず、鎖の順番が来たら unwrittenDraft に持つだけにする（書き込みの失敗が続くときの onError の中の編集。
@@ -3471,7 +3556,14 @@ export class NotesStore {
     while (this.pendingDraftWrites > 0) await this.draftWrites;
     // 待つ間に編集を持ち直していれば、その予約（heldRetryTimer）に任せる
     if (this.disposed || this.unwrittenDraft === null || this.heldRetryTimer !== null) return;
-    await this.writeDraft(this.unwrittenDraft, "retry");
+    const result = await this.writeDraft(this.unwrittenDraft, "retry");
+    // 印の書き込みの失敗で止めた保存（doSave）は、書き直せたら再開する。IndexedDB だけが一時的に失敗したときは、サーバーは
+    // 復帰していないので resume() が呼ばれず、ここで再開しないと次の編集まで送られない。印は doSave が送る前にまた書く（書けなければ送らない）。
+    // offline だけでなく、保存の予約が残っている dirty でも呼ぶ：回数が尽きた後の予約より先に書き直せると（debounce は 1〜2 秒、書き直しは 1 秒後）、
+    // 回数を戻しておかないと、その保存が doSave の入口で offline になり、再開するものが残らない（ほかの状態は resume() が無視する）。
+    // PUT が届かなかった offline は、サーバーの復帰（resume()）に任せる。markWriteFailures は送る前に 0 に戻るので見分けられる
+    if (this.disposed || result === "unwritten" || this.markWriteFailures === 0) return;
+    this.resume();
   }
 
   private clearHeldRetry(): void {
@@ -3576,12 +3668,15 @@ export class NotesStore {
 
   private async doSave(): Promise<void> {
     const snapshot = this.state;
+    // 送る内容。snapshot.json はエディタが持つオブジェクトで、印の書き込みを待つ間に書き換わりうる（snapshot.json は編集の有無を参照で比べるのに使う）
+    const content = this.accepted;
     // set() の onChange の中の編集（空に戻す編集を含む）より前に立てる
     // 前の作成の PUT が届いたか分からないままなら、空に戻した内容を送るときも立てたままにする（この PUT も届かなければ、まだ分からない）
     this.creatingNotes = this.creatingNotes || (snapshot.revision === 0 && snapshot.json !== null);
     // 印の書き込みが MARK_WRITE_ATTEMPTS 回続けて失敗し、その後に onError の外の編集（エコーは除く）も resume() も無ければ、印を書きにいかずに offline で止める。
     // 失敗を知らせる onError の中の編集は、下の dirty の判定と自分の schedule() の両方から保存を予約するので、ここで止めないと
-    // 書き込みが失敗し続ける間、予約し直しが続く。止めた後の編集の下書きは、書き直し（scheduleHeldRetry）と dispose() の引き継ぎに任せる
+    // 書き込みが失敗し続ける間、予約し直しが続く。止めた後の編集の下書きは、書き直し（scheduleHeldRetry）と dispose() の引き継ぎに任せる。
+    // この offline を知らせる onChange の中のエコーは何もしない（applyDraft。dirty にせず、知らせず、予約もしない）
     if (this.creatingNotes && snapshot.revision === 0 && this.markWriteFailures >= MARK_WRITE_ATTEMPTS) {
       this.set({ sync: "offline" });
       return;
@@ -3589,9 +3684,11 @@ export class NotesStore {
     // 立っている間に revision 0 で送る PUT は、送る前に今の内容の下書きを印付きで書く。編集の下書きは立てる前に書いたので印が無く、
     // PUT が届いたか分からないままその後に編集が無ければ、読み込み直した・作り直したインスタンスの load() は印を戻せない
     // （空にした編集を失うもののない内容とみなす）。最初の 1 回だけでなく毎回書く：前の印の書き込みが失敗して送らなかった後の再送も、先に印を書く。
-    // onChange の中の編集の書き込みがこの後ろに並ぶよう、set() より前に鎖へ並べる。失敗は writeDraft が onError に渡す
+    // onChange の中の編集の書き込みがこの後ろに並ぶよう、set() より前に鎖へ並べる。失敗は writeDraft が onError に渡す。
+    // 始めたときの世代を控える。待つ間に数え直した編集（・resume()）があれば、この書き込みの失敗はその編集の回数に数えない
+    const markGeneration = this.markWriteGeneration;
     const marked = this.creatingNotes && snapshot.revision === 0
-      ? this.writeDraft({ json: snapshot.json, revision: snapshot.revision, lastAppliedSummaryVersion: snapshot.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() })
+      ? this.writeDraft({ json: content, revision: snapshot.revision, lastAppliedSummaryVersion: snapshot.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: false, ...this.creatingMark() })
       : null;
     // drafts.set が同期的に投げると、印の書き込みの失敗を知らせる onError の中の setDraft が、ここまでに状態を変えている
     // （内容は後の編集、sync は dirty）。saving で上書きすると、下の "unwritten" の判定が dirty を見られずに offline にし、
@@ -3601,14 +3698,15 @@ export class NotesStore {
     if (marked !== null && (await marked) === "unwritten") {
       // 印を IndexedDB に書けなかった。送ると、届いたのに応答を受けられない（TIMEOUT）まま読み込み直したとき、印を戻せない。送らずに offline にする。
       // 印付きの下書きは unwrittenDraft に持ち、書き直し（scheduleHeldRetry）と dispose() の引き継ぎ（load(carry) が印を戻す）に任せる。
-      // 次の編集か resume() が保存を予約し直し、そのときも先に印を書く。creatingNotes は立てたまま（未送信の空にした編集を断る側に倒す）。
+      // 次の編集か resume()（書き直しが成功したら retryHeldEdit が呼ぶ）が保存を予約し直し、そのときも先に印を書く。creatingNotes は立てたまま（未送信の空にした編集を断る側に倒す）。
       // 別タブの新しい下書きがあって退避先に書いた（"held"）なら送る（IndexedDB には残る。止めると、その下書きがある間ずっと送れない）。
       // 退避先のこのタブの項目は印付きの下書きそのもの（creatingNotes を保つ）で、load() はそこからも印を戻す。
       // 待つ間に後の編集が入っていれば（印の書き込みの失敗を知らせる onError の中の setDraft など。sync が dirty に戻っている。
       // drafts.set が同期的に投げたときは、上で saving にせず dirty のまま）、
       // offline にせず保存を予約し直す。offline にすると、その編集は次の編集か resume() まで送られない。予約した保存もまた先に印を書き、書けてから送る。
-      // 予約し直すのは続けて MARK_WRITE_ATTEMPTS 回の失敗まで（上の doSave の入口で止める。onError の外の編集（エコーは除く）が入っていれば数え直してある）
-      this.markWriteFailures++;
+      // 予約し直すのは続けて MARK_WRITE_ATTEMPTS 回の失敗まで（上の doSave の入口で止める。onError の外の編集（エコーは除く）が入っていれば数え直してある）。
+      // 数えるのは、この書き込みを始めた後に数え直していないときだけ（世代が同じ）。待つ間に数え直した編集の回数を、前の内容の書き込みの失敗で使わない
+      if (markGeneration === this.markWriteGeneration) this.markWriteFailures++;
       if (this.state.sync === "dirty") {
         this.schedule();
         return;
@@ -3618,7 +3716,7 @@ export class NotesStore {
     }
     // 印を書けた（または要らない）。続けた失敗の数を戻す
     this.markWriteFailures = 0;
-    const res = await this.deps.putNotes(snapshot.meetingId, snapshot.json, snapshot.revision, snapshot.lastAppliedSummaryVersion);
+    const res = await this.deps.putNotes(snapshot.meetingId, content, snapshot.revision, snapshot.lastAppliedSummaryVersion);
     // 成功したら、サーバーの状態は revision で分かる。以後は creatingNotes で見分けない。
     // それ以外（NETWORK・TIMEOUT（status 0）・5xx・4xx）は立てたまま。4xx（409 を含む）はこの PUT を断っただけで、前の作成の PUT が
     // 届いてノートができたかは教えない（空にした編集を未送信として扱い続ける。409 の差分 UI で採用しても、後の保存の成功か load() まで立てたまま）
@@ -3637,7 +3735,7 @@ export class NotesStore {
       // saved は stillSame を使い回さず比べ直す。上の set() の onChange の中で setDraft が呼ばれると this.state.json は
       // 未送信の内容に変わっており、stillSame（true）のまま書くと送っていない編集を saved: true で控えてしまう
       const current = this.state;
-      await this.writeDraft({ json: current.json, revision: res.value.revision, lastAppliedSummaryVersion: current.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: unchangedSince(current) });
+      await this.writeDraft({ json: this.accepted, revision: res.value.revision, lastAppliedSummaryVersion: current.lastAppliedSummaryVersion, savedAt: Date.now(), writer: this.deps.tabId, writeId: nextWriteId(this.deps.tabId), saved: unchangedSince(current) });
       return;
     }
     if (res.status === 409) {
@@ -3651,6 +3749,13 @@ export class NotesStore {
 
   private set(patch: Partial<NotesState>): void {
     this.state = { ...this.state, ...patch };
+    // 控え直すのは内容を置き換えたときだけ。sync だけの更新で控え直すと、エディタがその場で書き換えた後の内容を控えてしまう。
+    // エディタには写しを渡す（渡された値は accepted に置く。carry は unwrittenDraft も同じオブジェクトを指すので、そのまま渡すと書き換わる）
+    if ("json" in patch) {
+      this.accepted = patch.json;
+      this.state = { ...this.state, json: structuredClone(patch.json) };
+      this.shownContent = contentKey(patch.json);
+    }
     this.deps.onChange(this.state);
   }
 }
@@ -3817,6 +3922,11 @@ export interface UiState {
   readonly transcript: TranscriptResponse | null;
   readonly summary: SummaryResponse | null;
   readonly jobs: ReadonlyMap<string, JobSummary>;
+  /**
+   * ジョブの全件（jobs イベント）で jobs を置き換えた回数。一覧（GET /jobs）を要求する時点の値を控え、応答の jobs_loaded に付ける。
+   * 会議を切り替えても 0 に戻さない（戻すと、前に同じ会議を開いていたときの要求と重なる）
+   */
+  readonly jobsGeneration: number;
   readonly progress: Readonly<Partial<Record<JobType, { done: number; total: number }>>>;
   readonly backend: LocalBackendHealth | null;
   readonly showRejected: boolean;
@@ -3827,7 +3937,7 @@ export interface UiState {
 }
 
 export const INITIAL_UI_STATE: UiState = {
-  meeting: null, status: null, transcript: null, summary: null, jobs: new Map(), progress: {},
+  meeting: null, status: null, transcript: null, summary: null, jobs: new Map(), jobsGeneration: 0, progress: {},
   backend: null, showRejected: false, staleTranscriptVersion: null, staleSummaryVersion: null, confidenceDimBelow: 0.4,
 };
 
@@ -3835,8 +3945,11 @@ export type UiAction =
   | { readonly type: "meeting_loaded"; readonly meeting: MeetingDetailResponse }
   | { readonly type: "transcript_loaded"; readonly transcript: TranscriptResponse }
   | { readonly type: "summary_loaded"; readonly summary: SummaryResponse }
-  /** meetingId は一覧を取得した会議（JobListResponse.meetingId）。表示中の会議と違えば捨てる */
-  | { readonly type: "jobs_loaded"; readonly meetingId: string; readonly jobs: ReadonlyArray<JobSummary> }
+  /**
+   * meetingId は一覧を取得した会議（JobListResponse.meetingId）。表示中の会議と違えば捨てる。
+   * jobsGeneration は一覧を要求した時点の UiState.jobsGeneration（応答を受けた時点ではない）。今の値と違えば捨てる
+   */
+  | { readonly type: "jobs_loaded"; readonly meetingId: string; readonly jobsGeneration: number; readonly jobs: ReadonlyArray<JobSummary> }
   | { readonly type: "backend"; readonly backend: LocalBackendHealth }
   | { readonly type: "event"; readonly event: MeetingEvent }
   | { readonly type: "toggle_rejected" };
@@ -3845,12 +3958,12 @@ export function reduce(state: UiState, action: UiAction): UiState {
   switch (action.type) {
     case "meeting_loaded":
       // 別の会議を開いたら会議ごとの状態を捨てる（前の会議の transcript・jobs を表示しない。版の比較も持ち越さない）。
-      // 表示設定（backend・showRejected・confidenceDimBelow）は残す。同じ会議の読み直しは会議ごとの状態を保つ
+      // 表示設定（backend・showRejected・confidenceDimBelow）と jobsGeneration は残す。同じ会議の読み直しは会議ごとの状態を保つ
       if (state.meeting !== null && state.meeting.meetingId !== action.meeting.meetingId) {
         return {
           ...INITIAL_UI_STATE,
           backend: state.backend, showRejected: state.showRejected, confidenceDimBelow: state.confidenceDimBelow,
-          meeting: action.meeting, status: action.meeting.status,
+          jobsGeneration: state.jobsGeneration, meeting: action.meeting, status: action.meeting.status,
         };
       }
       return { ...state, meeting: action.meeting, status: action.meeting.status };
@@ -3878,14 +3991,14 @@ export function reduce(state: UiState, action: UiAction): UiState {
     case "jobs_loaded": {
       // transcript_loaded と同じく、会議の切り替え前に出した要求の後着は捨てる（前の会議の jobs を混ぜない）
       if (state.meeting !== null && action.meetingId !== state.meeting.meetingId) return state;
+      // 要求の後に全件の置き換え（jobs イベント）を受けていれば捨てる。応答は置き換えより前の一覧かもしれず、足すと消えたジョブが戻る。
+      // 今のジョブは、置き換えた一覧とその後の job イベントがそろえている
+      if (action.jobsGeneration !== state.jobsGeneration) return state;
       // applyEvent の job と同じ updatedAt 比較をかける。無条件に上書きすると、
       // SSE で先に届いた新しい状態を、後から解決した一覧取得の古い行が巻き戻す。
       const jobs = new Map(state.jobs);
-      for (const j of action.jobs) {
-        const current = jobs.get(j.jobId);
-        if (current !== undefined && current.updatedAt > j.updatedAt) continue;
-        jobs.set(j.jobId, j);
-      }
+      // 全件だが置き換えない（jobs イベントと違い、live のイベントとの前後が決まっていない。取得の後に作られたジョブを消してしまう）
+      putJobs(jobs, action.jobs);
       return { ...state, jobs };
     }
     case "backend":
@@ -3897,15 +4010,64 @@ export function reduce(state: UiState, action: UiAction): UiState {
   }
 }
 
+/** ジョブの種別と Chunk の組。サーバーはこの組ごとに 1 行しか持たない（種別に空白は入らない） */
+function jobSlot(job: JobSummary): string {
+  return `${job.jobType} ${job.chunkId ?? ""}`;
+}
+
+/**
+ * rows を順に jobs に入れる。古い行（補完・一覧の取得の後着）は入れない。1 件でも入れたら true を返す。
+ * サーバーのジョブは種別と Chunk の組（merge・要約は種別）ごとに 1 行だけ（サーバー §6 の一意制約）で、作り直すと id が変わる
+ * （撮り直しの後の merge など）。1 件ずつの job イベントでは前の行が消えたことは知らされないので、作り直した行を受けたときに入れ替える。
+ * 残すと、件数が合わず、作り直す前の失敗が再試行できないまま失敗の一覧に残る。
+ * 前の行は、id（jobs のキー）と、種別と Chunk の組の索引で引く。1 行ごとに jobs 全体を探すと、長い会議の一覧（Chunk ごとに 2 件以上）で
+ * 件数の 2 乗の比較になり、読み直すたびに画面が止まる
+ */
+function putJobs(jobs: Map<string, JobSummary>, rows: ReadonlyArray<JobSummary>): boolean {
+  const idsBySlot = new Map<string, Set<string>>();
+  const index = (job: JobSummary): void => {
+    const ids = idsBySlot.get(jobSlot(job));
+    if (ids === undefined) idsBySlot.set(jobSlot(job), new Set([job.jobId]));
+    else ids.add(job.jobId);
+  };
+  for (const j of jobs.values()) index(j);
+  let changed = false;
+  for (const row of rows) {
+    const same: JobSummary[] = [];
+    for (const id of new Set([row.jobId, ...(idsBySlot.get(jobSlot(row)) ?? [])])) {
+      const held = jobs.get(id);
+      if (held !== undefined) same.push(held);
+    }
+    // 同じジョブは更新時刻で、作り直したジョブ（id が違う）は作った順の番号で比べる。更新時刻は、サーバーの時計が戻ると消えた前のジョブの方が新しくなる
+    if (same.some((j) => (j.jobId === row.jobId ? j.updatedAt > row.updatedAt : j.creationSeq > row.creationSeq))) continue;
+    // 入れ替えた行は索引からも消す（後の行が、消えた前の行と比べられないように）
+    for (const j of same) {
+      jobs.delete(j.jobId);
+      idsBySlot.get(jobSlot(j))?.delete(j.jobId);
+    }
+    jobs.set(row.jobId, row);
+    index(row);
+    changed = true;
+  }
+  return changed;
+}
+
 function applyEvent(state: UiState, event: MeetingEvent): UiState {
   switch (event.type) {
     case "job": {
-      const current = state.jobs.get(event.job.jobId);
-      if (current !== undefined && current.updatedAt > event.job.updatedAt) return state; // 補完で古い行が来た
       const jobs = new Map(state.jobs);
-      jobs.set(event.job.jobId, event.job);
-      return { ...state, jobs };
+      return putJobs(jobs, [event.job]) ? { ...state, jobs } : state;
     }
+    // 全件。一覧に無い前のジョブは捨てる。同じ id の新しい行を既に受けていれば、それを残す
+    case "jobs":
+      return {
+        ...state,
+        jobsGeneration: state.jobsGeneration + 1,
+        jobs: new Map(event.jobs.map((j) => {
+          const current = state.jobs.get(j.jobId);
+          return [j.jobId, current !== undefined && current.updatedAt > j.updatedAt ? current : j] as const;
+        })),
+      };
     case "meeting_status":
       return { ...state, status: event.status };
     // 版の印は大きい方を残す。補完（接続時点の版）が live の新しい版の後に届いても、印を古い版へ戻さない
@@ -4401,7 +4563,11 @@ class FakeEventSource implements EventSourceLike {
   }
 }
 
-const serverJobRow = { id: "j1", meeting_id: "m", chunk_id: null, job_type: "merge_transcript", status: "completed", priority: 200, attempts: 1, max_attempts: 5, updated_at: 10, created_at: 1 };
+// サーバーは値の無い列も null で送る（model_dump）
+const serverJobRow = {
+  creation_seq: 4, id: "j1", meeting_id: "m", chunk_id: null, job_type: "merge_transcript", status: "completed", priority: 200,
+  attempts: 1, max_attempts: 5, model_name: null, error_class: null, last_error: null, duration_ms: null, updated_at: 10, created_at: 1,
+};
 
 const emptyJobs: JobListResponse = { meetingId: "m", jobs: [], counts: { pending: 0, leased: 0, processing: 0, retrying: 0, completed: 0, failed: 0, cancelled: 0 } };
 
@@ -4416,9 +4582,41 @@ const meetingDetail: MeetingDetailResponse = {
 describe("MeetingEventsClient", () => {
   it("snake_case の job 行を camelCase に変換して通知する", () => {
     const ev = normalizeEvent({ type: "job", job: serverJobRow });
-    expect(ev).toEqual({ type: "job", job: { jobId: "j1", jobType: "merge_transcript", status: "completed", chunkId: null, attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: null, updatedAt: 10 } });
+    expect(ev).toEqual({ type: "job", job: { jobId: "j1", creationSeq: 4, jobType: "merge_transcript", status: "completed", chunkId: null, attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: null, updatedAt: 10 } });
     expect(normalizeEvent({ type: "nope" })).toBeNull();
     expect(normalizeEvent({ type: "transcript_version", transcriptVersion: 2 })).toEqual({ type: "transcript_version", transcriptVersion: 2 });
+  });
+
+  it("ジョブの全件（jobs）は各行を変換して通知し、読めない行が混ざれば全体を捨てる", () => {
+    // 一覧に無い id は「消えた」と読まれるので、読めない行だけを除いて渡すと、実在するジョブを画面から消す
+    const row = { ...serverJobRow, id: "j2", chunk_id: "c", job_type: "vad_chunk", status: "pending" };
+    const ev = normalizeEvent({ type: "jobs", jobs: [serverJobRow, row] });
+    expect(ev?.type === "jobs" ? ev.jobs.map((j) => [j.jobId, j.jobType, j.chunkId]) : null).toEqual([["j1", "merge_transcript", null], ["j2", "vad_chunk", "c"]]);
+    expect(normalizeEvent({ type: "jobs", jobs: [] })).toEqual({ type: "jobs", jobs: [] });
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, { id: 1 }] })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, null] })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: { j1: serverJobRow } })).toBeNull();
+    expect(normalizeEvent({ type: "jobs" })).toBeNull();
+  });
+
+  it.each([
+    ["知らない status", { status: "exploded" }],
+    ["文字列でない chunk_id", { chunk_id: 7 }],
+    ["数でない attempts", { attempts: "1" }],
+    ["文字列でない error_class", { error_class: { code: "OOM" } }],
+    ["数でない updated_at", { updated_at: "10" }],
+    ["updated_at が無い", { updated_at: undefined }],
+    ["creation_seq が無い", { creation_seq: undefined }],
+    ["chunk_id が無い", { chunk_id: undefined }],
+    ["error_class が無い", { error_class: undefined }],
+    ["last_error が無い", { last_error: undefined }],
+    ["model_name が無い", { model_name: undefined }],
+    ["duration_ms が無い", { duration_ms: undefined }],
+  ])("形の違うジョブの行は、既定値で補わずに捨てる（%s）", (_name, broken) => {
+    // 補って通すと、壊れた行が今の行を上書きし、全件（jobs）なら一覧ごと置き換える
+    const row = { ...serverJobRow, ...broken };
+    expect(normalizeEvent({ type: "job", job: row })).toBeNull();
+    expect(normalizeEvent({ type: "jobs", jobs: [serverJobRow, row] })).toBeNull();
   });
 
   it("種別ごとの必須フィールドが欠けたペイロードは捨てる", () => {
@@ -4441,7 +4639,7 @@ describe("MeetingEventsClient", () => {
     let jobsCount = 0;
     let meetingCount = 0;
     let passedToken: string | null = null;
-    const jobs: JobListResponse = { meetingId: "m", jobs: [{ jobId: "j9", jobType: "vad_chunk", status: "completed", chunkId: "c", attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: 5, updatedAt: 99 }], counts: { pending: 0, leased: 0, processing: 0, retrying: 0, completed: 1, failed: 0, cancelled: 0 } };
+    const jobs: JobListResponse = { meetingId: "m", jobs: [{ jobId: "j9", creationSeq: 9, jobType: "vad_chunk", status: "completed", chunkId: "c", attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: 5, updatedAt: 99 }], counts: { pending: 0, leased: 0, processing: 0, retrying: 0, completed: 1, failed: 0, cancelled: 0 } };
     const client = new MeetingEventsClient({
       baseUrl: "http://127.0.0.1:43117",
       token: "tok",
@@ -4476,7 +4674,8 @@ describe("MeetingEventsClient", () => {
     received.length = 0;
     source.emit("job", JSON.stringify({ type: "job", job: serverJobRow }));
     source.emit("summary_version", JSON.stringify({ type: "summary_version", version: 1 }));
-    expect(received.map((e) => e.type)).toEqual(["job", "summary_version"]);
+    source.emit("jobs", JSON.stringify({ type: "jobs", jobs: [serverJobRow] }));
+    expect(received.map((e) => e.type)).toEqual(["job", "summary_version", "jobs"]);
 
     received.length = 0;
     source.emit("error");
@@ -4489,7 +4688,7 @@ describe("MeetingEventsClient", () => {
       { type: "meeting_status", status: "transcribing" },
       { type: "transcript_version", transcriptVersion: 3 },
       { type: "summary_version", version: 2 },
-      { type: "job", job: jobs.jobs[0] },
+      { type: "jobs", jobs: jobs.jobs },          // 全件なので置き換え。切断中に作り直されて消えた id も画面から消える
     ]);
     client.close();
     expect(source.closed).toBe(true);
@@ -4525,6 +4724,7 @@ describe("MeetingEventsClient", () => {
       { type: "meeting_status", status: "transcribing" },
       { type: "transcript_version", transcriptVersion: 3 },
       { type: "summary_version", version: 2 },
+      { type: "jobs", jobs: [] },
       { type: "meeting_status", status: "completed" },
       { type: "transcript_version", transcriptVersion: 4 },
     ]);
@@ -4560,6 +4760,7 @@ describe("MeetingEventsClient", () => {
     expect(received).toEqual([
       { type: "meeting_status", status: "completed" },
       { type: "transcript_version", transcriptVersion: 3 },
+      { type: "jobs", jobs: [] },
     ]);
   });
 
@@ -4649,7 +4850,7 @@ describe("MeetingEventsClient", () => {
     source.emit("error");
     source.emit("open");
     await new Promise((r) => setTimeout(r, 0));
-    expect(received.map((e) => e.type)).toEqual(["meeting_status", "transcript_version"]);
+    expect(received.map((e) => e.type)).toEqual(["meeting_status", "transcript_version", "jobs"]);
   });
 
   it("補完の失敗は onError に渡し、例外を漏らさない", async () => {
@@ -5110,7 +5311,7 @@ const fixtures = {
   },
   jobs: {
     meetingId: "m-1",
-    jobs: [{ jobId: "5914360f", jobType: "vad_chunk", status: "completed", chunkId: "3c999eb0", attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: 6, updatedAt: 1794500378262 }],
+    jobs: [{ jobId: "5914360f", creationSeq: 1, jobType: "vad_chunk", status: "completed", chunkId: "3c999eb0", attempts: 1, errorClass: null, lastError: null, modelName: null, durationMs: 6, updatedAt: 1794500378262 }],
     counts: { pending: 0, leased: 0, processing: 0, retrying: 0, completed: 4, failed: 0, cancelled: 0 },
   },
   notes: { meetingId: "m-1", blocknoteJson: [{ type: "paragraph" }], revision: 1, lastAppliedSummaryVersion: null },
@@ -5317,6 +5518,26 @@ describe("NotesStore", () => {
     expect(reentered).toBe(true);
     expect(store.current.json).toEqual(["ab"]);
     expect(b.drafts.get("notes:m")).toMatchObject({ json: ["ab"], saved: false });
+  });
+
+  it("ノートがまだ無くても、サーバーが返した revision で最初の保存を送る（削除した ID で作り直した会議は 0 から始まらない）", async () => {
+    // Arrange: ノートの無い会議が revision 4 で始まる
+    const b = build({ serverRevision: 4 });
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      getNotes: async () => ({ ok: true, status: 200, value: { meetingId: "m", blocknoteJson: null, revision: 4, lastAppliedSummaryVersion: null } }),
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    // Assert: 開いただけでは未送信の編集は無い
+    expect(store.current).toMatchObject({ json: null, revision: 4, sync: "saved" });
+    expect(store.hasUnsentEdits()).toBe(false);
+    // Act
+    store.setDraft(["first"]);
+    while (b.timers.length > 0) await b.fire();
+    // Assert
+    expect(b.puts).toEqual([{ json: ["first"], revision: 4 }]);
+    expect(store.current).toMatchObject({ revision: 5, sync: "saved" });
   });
 
   it("dispose で保留中の保存を止め、作り直したインスタンスが load で未送信の編集を引き継いで 1 回だけ送る", async () => {
@@ -6637,6 +6858,54 @@ describe("NotesStore", () => {
     expect(b.drafts.get("notes:m:held")).toEqual({});
   });
 
+  it("取り込みの後の編集が内容を置き換えたら、エディタが表示中の内容を取り込んだ内容へ書き換えていても（返していない）、項目を消さない", async () => {
+    // Arrange: 取り込みの書き込みの間に別の内容を受け付け、その後エディタが、渡された内容をその場で取り込んだ内容と同じ形に書き換える
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    const shown: { doc: unknown } = { doc: null };
+    let importing = false;
+    const store: NotesStore = new NotesStore({ ...b.deps, onChange: (s) => {
+      shown.doc = s.json;
+      if (!importing) return;
+      importing = false;
+      store.setDraft(["later edit"]);
+      if (!Array.isArray(shown.doc)) throw new Error("the editor holds no array");
+      shown.doc.splice(0, 1, "b");                         // 表示だけを変え、setDraft では返さない
+    } }, "m");
+    await store.load();
+    importing = true;
+    // Act
+    const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 受け付けた内容も下書きも後の編集なので、取り込んだ内容は退避先にしか無い。消すと失われる
+    expect(result).toBe("kept");
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["later edit"] });
+    expect(b.drafts.get("notes:m:held")).toEqual({ "tab-B": fromB });
+    expect(store.current.heldDrafts).toEqual([{ tabId: "tab-B", draft: fromB }]);
+  });
+
+  it("取り込んだ内容をエディタが表示の上だけで書き換えても（返していない）、取り込みは済んだものとして項目を消す", async () => {
+    // Arrange
+    const b = build();
+    const fromB = { json: ["b"], revision: 0, lastAppliedSummaryVersion: null, savedAt: 5, writer: "tab-B", writeId: "tab-B:1", saved: false };
+    await b.drafts.set("notes:m:held", { "tab-B": fromB });
+    let importing = false;
+    const store: NotesStore = new NotesStore({ ...b.deps, onChange: (s) => {
+      if (!importing || !Array.isArray(s.json)) return;
+      importing = false;
+      const blocks: unknown[] = s.json;
+      blocks.push("typing");
+    } }, "m");
+    await store.load();
+    importing = true;
+    // Act
+    const result = await store.importHeldDraft({ tabId: "tab-B", draft: fromB });
+    // Assert: 取り込んだ内容はこのタブの下書きにある
+    expect(result).toBe("removed");
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["b"] });
+    expect(b.drafts.get("notes:m:held")).toEqual({});
+  });
+
   it("未送信の編集があるときは、replaceUnsent を付けない取り込みを断り、内容も退避分も変えない", async () => {
     // Arrange: サーバーに届いていない編集がある
     const b = build({ offline: true });
@@ -7683,6 +7952,639 @@ describe("NotesStore", () => {
     await store.dispose();
   });
 
+  it("印の書き込みが失敗し続けて offline で止まった通知の中でエディタが今の内容を返しても、保存を予約し直さず、内容の違う編集と resume() でまた試す", async () => {
+    // Arrange: 印の付いた下書きの書き込みを失敗させ続け、sync が offline になった通知の中で、エディタが今の内容を作り直して返す（エコー）
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let store: NotesStore | null = null;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync === "saving") savings++;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    // Act: 予約を順に発火する（止まらなければ 50 回で打ち切る）
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 3 回試した後の offline の通知のエコーでは dirty にせず、予約もしない
+    expect(b.timers).toEqual([]);
+    expect(savings).toBe(3);
+    expect(store.current.sync).toBe("offline");
+    expect(b.puts).toEqual([]);
+    // Act: 内容の違う編集をする（書き込みはまだ失敗する）
+    store.setDraft(["later"]);
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 利用者の編集では数え直し、また 3 回試して止まる
+    expect(b.timers).toEqual([]);
+    expect(savings).toBe(6);
+    expect(store.current).toMatchObject({ json: ["later"], sync: "offline" });
+    // Act: 書けるようになってから復帰する（編集はしない）
+    failMark = false;
+    store.resume();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 印を書いてから送る
+    expect(b.puts).toEqual([{ json: ["later"], revision: 0 }]);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("印の書き込みが失敗し続けて offline で止まった後に、エディタが渡された内容をその場で書き換えて返した編集は、エコーとみなさずに保存する", async () => {
+    // Arrange: 印の付いた下書きの書き込みを失敗させ続け、offline の通知の中のエコー（作り直した今の内容）で回数を使い切って止める。
+    // エディタは onChange で渡された内容（state.json）のオブジェクトを持ち続ける
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    const editor: { doc: unknown } = { doc: null };
+    let store: NotesStore | null = null;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        editor.doc = s.json;
+        if (s.sync === "saving") savings++;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    expect(savings).toBe(3);
+    expect(store.current.sync).toBe("offline");
+    // Act: 書けるようになってから、エディタが持っている内容をその場で書き換え、同じオブジェクトを返す
+    failMark = false;
+    const doc = editor.doc;
+    if (!Array.isArray(doc)) throw new Error("the editor holds no array");
+    const blocks: unknown[] = doc;
+    blocks.push("typed");
+    store.setDraft(blocks);
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 内容の違う編集として数え直し、印を書いてから送る
+    expect(b.puts).toEqual([{ json: ["first", "typed"], revision: 0 }]);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it.each([
+    ["resume() の保存", "resume"],
+    ["下書きの書き直しと、その成功で再開した保存", "retry"],
+    ["dispose() の戻り値", "dispose"],
+  ] as const)("offline で止まった後に、エディタがその場で書き換えてから取り消した編集は、エコーとして何も知らせず、%sにも残らない", async (_name, via) => {
+    // Arrange: 印の書き込みが失敗し続けて offline で止まる。エディタは onChange で渡された内容（state.json）のオブジェクトを持ち続ける
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    const editor: { doc: unknown } = { doc: null };
+    let store: NotesStore | null = null;
+    let notified = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        notified++;
+        editor.doc = s.json;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    // 保存が止まるまで。下書きの書き直しの予約（scheduleHeldRetry）は残す
+    for (let i = 0; i < 50 && store.current.sync !== "offline"; i++) await b.fire();
+    expect(store.current.sync).toBe("offline");
+    // Act: 持っている内容をその場で書き換え、取り消した内容は作り直したオブジェクトで返す（渡した時点と同じ内容）
+    const doc = editor.doc;
+    if (!Array.isArray(doc)) throw new Error("the editor holds no array");
+    const blocks: unknown[] = doc;
+    blocks.push("undone");
+    const before = notified;
+    store.setDraft(["first"]);
+    // Assert: 知らせず、予約も増やさない（エコーの再帰を止める契約はそのまま）。今の内容は取り消した後のもの
+    expect(notified).toBe(before);
+    expect(store.current).toMatchObject({ json: ["first"], sync: "offline" });
+    // Act / Assert: 取り消した編集は、後の保存・書き直し・引き継ぎのどれにも出ない
+    if (via === "dispose") {
+      expect(await store.dispose()).toMatchObject({ json: ["first"], saved: false, creatingNotes: true });
+      return;
+    }
+    failMark = false;
+    const written: unknown[] = [];
+    const set = b.drafts.set.bind(b.drafts);
+    b.drafts.set = (k, v) => {
+      if (k === "notes:m") written.push(typeof v === "object" && v !== null && "json" in v ? v.json : v);
+      return set(k, v);
+    };
+    if (via === "resume") store.resume();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(written.length).toBeGreaterThan(0);
+    for (const json of written) expect(json).toEqual(["first"]);
+    expect(store.current).toMatchObject({ json: ["first"], revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  /** エディタの代わり：onChange で渡された内容（state.json）のオブジェクトを持ち、その場で書き換える */
+  function inPlaceEditor() {
+    const held: { doc: unknown } = { doc: null };
+    return {
+      held,
+      type(text: string): void {
+        if (!Array.isArray(held.doc)) throw new Error("the editor holds no array");
+        const blocks: unknown[] = held.doc;
+        blocks.push(text);
+      },
+    };
+  }
+
+  /** drafts.set を、止めている間は書き込まずに待たせる（本番の IdbDraftStore も、読んで判定してから後のコールバックで書く） */
+  function gatedDrafts(b: ReturnType<typeof build>) {
+    const written: unknown[] = [];
+    let gate: Promise<void> | null = null;
+    let release: () => void = () => undefined;
+    const drafts: NotesStoreDeps["drafts"] = {
+      ...b.deps.drafts,
+      set: async (k, v, guard) => {
+        if (gate !== null) await gate;
+        written.push(structuredClone(typeof v === "object" && v !== null && "json" in v ? v.json : v));
+        return b.deps.drafts.set(k, structuredClone(v), guard);
+      },
+    };
+    return {
+      drafts,
+      written,
+      hold: () => { gate = new Promise<void>((r) => (release = r)); },
+      release: () => { gate = null; release(); },
+    };
+  }
+
+  it("鎖に並んだ下書きと書き込み中の下書きは、エディタが渡された内容をその場で書き換えても変わらない", async () => {
+    // Arrange: 1 件目の書き込みを止め、2 件目を後ろに並べる
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const store = new NotesStore({ ...b.deps, drafts: gated.drafts, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await store.load();
+    gated.hold();
+    store.setDraft(["a"]);
+    editor.type("typing-1");                               // 書き込み中
+    store.setDraft(["ab"]);
+    editor.type("typing-2");                               // 並んでいる間
+    // Act
+    gated.release();
+    await store.dispose();
+    // Assert: 書くのは受け付けた編集の内容だけ
+    expect(gated.written).toEqual([["a"], ["ab"]]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["ab"], saved: false });
+  });
+
+  it("offline で止まった後の書き直しの書き込み中に、その場で書き換えてから取り消した編集は、下書きにもサーバーにも残らない", async () => {
+    // Arrange: 印の書き込みが失敗し続けて offline で止まる（書き直しの予約が残る）
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    let failMark = true;
+    let store: NotesStore | null = null;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...gated.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && typeof v === "object" && v !== null && "creatingNotes" in v) throw new Error("idb down");
+          return gated.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        editor.held.doc = s.json;
+        if (s.sync === "offline") store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    for (let i = 0; i < 50 && store.current.sync !== "offline"; i++) await b.fire();
+    failMark = false;
+    gated.written.length = 0;
+    // Act: 書き直しの書き込みが終わる前に、書き換えて取り消す（取り消した内容は作り直したオブジェクトで返す）
+    gated.hold();
+    await b.fire();
+    editor.type("undone");
+    store.setDraft(["first"]);
+    gated.release();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert
+    expect(gated.written.length).toBeGreaterThan(0);
+    for (const json of gated.written) expect(json).toEqual(["first"]);
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(store.current).toMatchObject({ json: ["first"], sync: "saved" });
+    await store.dispose();
+  });
+
+  it("保存は受け付けた編集の内容を送り、送っていない書き換えを保存済みとして控えない", async () => {
+    // Arrange: 送る前の印の書き込みを止める
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const puts: unknown[] = [];
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: gated.drafts,
+      onChange: (s) => { editor.held.doc = s.json; },
+      putNotes: async (m, json, rev, applied) => {
+        puts.push(structuredClone(json));
+        editor.type("typing-2");                           // 送信中
+        return b.deps.putNotes(m, json, rev, applied);
+      },
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["a"]);
+    for (let i = 0; i < 3; i++) await Promise.resolve();
+    gated.hold();
+    b.timers.shift()?.fn();
+    editor.type("typing-1");                               // 印の書き込み中
+    // Act
+    gated.release();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    // Assert: エディタがまだ返していない書き換えは、送らず、控えにも入れない
+    expect(puts).toEqual([["a"]]);
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["a"], revision: 1, saved: true });
+    await store.dispose();
+  });
+
+  it("引き継ぐ内容（dispose() の戻り値と load(carry)）は、エディタが渡された内容をその場で書き換えても変わらない", async () => {
+    // Arrange: 下書きの書き込みを待つ dispose() の間に編集が入る
+    const b = build();
+    const gated = gatedDrafts(b);
+    const editor = inPlaceEditor();
+    const first = new NotesStore({ ...b.deps, drafts: gated.drafts, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await first.load();
+    gated.hold();
+    first.setDraft(["a"]);
+    const disposing = first.dispose();
+    first.setDraft(["ab"]);
+    editor.type("typing-1");
+    gated.release();
+    // Act
+    const carry = await disposing;
+    // Assert
+    expect(carry).toMatchObject({ json: ["ab"], saved: false });
+    // Arrange: 引き継いだ内容を書けないまま開く
+    const failing: NotesStoreDeps["drafts"] = { ...b.deps.drafts, set: async () => { throw new Error("idb down"); } };
+    const second = new NotesStore({ ...b.deps, drafts: failing, onChange: (s) => { editor.held.doc = s.json; } }, "m");
+    await second.load(carry);
+    expect(second.current.json).toEqual(["ab"]);
+    // Act
+    editor.type("typing-2");
+    // Assert: まだ書けていない引き継ぎの内容も変わらない
+    expect(await second.dispose()).toMatchObject({ json: ["ab"], saved: false });
+  });
+
+  it("印の書き込みを待つ間に入った内容の違う編集は、その前に始めた書き込みの失敗を数えず、エコーが予約し直す保存を自分の分として MARK_WRITE_ATTEMPTS 回試す", async () => {
+    // Arrange: 最初の印の書き込みを止めておき、印の付いた書き込みはどれも失敗させる。saving の通知の中でエディタが今の内容を返す（エコー。数え直さない）
+    const b = build();
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    let gated = false;
+    let store: NotesStore | null = null;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (!isMarked(v)) return b.deps.drafts.set(k, v, guard);
+          if (!gated) {
+            gated = true;
+            await firstGate;
+          }
+          throw new Error("idb down");
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync !== "saving") return;
+        savings++;
+        store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    await b.fire();                                      // debounce → 印の書き込み（止めたまま）
+    expect(savings).toBe(1);
+    // Act: 書き込みを待つ間に内容の違う編集をしてから、止めた書き込みを失敗させる
+    store.setDraft(["later"]);
+    releaseFirst();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 前の書き込みの失敗は後の編集の回数を使わない。後の編集の分として 3 回試してから止まる
+    expect(b.timers).toEqual([]);
+    expect(savings).toBe(1 + 3);
+    expect(store.current).toMatchObject({ json: ["later"], sync: "offline" });
+    expect(b.puts).toEqual([]);
+    await store.dispose();
+  });
+
+  it("エディタのエコーが無くても、印の書き込みを待つ間に入った内容の違う編集は、その前に始めた書き込みの失敗を数えず、onError の中の編集が予約し直す保存を自分の分として MARK_WRITE_ATTEMPTS 回試す", async () => {
+    // Arrange: 最初の印の書き込みを止めておき、印の付いた書き込みはどれも失敗させる。エコーは返さず、失敗を知らせる onError の中で毎回編集する（数え直さない）
+    const b = build();
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    let gated = false;
+    let store: NotesStore | null = null;
+    let savings = 0;
+    let reported = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (!isMarked(v)) return b.deps.drafts.set(k, v, guard);
+          if (!gated) {
+            gated = true;
+            await firstGate;
+          }
+          throw new Error("idb down");
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync === "saving") savings++;
+      },
+      onError: () => {
+        reported++;
+        store?.setDraft([`retry-${reported}`]);
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    await b.fire();                                      // debounce → 印の書き込み（止めたまま）
+    expect(savings).toBe(1);
+    // Act: 書き込みを待つ間に onError の外で内容の違う編集をしてから、止めた書き込みを失敗させる
+    store.setDraft(["later"]);
+    releaseFirst();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 前の書き込みの失敗は後の編集の回数を使わない（数えると 1 + 2 回で止まる）。後の編集の分として 3 回試してから止まる
+    expect(b.timers).toEqual([]);
+    expect(savings).toBe(1 + 3);
+    expect(store.current.sync).toBe("offline");
+    expect(b.puts).toEqual([]);
+    await store.dispose();
+  });
+
+  it("印の書き込みを待つ間に入った内容の違う編集は、前の書き込みの失敗では止まらずに自分の印の書き込みを試し、その後に予約し直す編集が無ければ 1 回の失敗で offline にし、下書きの書き直しも失敗し続ければ resume() を待つ", async () => {
+    // Arrange: 最初の印の書き込みを止めておき、印の付いた書き込みを失敗させる。エコーも onError の中の編集も無い
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    let gated = false;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (!failMark || !isMarked(v)) return b.deps.drafts.set(k, v, guard);
+          if (!gated) {
+            gated = true;
+            await firstGate;
+          }
+          throw new Error("idb down");
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync === "saving") savings++;
+      },
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    await b.fire();                                      // debounce → 印の書き込み（止めたまま）
+    // Act: 書き込みを待つ間に内容の違う編集をしてから、止めた書き込みを失敗させる
+    store.setDraft(["later"]);
+    releaseFirst();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 後の編集の印の書き込みを 1 回試し、待つ間に編集が無いので（最初の失敗と同じく）送らずに offline で止まる
+    expect(b.timers).toEqual([]);
+    expect(savings).toBe(1 + 1);
+    expect(store.current).toMatchObject({ json: ["later"], sync: "offline" });
+    expect(b.puts).toEqual([]);
+    // Act: 書けるようになってから復帰する
+    failMark = false;
+    store.resume();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 印を書いてから後の編集を送る
+    expect(b.puts).toEqual([{ json: ["later"], revision: 0 }]);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("印の書き込みの失敗で offline になっても、下書きの書き直しが成功したら、編集も resume() も待たずに印を書いてから送る", async () => {
+    // Arrange: 印の付いた下書きの書き込みだけを失敗させる。エコーも onError の中の編集も無い。送った時点の下書きを控える
+    const b = build();
+    let failMark = true;
+    let markedAtSend: unknown = undefined;
+    const errors: Error[] = [];
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      putNotes: async (...args) => {
+        markedAtSend = isMarked(b.drafts.get("notes:m"));
+        return b.deps.putNotes(...args);
+      },
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onError: (e) => errors.push(e),
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    await b.fire();                                      // debounce → 印の書き込みが失敗する
+    expect(store.current.sync).toBe("offline");
+    expect(b.timers).toHaveLength(1);                    // 残るのは下書きの書き直しの予約だけ
+    // Act: 1 回目の書き直しはまだ失敗し、2 回目で書ける
+    await b.fire();
+    expect(store.current.sync).toBe("offline");
+    failMark = false;
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 失敗の通知は最初の 1 回だけで、印を書いてから 1 回だけ送る
+    expect(errors.map((e) => e.message)).toEqual(["idb down"]);
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(markedAtSend).toBe(true);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("印の書き込みの回数が尽きて offline で止まった後も、下書きの書き直しが成功したら、また印を書いてから送る", async () => {
+    // Arrange: saving の通知の中のエコーが保存を予約し直し、MARK_WRITE_ATTEMPTS（3）回失敗して止まる
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    let store: NotesStore | null = null;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync !== "saving" || !failMark) return;
+        savings++;
+        store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    for (let i = 0; i < 50 && store.current.sync !== "offline"; i++) await b.fire();
+    expect(savings).toBe(3);
+    expect(b.puts).toEqual([]);
+    // Act: 書けるようになった後、残っている書き直しの予約を発火する（編集も resume() もしない）
+    failMark = false;
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("回数が尽きた後の保存の予約より先に下書きの書き直しが成功しても、その保存を offline で止めずに、印を書いてから送る", async () => {
+    // Arrange: 保存の予約（b.timers）と書き直しの予約（retries）を ms で見分け、書き直しを先に発火できるようにする（debounce が書き直しの待ち時間より長いとき）
+    const b = build();
+    let failMark = true;
+    const isMarked = (v: unknown): boolean => typeof v === "object" && v !== null && "creatingNotes" in v;
+    const retries: Array<{ fn: () => void; id: object }> = [];
+    let store: NotesStore | null = null;
+    let savings = 0;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      debounceMs: 7,
+      setTimer: (fn, ms) => {
+        if (ms === 7) return b.deps.setTimer(fn, ms);
+        const id = {};
+        retries.push({ fn, id });
+        return id;
+      },
+      clearTimer: (h) => {
+        const i = retries.findIndex((r) => r.id === h);
+        if (i >= 0) retries.splice(i, 1);
+        else b.deps.clearTimer(h);
+      },
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failMark && isMarked(v)) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+      onChange: (s) => {
+        b.deps.onChange(s);
+        if (s.sync !== "saving" || !failMark) return;
+        savings++;
+        store?.setDraft(structuredClone(s.json));
+      },
+    };
+    store = new NotesStore(deps, "m");
+    await store.load();
+    store.setDraft(["first"]);
+    // MARK_WRITE_ATTEMPTS（3）回目の失敗の直後。エコーが保存を予約し直していて、sync はまだ dirty
+    for (let i = 0; i < 50 && savings < 3; i++) await b.fire();
+    expect(store.current.sync).toBe("dirty");
+    expect(b.timers).toHaveLength(1);
+    expect(retries).toHaveLength(1);
+    // Act: 書けるようになった後、書き直し → 保存の順に発火する（編集も resume() もしない）
+    failMark = false;
+    retries.shift()?.fn();
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert
+    expect(retries).toEqual([]);
+    expect(b.puts).toEqual([{ json: ["first"], revision: 0 }]);
+    expect(store.current).toMatchObject({ revision: 1, sync: "saved" });
+    await store.dispose();
+  });
+
+  it("PUT が届かずに offline になった保存は、下書きの書き直しが成功しても送り直さず、resume() を待つ", async () => {
+    // Arrange: 作成済みのノート（印の要らない保存）。編集の下書きの書き込みを失敗させ、サーバーにも届かない
+    const b = build({ serverRevision: 1 });
+    let failDraft = true;
+    const deps: NotesStoreDeps = {
+      ...b.deps,
+      drafts: {
+        ...b.deps.drafts,
+        set: async (k, v, guard) => {
+          if (failDraft) throw new Error("idb down");
+          return b.deps.drafts.set(k, v, guard);
+        },
+      },
+    };
+    const store = new NotesStore(deps, "m");
+    await store.load();
+    b.setOffline(true);
+    store.setDraft(["edit"]);
+    await b.fire();                                      // debounce → PUT が届かない
+    expect(store.current.sync).toBe("offline");
+    // Act: 書けるようになった後、書き直しの予約を発火する
+    failDraft = false;
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert: 下書きは IndexedDB に残り、PUT は増えない（サーバーの復帰を待つ）
+    expect(b.drafts.get("notes:m")).toMatchObject({ json: ["edit"], saved: false });
+    expect(b.puts).toHaveLength(1);
+    expect(store.current.sync).toBe("offline");
+    // Act: サーバーが復帰する
+    b.setOffline(false);
+    store.resume();
+    for (let i = 0; i < 50 && b.timers.length > 0; i++) await b.fire();
+    // Assert
+    expect(b.puts).toHaveLength(2);
+    expect(store.current).toMatchObject({ revision: 2, sync: "saved" });
+    await store.dispose();
+  });
+
   it("保存中に要約の版だけを変えた編集（内容は null のまま）は、PUT の後も未送信として残し、控えを saved にしない", async () => {
     // Arrange: サーバーのノートを空にする PUT を応答前で止める
     const b = build({ serverRevision: 1 });
@@ -8444,12 +9346,13 @@ import { describe, expect, it } from "vitest";
 import { INITIAL_UI_STATE, backendBanner, citationNotice, dimmedSegmentIds, failedJobs, jobCounts, reduce, unresolvedCitations, visibleRejected } from "../src/ui/state";
 import type { JobSummary, MeetingDetailResponse, SummaryResponse, TranscriptResponse } from "../src/api/contracts-phase2";
 
+// Chunk は id ごとに別にする（サーバーのジョブは種別と Chunk の組ごとに 1 行だけ）。作った順の番号は id の末尾の数字にする（g2 は g1 の後）
 const job = (id: string, status: JobSummary["status"], updatedAt = 1): JobSummary =>
-  ({ jobId: id, jobType: "transcribe_chunk", status, chunkId: "c", attempts: 1, errorClass: status === "failed" ? "INVALID_AUDIO" : null, lastError: null, modelName: "small", durationMs: null, updatedAt });
+  ({ jobId: id, creationSeq: Number(id.replace(/\D/g, "")), jobType: "transcribe_chunk", status, chunkId: `c-${id}`, attempts: 1, errorClass: status === "failed" ? "INVALID_AUDIO" : null, lastError: null, modelName: "small", durationMs: null, updatedAt });
 
 describe("UI reducer", () => {
   it("job イベントは updatedAt が新しいものだけ採用する", () => {
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "processing", 5)] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [job("j1", "processing", 5)] });
     s = reduce(s, { type: "event", event: { type: "job", job: job("j1", "completed", 3) } });
     expect(s.jobs.get("j1")?.status).toBe("processing");
     s = reduce(s, { type: "event", event: { type: "job", job: job("j1", "completed", 6) } });
@@ -8460,12 +9363,101 @@ describe("UI reducer", () => {
   it("jobs_loaded も updatedAt が古い行では上書きしない", () => {
     // SSE の completed が先に届き、遅れて解決した一覧取得が古い processing を運んでくる状況
     let s = reduce(INITIAL_UI_STATE, { type: "event", event: { type: "job", job: job("j1", "completed", 9) } });
-    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "processing", 4), job("j2", "pending", 1)] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "processing", 4), job("j2", "pending", 1)] });
     expect(s.jobs.get("j1")?.status).toBe("completed");
     expect(s.jobs.get("j2")?.status).toBe("pending");
     // 新しい行なら採用する
-    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "failed", 12)] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "failed", 12)] });
     expect(s.jobs.get("j1")?.status).toBe("failed");
+  });
+
+  it("ジョブの全件（jobs）を受けたら、一覧に無い前のジョブを捨てる", () => {
+    // Arrange: 前の実行の vad・transcribe・merge が完了している
+    const vad = (id: string, chunkId: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "vad_chunk", chunkId });
+    const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [vad("v1", "c1", "completed", 5), job("t1", "completed", 6), merge("g1", "completed", 7)] });
+    // Act: STT の再実行がジョブを作り直した
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("v2", "c1", "pending", 20)] } });
+    // Assert: 前の id は残らず、件数も今のジョブだけを数える
+    expect([...s.jobs.keys()]).toEqual(["v2"]);
+    expect(jobCounts(s).vad_chunk).toEqual({ done: 0, failed: 0, active: 1, total: 1 });
+    expect(jobCounts(s).transcribe_chunk.total + jobCounts(s).merge_transcript.total).toBe(0);
+    // 一覧より新しい行を既に受けていれば（補完と live の順序）、その行を古い値へ戻さない
+    s = reduce(s, { type: "event", event: { type: "job", job: vad("v2", "c1", "completed", 30) } });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("v2", "c1", "pending", 20)] } });
+    expect(s.jobs.get("v2")?.status).toBe("completed");
+  });
+
+  it("一覧を要求した後にジョブの全件（jobs）を受けたら、その一覧の応答は捨てる", () => {
+    // Arrange: 完了した会議で一覧を要求した。サーバーは、STT の再実行より前のジョブを読んでいる
+    const vad = (status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job("v2", status, updatedAt), jobType: "vad_chunk", chunkId: "c1" });
+    const merge: JobSummary = { ...job("g1", "completed", 7), jobType: "merge_transcript", chunkId: null };
+    let s = INITIAL_UI_STATE;
+    const requested = s.jobsGeneration;
+    // Act: 応答より先に、再実行で作り直した全件が届く
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [vad("pending", 20)] } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: requested, jobs: [job("t1", "completed", 6), merge] });
+    // Assert: 消えたジョブを戻さない
+    expect([...s.jobs.keys()]).toEqual(["v2"]);
+    // 置き換えの後に要求した一覧は採る。その要求の後に作られたジョブは消さない
+    const again = s.jobsGeneration;
+    s = reduce(s, { type: "event", event: { type: "job", job: job("t2", "pending", 25) } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: again, jobs: [vad("completed", 22)] });
+    expect([...s.jobs.values()].map((j) => [j.jobId, j.status]).sort()).toEqual([["t2", "pending"], ["v2", "completed"]]);
+  });
+
+  it("作り直されたジョブを受けたら、同じ種別・同じ Chunk の前のジョブと入れ替える", () => {
+    // Arrange: 撮り直しの完了は、サーバーで merge の行だけを消して作り直す（全件のイベントは流れない）
+    const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [merge("g1", "failed", 7), job("t1", "completed", 6), job("t2", "completed", 6)] });
+    // Act
+    s = reduce(s, { type: "event", event: { type: "job", job: merge("g2", "pending", 9) } });
+    // Assert: 前の merge（失敗）は残らない。別の Chunk のジョブには触らない
+    expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
+    expect(failedJobs(s)).toEqual([]);
+    // 遅れて届いた前の行（live・一覧の取得）で、作り直したジョブを戻さない
+    s = reduce(s, { type: "event", event: { type: "job", job: merge("g1", "failed", 7) } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [merge("g1", "failed", 7)] });
+    expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
+  });
+
+  it("作り直されたジョブは、更新時刻が前のジョブより古くても入れ替える", () => {
+    // Arrange: 前の merge の更新の後で、サーバーの時計が戻った
+    const merge = (id: string, status: JobSummary["status"], updatedAt: number): JobSummary => ({ ...job(id, status, updatedAt), jobType: "merge_transcript", chunkId: null });
+    const before = reduce(INITIAL_UI_STATE, { type: "event", event: { type: "job", job: merge("g1", "failed", 100) } });
+    // Act: 作り直した merge が、イベントか一覧の取得で届く
+    const live = reduce(before, { type: "event", event: { type: "job", job: merge("g2", "pending", 40) } });
+    const listed = reduce(before, { type: "jobs_loaded", meetingId: "m", jobsGeneration: before.jobsGeneration, jobs: [merge("g2", "pending", 40)] });
+    // Assert: 前の merge（失敗）は残らない
+    for (const s of [live, listed]) expect([...s.jobs.values()].map((j) => [j.jobId, j.status])).toEqual([["g2", "pending"]]);
+    // 遅れて届いた前の行は、更新時刻が新しくても、作り直したジョブを戻さない
+    let s = reduce(live, { type: "event", event: { type: "job", job: merge("g1", "failed", 100) } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "m", jobsGeneration: s.jobsGeneration, jobs: [merge("g1", "failed", 100)] });
+    expect([...s.jobs.keys()]).toEqual(["g2"]);
+  });
+
+  it("1 つの一覧に同じ種別・同じ Chunk の行が続けて来ても、新しい方だけを残す", () => {
+    // Arrange: 作り直す前後の merge が、順不同で混ざった一覧
+    const merge = (id: string, updatedAt: number): JobSummary => ({ ...job(id, "completed", updatedAt), jobType: "merge_transcript", chunkId: null });
+    // Act
+    const s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [merge("g1", 7), job("t1", "completed", 6), merge("g3", 9), merge("g2", 8)] });
+    // Assert: 入れ替えた行は末尾に入る
+    expect([...s.jobs.keys()]).toEqual(["t1", "g3"]);
+  });
+
+  it("一覧の取り込みは、1 行ごとに今のジョブ全部を見直さない", () => {
+    // Arrange: 種別を読んだ回数を数える、Chunk 500 個分のジョブ
+    let reads = 0;
+    const counted = (id: string, updatedAt: number): JobSummary =>
+      Object.defineProperty(job(id, "completed", updatedAt), "jobType", { get: () => { reads += 1; return "transcribe_chunk"; } });
+    const rows = (updatedAt: number): JobSummary[] => Array.from({ length: 500 }, (_, i) => counted(`j${i}`, updatedAt));
+    const first = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: rows(1) });
+    reads = 0;
+    // Act: 同じ会議の一覧を取り直す
+    const again = reduce(first, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: rows(2) });
+    // Assert: 読む回数は件数に比例する（総当たりなら 500 × 500 以上）
+    expect(again.jobs.size).toBe(500);
+    expect(reads).toBeLessThan(500 * 20);
   });
 
   it("新しい版の通知は stale に記録し、取得で解消する", () => {
@@ -8509,7 +9501,7 @@ describe("UI reducer", () => {
     const trOf = (id: string, v: number): TranscriptResponse => ({ meetingId: id, transcriptVersion: v, segments: [], gaps: [] });
     let s = reduce(INITIAL_UI_STATE, { type: "meeting_loaded", meeting: meetingOf("a") });
     s = reduce(s, { type: "transcript_loaded", transcript: trOf("a", 3) });
-    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobs: [job("j1", "completed")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "completed")] });
     s = reduce(s, { type: "event", event: { type: "summary_version", version: 2 } });
     s = reduce(s, { type: "toggle_rejected" });
     // 同じ会議の読み直しは会議ごとの状態を保つ
@@ -8528,10 +9520,21 @@ describe("UI reducer", () => {
     s = reduce(s, { type: "transcript_loaded", transcript: trOf("a", 4) });
     expect(s.transcript).toEqual(trOf("b", 1));
     // jobs も同じ。切り替え前に出した A の一覧取得の後着は混ぜず、B の一覧は採る
-    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobs: [job("j1", "completed")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: s.jobsGeneration, jobs: [job("j1", "completed")] });
     expect(s.jobs.size).toBe(0);
-    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobs: [job("j2", "pending")] });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobsGeneration: s.jobsGeneration, jobs: [job("j2", "pending")] });
     expect([...s.jobs.keys()]).toEqual(["j2"]);
+    // 全件を受けた回数は会議を切り替えても引き継ぐ。0 に戻すと、前に A を開いていたときの要求が、開き直した A の要求と重なる
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("a") });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [job("j3", "completed")] } });
+    const requested = s.jobsGeneration;
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("b") });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "b", jobsGeneration: requested, jobs: [job("j2", "pending")] });
+    expect([...s.jobs.keys()]).toEqual(["j2"]);                // 会議の詳細と並行して（切り替わる前に）要求した B の一覧は採る
+    s = reduce(s, { type: "meeting_loaded", meeting: meetingOf("a") });
+    s = reduce(s, { type: "event", event: { type: "jobs", jobs: [job("j4", "pending")] } });
+    s = reduce(s, { type: "jobs_loaded", meetingId: "a", jobsGeneration: requested, jobs: [job("j3", "completed")] });
+    expect([...s.jobs.keys()]).toEqual(["j4"]);
   });
 
   it("未取得のまま古い版の通知が後から届いても、stale の印を戻さない", () => {
@@ -8615,7 +9618,7 @@ describe("UI reducer", () => {
   });
 
   it("失敗ジョブとバナー", () => {
-    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "failed"), job("j2", "completed")] });
+    let s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [job("j1", "failed"), job("j2", "completed")] });
     expect(failedJobs(s).map((j) => j.jobId)).toEqual(["j1"]);
     expect(backendBanner(s)).toBeNull();
     s = reduce(s, { type: "backend", backend: { status: "UNREACHABLE", lastCheckedAt: 0, lastHealthyAt: null, latencyMs: null, consecutiveFailures: 3, capabilities: null, unauthorized: false } });
@@ -8651,7 +9654,7 @@ describe("UI reducer", () => {
 | 2 AI failure ≠ Transcript loss | §11 `summary_loaded` は `transcript` を触らない。`staleSummaryVersion` は通知のみ |
 | 3 STT failure ≠ Recording loss | §11 `TranscriptResponse.gaps` を失敗区間として表示するだけ。IndexedDB の Chunk は Phase 1 §26 の保持期間まで残る |
 | 4 Queue failure ≠ Job metadata loss | §8 接続・再接続時の補完は `GET /meetings/{id}`（status と各版）と `GET /jobs`（SQLite）から復元。ブラウザは進捗を SSE だけに依存しない |
-| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない |
+| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が古い job 行を捨て（`putJobs`。同じジョブは `updatedAt`、作り直したジョブは `creationSeq` で比べる）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない。置き換えより前に要求した一覧の応答は `jobsGeneration` の比較で捨て、消えたジョブを戻さない |
 | 6 AI regeneration ≠ Manual note overwrite | §10 `NotesStore` は AI 出力を書かない。`409` は `conflict` にして自動上書きしない |
 | 7 VAD false negative ≠ Original audio loss | §9 `transcribeSilentChunk` で無音判定 Chunk を手動 STT できる。Chunk は削除されない |
 | 8 Browser tab hidden ≠ timer-based recording failure | §4 は Phase 1 と同じくフレーム基準。§6 `sampleDrift` はタイマーではなく Chunk 生成イベントで呼ぶ。§10 の debounce タイマーは保存の遅延にしか影響しない |
@@ -8703,7 +9706,7 @@ describe("UI reducer", () => {
 | W10 | System Audio の取得ボタンと、取得できなかったとき（拒否・音声トラックなし）の Mic のみへの切り替え表示 | `main.ts`・`index.html` | §5、基本設計 §16.1 | `DegradedReason` の 2 値（§2）ごとの文言 |
 | W11 | 確定待ちの内訳（`main.ts` の `listByMeeting(id, "mic")` → `pendingCountsText`）に System の Chunk も含める | `main.ts`・`recording-view.ts` | Phase 1 §31.4 | System の未送信が残る会議で件数に出る。欠番・末尾の判定は source ごと |
 | W12 | 要約欄の描画で `citationNotice(state)`（§11。中で `unresolvedCitations` を呼ぶ）を使う。`pending` が true（表示中の transcript が要約より古い・まだ無い）の間は、どの項目にも根拠リンクを出さない（照合できず、飛び先が要約の版の行か分からない）。transcript を取り直して `pending` が false になってから、下の規則でリンクを出す。`banner` が null でなければ要約欄の先頭に出す。項目ごとに `kind`・`index` で `items` を引き、該当する項目は根拠リンク（transcript へ飛ぶ）の代わりに `text` を出す（決定事項・アクションは保存した `quote`、話題は「根拠の行は作り直されました」）。該当しない項目は従来どおりリンクを出す | `main.ts` | 基本設計 §12.7、§11 | 文言は `ui-state.test.ts`（§12.6）で確かめる。描画は、transcript が要約と同じ版か進んだ版で引用先が消えた状態を `reduce` で作り、`main.ts` の要約欄の描画関数の出力に案内・`quote`・話題の文言が出て、該当項目に根拠リンクが無いことを `app.test.ts` で確かめる。transcript が要約より古い状態（`pending`）では、どの項目にも根拠リンクが無いことも確かめる |
-| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（`load()` が採用した下書きは移さないが、採用した下書きかは識別に加えて内容と要約の版でも確かめる。旧ビルドの下書きは識別が revision と時刻だけで、別の旧ビルドのタブが同じ識別で別の内容を書きうる。同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる。戻せないまま作り直しても `dispose()` の戻り値で引き継ぎ、`load(carry)` の書き込みも先に戻す）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない。ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（NETWORK・TIMEOUT・5xx）後は、サーバーにノートがあるかもしれないので、後の保存が成功するか `load()` がノートのある revision（> 0）を読むまで、空にした編集も含める（後の保存が 4xx で断られても下ろさない。4xx は前の作成の PUT が届いたかを教えない。`load()` が revision 0 を読んでも下ろさない。届いたか分からない作成の PUT はその読み込みの後に確定しうる。読んだ下書きが revision 0 のまま差分 UI になる `load()` も、ノートのある revision を読んでも下ろさない。その下書きを空にした編集は、届いた作成の PUT が作ったノートを消す未送信の編集）。この PUT は送る前に今の内容の下書きを `Draft.creatingNotes` 付きで書き、書けなければ送らずに `offline` にする（次の編集か `resume()` で、また印を書いてから送る。印の書き込みを待つ間に後の編集が入っていれば（失敗を知らせる `onError` の中の編集など）、`offline` にせず保存を予約し直し、その保存も印を書けてから送る。予約し直すのは印の書き込みが続けて 3 回失敗するまで（`MARK_WRITE_ATTEMPTS`。`onError` が失敗のたびに編集しても止まる）で、尽きたら印を書きにいかずに `offline` で止め、`onError` の外の編集か `resume()` でまた試す。今の内容と要約の版をそのまま返したエディタのエコー（`saving` を知らせた `onChange` の中など）は編集として数え直さない）。作り直し（`dispose()` → `load(carry)`）や読み込み直しをまたいでも、その間に書いた未送信の下書き・`carry` の `Draft.creatingNotes` から戻す（`carry` は書き始める前に戻す。下書きのキーが別タブの印の無い下書きでも、このタブの退避先の項目 `{tabId}`（印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目と、別タブが移した前のインスタンスの下書き。どちらも印を保つ）に印があれば戻す。ページを読み込み直して `tabId` が変わると前のページの項目は別タブの項目と見分けられないので、下書きを開いたとき・読み込み中に編集が入ったとき（サーバーを読む間を含む）は、退避先のどの項目の印からも戻す（下書きのキーが空と読め、読み込み中の編集も無ければ、自分のタブの項目からだけ戻す。空にする対象が無いので、最初の取り込みは確かめない）。退避先を 1 回読み直しても読めなければ、どの項目にも印があったかもしれないので戻す。読み込み中の書き込み（読み込み中の編集・`carry`）が下書きのキー・このタブの退避先の項目から移した印付きの下書き（下書きのキーを読んだ後に別タブが書いた下書きを含む）からも、読んだかどうかを問わず戻す（`showHeld`。書き込みが終わるのが読み込みの後でも戻す。読み込みの後に始めた書き込みが移した分からは戻さない）。下書きのキーを 1 回読み直しても読めなければ、読めなかった下書きに印があったかもしれないので、退避先の中身を問わずに戻す。どちらも読み込みに失敗してから読み直しの結果が分かるまで（失敗を知らせる `onError` の中を含む）に書く下書きには印を付ける。印を付けて書いたら、読み直しで印の無い値だけを読んでも、このインスタンスも空にした編集を未送信とみなし続ける（下書きに残る印と同じ扱い。読み込み直すかで結果を変えない）。読み直しても読めなければ戻すが、それは `onError` の後になるので、その中の編集の下書きに印が無いと、読み込み直したときに戻せない）。別タブの印の付いた退避分を取り込んだときも引き継ぐ）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く。作り直しをまたいでも同じ）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。採用した旧ビルドの下書きと識別が同じでも内容が違う旧ビルドの下書きは退避先へ移す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない（空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した後なら、後の保存が成功するか `load()` がノートのある revision を読むまで、空にした編集は断る。後の保存が 4xx で断られても、`load()` が revision 0 を読んだ後でも断る。作り直した後もサーバーに届かない間は断り（下書きのキーに印が無くても、このタブの退避先の項目に印があれば断る）、`carry` の書き込みが同期的に失敗した `onError` の中の編集の下書きにも印が付く。印の付いた退避分を取り込んで空にしたときも断る。印の書き込みが失敗したら PUT を送らず、書けてから送る。その失敗の `onError` の中の編集は `resume()` を待たずに印を書けてから送る。`onError` が失敗のたびに編集しても保存の予約し直しは回数で止まり、`onError` の外の編集・`resume()` でまた印を書いてから送る。`saving` を知らせた `onChange` の中でエディタが今の内容を返しても、予約し直しは回数で止まる。退避先の読み込みが一度だけ失敗しても読み直して印を戻し、読み直しても読めなければ空にした編集を未送信とみなして印を付ける。下書きのキー・退避先の読み込みの失敗を知らせる `onError` の中で空にした編集の下書きにも印が付き、読み込み直しても未送信とみなす。退避先の読み直しで印の無い項目だけを読んでも、その編集を書いたインスタンスは断り続ける。下書きのキーが空と読めた後に別タブが書いた印付きの下書きを、退避先・サーバーを読む間の編集が移したときも断る（サーバーを読む間に始めた書き込みが読み込みの後に終わっても断る。読み込みの後に始めた編集が移したときは断らない））。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
+| W13 | ノート欄に `NotesState.heldDrafts`（別タブが退避した未送信の下書き。閉じた・落ちたタブの分を含む。このタブの書き込みが別タブの下書きを上書きして退避先へ移した分も、書けた時点で `NotesStore` が足すので、読み込み直さずに一覧に出る。`load()` が下書きのキーを読めなかった（1 回読み直しても失敗した）ときは、サーバーの内容で開き、最初の書き込みが上書きする未送信の下書きを自分のタブのものも `{tabId}:unread` の項目へ移して一覧に出す。この扱いは最初の読み込みの失敗を `onError` に知らせる前から始め（`onError` の中の編集の書き込みも移す）、読み直しが成功しても下書きのキーへ書けるまで続ける。`load()` が読んだ自分のタブの下書き（前のインスタンスが書いたもの）を、読み込み中に編集が入って採用しなかったときも、その下書きを上書きする最初の書き込みが同じ `{tabId}:unread` の項目へ移す（作り直したインスタンスは空で始まり、採用するまでその内容を持たない）。別タブが上書きして自分のタブの項目（`{tabId}`）へ移した、同じ `tabId` の前のインスタンスの下書きも、作り直したインスタンスの書き込みはその項目を置き換える・消す前に `{tabId}:unread` の項目へ移して一覧に出す（`DraftGuard.relocateOwn`。`load()` は自分のタブの項目を一覧に出さないので、消すとどこにも残らない。このインスタンスが書いた・引き継いだ・採用した下書きは内容を持っているので移さずに消す）。writer の無い旧ビルドの下書きはどのタブのものか分からないので、時刻で比べずに下書きごとに別の項目（`legacy`・`legacy:1`…）へ移す（`load()` が採用した下書きは移さないが、採用した下書きかは識別に加えて内容と要約の版でも確かめる。旧ビルドの下書きは識別が revision と時刻だけで、別の旧ビルドのタブが同じ識別で別の内容を書きうる。同じ項目に重ねるのは、書き込みの識別・内容・要約の版 `lastAppliedSummaryVersion` がすべて同じ下書きだけ。版が違えば別の項目に残し、取り込みで引き継ぐ版を失わない）。同じタブの下書きの前後は `writeId` の通し番号で決め（`savedAt` は時計の巻き戻しで逆転しうるので使わない）、後の書き込みでも内容か要約の版が前の退避分と違えば上書きせずに別の項目（`{tabId}:1`…）へ移して両方を残し（同じ `tabId` で作り直したインスタンスは採用するまで前の内容を持たないので、後の書き込みが前の内容を含むとは限らない）、`writeId` が無いなど前後が分からなければ、どちらも捨てずに別の項目（`{tabId}:1`…）へ移す）を一覧で出す。項目ごとに書いたタブ・時刻・内容を見せ、利用者が選んだ内容をエディタへ取り込む（`NotesStore.importHeldDraft`。`setDraft` と同じ経路で取り込み、取り込んだ編集そのものの下書きを書けてから、その項目を退避先から消す。後の編集の書き込みの成功では消さない。書き込みを待つ間に後の編集が内容を置き換えたとき（今の内容が取り込んだ内容と違うとき。キーの順序だけの違いはエディタのエコーとして同じとみなす。それ以外の違いは残す側に倒す）も消さない。`consumeHeld` のトランザクションを待つ間の編集も、消す判定の中で確かめ直して同じく扱う。判定の後・トランザクションの完了までに入った編集は判定では止められないので、完了の後に確かめ直し、消した項目を退避先へ戻す（`DraftStore.restoreHeld`。別タブがその間に同じ項目を書き直していれば上書きせず、空いている項目へ戻し、一覧の項目もそこへ移す）。その編集の下書きの書き込みは、消す判定から戻すまでが決着するまで書き始めない（書くと、戻す前にこのタブの下書き＝取り込んだ内容を上書きする）。戻せなければ取り込んだ内容はこのタブの下書きに残り、次の書き込みが上書きする前に戻し直す（戻せなければその書き込みは失敗として書かず、`onError` に知らせる。戻せないまま作り直しても `dispose()` の戻り値で引き継ぎ、`load(carry)` の書き込みも先に戻す）。要約の版 `lastAppliedSummaryVersion` は取り込んだ下書きのものを引き継ぐ）。取り込みはエディタの内容とこのタブの下書きを置き換えるので、今の内容に未送信の編集（`hasUnsentEdits()`。サーバーにあるノートを空にした編集も含む。サーバーにノートが無く内容も空なら失うものが無いので含めない。ただし空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した（NETWORK・TIMEOUT・5xx）後は、サーバーにノートがあるかもしれないので、後の保存が成功するか `load()` がノートのある revision（> 0）を読むまで、空にした編集も含める（後の保存が 4xx で断られても下ろさない。4xx は前の作成の PUT が届いたかを教えない。`load()` が revision 0 を読んでも下ろさない。届いたか分からない作成の PUT はその読み込みの後に確定しうる。読んだ下書きが revision 0 のまま差分 UI になる `load()` も、ノートのある revision を読んでも下ろさない。その下書きを空にした編集は、届いた作成の PUT が作ったノートを消す未送信の編集）。この PUT は送る前に今の内容の下書きを `Draft.creatingNotes` 付きで書き、書けなければ送らずに `offline` にする（次の編集か `resume()`、または下書きの書き直し（1・5・30 秒後。`onError` は呼ばない）の成功で、また印を書いてから送る。書き直しの成功で再開するのは印の書き込みの失敗で止めたときだけで、PUT が届かなかった `offline` はサーバーの復帰の `resume()` を待つ。印の書き込みを待つ間に後の編集が入っていれば（失敗を知らせる `onError` の中の編集など）、`offline` にせず保存を予約し直し、その保存も印を書けてから送る。予約し直すのは印の書き込みが続けて 3 回失敗するまで（`MARK_WRITE_ATTEMPTS`。`onError` が失敗のたびに編集しても止まる）で、尽きたら印を書きにいかずに `offline` で止め、`onError` の外の編集・`resume()`・下書きの書き直しの成功でまた試す。今の内容と要約の版をそのまま返したエディタのエコー（`saving` を知らせた `onChange` の中など）は編集として数え直さない（内容は `this.state.json` ではなく、エディタに渡した時点で控えた値と比べる。渡された内容のオブジェクトをエディタがその場で書き換えて返した編集はエコーとみなさない）。尽きた後のエコー（`offline` を知らせた `onChange` の中など）は何もしない（`dirty` にせず、知らせず、保存も予約しない。今と同じ内容と要約の版の退避分を取り込んでも同じで、書かずに `"kept"` を返して項目を残す）。数えるのは、数え直した編集・`resume()` の後に始めた印の書き込みの失敗だけで、その前に始めて待っていた書き込みの失敗は後の編集の回数を使わない（`markWriteGeneration`））。作り直し（`dispose()` → `load(carry)`）や読み込み直しをまたいでも、その間に書いた未送信の下書き・`carry` の `Draft.creatingNotes` から戻す（`carry` は書き始める前に戻す。下書きのキーが別タブの印の無い下書きでも、このタブの退避先の項目 `{tabId}`（印付きの書き込みが別タブの新しい下書きに阻まれて書いた項目と、別タブが移した前のインスタンスの下書き。どちらも印を保つ）に印があれば戻す。ページを読み込み直して `tabId` が変わると前のページの項目は別タブの項目と見分けられないので、下書きを開いたとき・読み込み中に編集が入ったとき（サーバーを読む間を含む）は、退避先のどの項目の印からも戻す（下書きのキーが空と読め、読み込み中の編集も無ければ、自分のタブの項目からだけ戻す。空にする対象が無いので、最初の取り込みは確かめない）。退避先を 1 回読み直しても読めなければ、どの項目にも印があったかもしれないので戻す。読み込み中の書き込み（読み込み中の編集・`carry`）が下書きのキー・このタブの退避先の項目から移した印付きの下書き（下書きのキーを読んだ後に別タブが書いた下書きを含む）からも、読んだかどうかを問わず戻す（`showHeld`。書き込みが終わるのが読み込みの後でも戻す。読み込みの後に始めた書き込みが移した分からは戻さない）。下書きのキーを 1 回読み直しても読めなければ、読めなかった下書きに印があったかもしれないので、退避先の中身を問わずに戻す。どちらも読み込みに失敗してから読み直しの結果が分かるまで（失敗を知らせる `onError` の中を含む）に書く下書きには印を付ける。印を付けて書いたら、読み直しで印の無い値だけを読んでも、このインスタンスも空にした編集を未送信とみなし続ける（下書きに残る印と同じ扱い。読み込み直すかで結果を変えない）。読み直しても読めなければ戻すが、それは `onError` の後になるので、その中の編集の下書きに印が無いと、読み込み直したときに戻せない）。別タブの印の付いた退避分を取り込んだときも引き継ぐ）があれば、`importHeldDraft` は何も変えずに `"unsent"` を返す。UI は置き換えてよいかを利用者に確かめ、了承されたら `{ replaceUnsent: true }` で呼び直す（確かめずに付けない）。消すのは `DraftStore.consumeHeld` の 1 つのトランザクションで、項目が選んだ時点と同じ書き込み（`writeId` まで比べる。`writeId` の無い旧ビルドの項目は識別が重なりうるので、内容と要約の版も比べる）のときだけ。選んだ後に書き直された項目は残し、他の項目には触らない。`setDraft` だけで取り込むと項目が消えず、取り込み済みの内容が以後の一覧に出続ける。自動では採用しない | `main.ts` | §10 `guardFor`・`DraftGuard`・`importHeldDraft`・`consumeHeld`・`restoreHeld` | `notes-store.test.ts`（退避した carry が別のタブの `load()` で `heldDrafts` に出る。このタブの書き込みが退避した分は読み込み直さずに出て、`load(carry)` の書き込みが読み込み中に退避しても carry を採用する。取り込むと選んだ項目だけ消え、書き直された項目は残る。取り込みの書き込みが失敗すれば後の書き込みが成功しても残る。後の編集が内容を置き換えれば残り（`consumeHeld` を待つ間の編集も同じ。消す判定の後・完了までの編集なら項目を戻し、別タブが同じ項目を書き直していれば空いている項目へ戻す。戻せなければ後の編集の書き込みは取り込んだ下書きを上書きせず、戻せてから書く。作り直しをまたいでも同じ）、キーの順序だけ違うエコーなら消える。同じタブの退避分の前後は `writeId` で決まり、`savedAt` が逆転しても後の書き込みを捨てない。後の書き込みでも内容が違えば前の退避分を上書きせずに両方を残す。旧ビルドの項目が選んだ後に同じ識別の別の内容へ置き換わっていれば消さない。`writeId` が無ければ両方を残す。旧ビルドの下書きは内容と識別が同じでも要約の版が違えば別の項目に残す。採用した旧ビルドの下書きと識別が同じでも内容が違う旧ビルドの下書きは退避先へ移す。取り込んだ下書きの要約の版を引き継ぐ。未送信の編集があれば `replaceUnsent` なしでは断る。ノートを空にした編集も断り、サーバーにも内容にも何も無ければ断らない（空でない内容で最初のノートを作る PUT が送信中か、届いたか分からないまま失敗した後なら、後の保存が成功するか `load()` がノートのある revision を読むまで、空にした編集は断る。後の保存が 4xx で断られても、`load()` が revision 0 を読んだ後でも断る。作り直した後もサーバーに届かない間は断り（下書きのキーに印が無くても、このタブの退避先の項目に印があれば断る）、`carry` の書き込みが同期的に失敗した `onError` の中の編集の下書きにも印が付く。印の付いた退避分を取り込んで空にしたときも断る。印の書き込みが失敗したら PUT を送らず、書けてから送る。編集も `resume()` も無くても、下書きの書き直しが成功すれば印を書いてから 1 回だけ送る（回数が尽きた後も、尽きた後の保存の予約より先に書き直せたときも同じ。`onError` は最初の失敗の 1 回だけ）。PUT が届かなかった `offline` は、書き直しが成功しても送り直さない。その失敗の `onError` の中の編集は `resume()` を待たずに印を書けてから送る。`onError` が失敗のたびに編集しても保存の予約し直しは回数で止まり、`onError` の外の編集・`resume()` でまた印を書いてから送る。`saving` を知らせた `onChange` の中でエディタが今の内容を返しても、予約し直しは回数で止まる。尽きて `offline` を知らせた `onChange` の中でエディタが今の内容を返しても `dirty` にならず予約もされず、内容の違う編集・`resume()` でまた試す（尽きた後に、エディタが渡された内容をその場で書き換えて返した編集もエコーとみなさずに送る）。印の書き込みを待つ間に入った内容の違う編集は、前の書き込みの失敗を数えない（エコーか `onError` の中の編集が予約し直す保存は、どちらか一方だけでも自分の分として 3 回試す。予約し直す編集が無ければ、最初の失敗と同じく自分の印の書き込みを 1 回試して `offline` で止まり、下書きの書き直しも失敗し続ければ `resume()` で送る）。退避先の読み込みが一度だけ失敗しても読み直して印を戻し、読み直しても読めなければ空にした編集を未送信とみなして印を付ける。下書きのキー・退避先の読み込みの失敗を知らせる `onError` の中で空にした編集の下書きにも印が付き、読み込み直しても未送信とみなす。退避先の読み直しで印の無い項目だけを読んでも、その編集を書いたインスタンスは断り続ける。下書きのキーが空と読めた後に別タブが書いた印付きの下書きを、退避先・サーバーを読む間の編集が移したときも断る（サーバーを読む間に始めた書き込みが読み込みの後に終わっても断る。読み込みの後に始めた編集が移したときは断らない））。`load()` が読んだ自分のタブの下書きは、採用前に入った編集が上書きしても `{tabId}:unread` へ移り、採用した下書きとこのインスタンスの書き込みは移さない。別タブが自分のタブの項目へ移した前のインスタンスの下書きは、作り直したインスタンスの読み込み中の編集とその後の書き込みで消えずに `{tabId}:unread` へ移り、このインスタンスが書いた下書きなら消える）。描画は空のとき何も出さず、1 件以上で一覧が出ることを `app.test.ts` で確かめる。`"unsent"` が返ったら確認を出し、了承したときだけ `{ replaceUnsent: true }` で呼び直し、断れば内容が変わらないことも `app.test.ts` で確かめる |
 
 Phase 1 のソースで source を `"mic"` に固定している箇所は、`recording-controller.ts` のメタデータ（§4 で引数化）、`finalizer.ts`（§7）、`recovery.ts`（W6。変更不要）、`main.ts`（W11）の 4 つである。実装の最後に `grep -rn '"mic"' src` で、これ以外に増えていないことを確かめる。
 
