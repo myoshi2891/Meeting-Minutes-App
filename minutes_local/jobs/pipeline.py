@@ -128,7 +128,8 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     会議のモデルは、最後の試行自身か並行したジョブの OOM で落ちる（Runner._downgrade_stt）。回数だけで failed にすると、会議が選んだモデルを
     一度も試さないまま、その Chunk が merge を止める（基本設計 §7.3）。戻すたびに使うモデルは必ず小さくなるので、モデルの段数を超えては続かない。
     試行回数は戻さない。attempts は旧ワーカーを見分ける番号でもあり（repo.lease_is_current）、戻すと次の試行の番号が、lease を失った試行と重なる。
-    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、lease 切れと、推論の前の失敗（音声の読み取りの打ち切りなど））
+    使ったモデルが分からなければ戻さない（行に model_name の無い手動 STT のジョブの、推論の前の失敗（音声の読み取りの打ち切りなど）と、
+    モデルを控える前（repo.record_attempt_stt_model）の lease 切れ）
     """
     if job.job_type != "transcribe_chunk" or ran_with is None:
         return None

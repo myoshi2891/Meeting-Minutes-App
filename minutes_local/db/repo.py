@@ -195,7 +195,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
     row = conn.execute(
         f"""UPDATE processing_jobs
             SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
-                input_transcript_version = NULL
+                input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT id FROM processing_jobs
               WHERE status IN ('pending','retrying') AND next_run_at <= ? AND job_type IN ({placeholders})
@@ -347,6 +347,26 @@ def record_input_transcript_version(conn: sqlite3.Connection, job_id: str, owner
         (version, job_id, owner, attempts),
     )
     return cur.rowcount == 1
+
+
+def record_attempt_stt_model(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int, model_name: str) -> bool:
+    """model_name の無い STT のジョブ（手動 STT）の試行が使うモデルを控える（lease の現行の所有者だけ）。
+
+    ワーカーごと落ちた試行は失敗を報告しないので、Sweeper は控えたモデルでしか、会議のモデルの方が小さいかを決められない
+    （pipeline.retry_on_smaller_model）。model_name には書かない。書くと次の試行の指定になり、試行の間に利用者が設定のモデルを変えても、
+    前のモデルのまま走る。lease_job が消すので、控える前に落ちた試行を前の試行のモデルで比べない
+    """
+    cur = conn.execute(
+        "UPDATE processing_jobs SET attempt_stt_model = ? WHERE id = ? AND lease_owner = ? AND attempts = ?",
+        (model_name, job_id, owner, attempts),
+    )
+    return cur.rowcount == 1
+
+
+def attempt_stt_model(conn: sqlite3.Connection, job_id: str) -> str | None:
+    """最後の試行が控えたモデル（record_attempt_stt_model）。控えていなければ None。"""
+    row = conn.execute("SELECT attempt_stt_model AS name FROM processing_jobs WHERE id = ?", (job_id,)).fetchone()
+    return None if row is None else row["name"]
 
 
 def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int) -> bool:

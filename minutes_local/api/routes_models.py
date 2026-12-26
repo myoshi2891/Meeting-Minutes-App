@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -11,6 +12,8 @@ from pydantic import BaseModel
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage.models_dir import WHISPER_MODELS, download_file, prepare_whisper_download, publish_whisper_model, whisper_files
 from .common import error_body, get_ctx
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1")
 
@@ -59,7 +62,10 @@ async def download(req: DownloadRequest, request: Request) -> Any:
         except Exception as e:  # noqa: BLE001 - 失敗（許可外のホストを含む）は状態として残し、GET /v1/models で見せる
             ctx.downloads.finish(req.name, str(e) or type(e).__name__)
             return
-        refresh_stt(ctx)        # 取得したモデルを選定に入れる。MODEL_MISSING で待っているジョブは次の再試行で進む
+        try:
+            refresh_stt(ctx)        # 取得したモデルを選定に入れる。MODEL_MISSING で待っているジョブは次の再試行で進む
+        except Exception:  # noqa: BLE001 - モデルは置けているので取得は成功。結果を記録しないと、いつまでも取得中に見える
+            log.exception("model %s was installed but reselecting the STT model failed", req.name)     # GET /v1/models がもう一度選び直す
         ctx.downloads.finish(req.name, None)
 
     ctx.downloads.start(req.name, run())

@@ -84,12 +84,13 @@ async def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
 def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:
     """lease が切れ、試行回数も使い切ったジョブを failed にする。戻り値は（failed にしたもの, 落とした後のモデルの再試行に戻したもの）。
 
-    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）
+    戻すのは、最後の試行の間に会議のモデルが落とされた STT だけ（Runner._settle_failed と同じ規則。pipeline.retry_on_smaller_model）。
+    行に model_name の無いジョブ（手動 STT）は、試行が控えたモデル（repo.record_attempt_stt_model）で比べる
     """
     failed: list[Job] = []
     resumed: list[Job] = []
     for job in repo.fail_exhausted_expired(conn, now):
-        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name, now)
+        waiting = pipeline.retry_on_smaller_model(conn, job, job.model_name or repo.attempt_stt_model(conn, job.id), now)
         if waiting is None:
             failed.append(job)
         else:

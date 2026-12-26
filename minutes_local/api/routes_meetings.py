@@ -112,7 +112,10 @@ async def transcript(meeting_id: str, request: Request, version: int | None = No
         m = repo.get_meeting(conn, meeting_id)
         if m is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        v = version if version is not None else m.transcript_version
+        v = m.transcript_version
+        if version is not None and version != v:
+            # 読めるのは今の版だけ（run_merge は残す行の版を新しい版に付け替える）。空の一覧を 200 で返すと、発話の無い会議と区別できない
+            return JSONResponse(error_body("NOT_FOUND", "transcript version not available"), status_code=404)
         segs = repo.list_segments(conn, meeting_id, merged_version=v)
         chunks = {c.id: c for c in repo.list_chunks(conn, meeting_id)}
         _, gaps = render_lines(conn, meeting_id, v)

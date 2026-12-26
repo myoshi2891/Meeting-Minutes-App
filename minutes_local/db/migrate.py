@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
   duration_ms   INTEGER,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
-  input_transcript_version INTEGER  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  input_transcript_version INTEGER,  -- 要約の試行が合成に使う transcript の版。handle_summary が控え、lease で消す（sweeper が比べる）
+  attempt_stt_model TEXT  -- model_name の無い STT（手動 STT）の試行が使うモデル。handle_transcribe が控え、lease で消す（sweeper が比べる）
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_transcribe_job
   ON processing_jobs(meeting_id, chunk_id) WHERE job_type = 'transcribe_chunk';
