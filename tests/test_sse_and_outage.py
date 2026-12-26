@@ -47,7 +47,7 @@ async def test_event_broker_subscribe_delivers_and_stops_after_overflow() -> Non
     task = asyncio.create_task(gen.__anext__())
     await asyncio.sleep(0)
     broker.publish("m", {"type": "job", "n": 1})
-    assert (await task)["n"] == 1
+    assert (await asyncio.wait_for(task, 1))["n"] == 1
     for n in (2, 3, 4):
         broker.publish("m", {"type": "job", "n": n})
     assert [ev["n"] for ev in await asyncio.wait_for(_rest(gen), 1)] == [3]   # あふれたら終わる（待ち続けない）
@@ -103,13 +103,13 @@ async def test_sse_stream_survives_keepalive(ctx: AppContext, monkeypatch) -> No
     assert await asyncio.wait_for(body.__anext__(), 1) == b": keepalive\n\n"      # 2 回目の周回でも落ちない
     assert ctx.events.subscriber_count("m-1") == 1                                 # 購読は外れていない
     ctx.events.publish("m-1", {"type": "meeting_status", "status": "transcribing"})
-    chunk = await asyncio.wait_for(body.__anext__(), 1)
-    while chunk == b": keepalive\n\n":
+    async with asyncio.timeout(5):                                                 # 1 回ごとの上限だけだと、keepalive が続く限り終わらない
         chunk = await asyncio.wait_for(body.__anext__(), 1)
+        while chunk == b": keepalive\n\n":
+            chunk = await asyncio.wait_for(body.__anext__(), 1)
     assert chunk.startswith(b"event: meeting_status\n")
     disconnected = True
-    async for _ in body:                                                           # 切断を見て抜け、購読を外す
-        pass
+    await asyncio.wait_for(_rest(body), 5)                                         # 切断を見て抜け、購読を外す
     assert ctx.events.subscriber_count("m-1") == 0
 
 

@@ -242,7 +242,9 @@ async def test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_exclu
     """やり直しの STT に失敗して除外した Chunk は、前の行を残して merge し、gap にしない（§18 render_lines）。"""
     # Arrange
     before = await _merged_two_chunk_meeting(client, runner)
-    old_by_seq = {s["chunkSequenceNo"]: s["text"] for s in before["segments"]}
+    old_by_seq: dict[int, list[str]] = {}
+    for s in before["segments"]:
+        old_by_seq.setdefault(s["chunkSequenceNo"], []).append(s["text"])
     stt_provider.fail_first = InvalidAudioError("corrupt")     # 再試行しない失敗。最初に走る 1 Chunk だけ
     # Act
     assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
@@ -259,7 +261,7 @@ async def test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_exclu
         by_seq.setdefault(s["chunkSequenceNo"], []).append(s["text"])
     kept_seq = failed[0].sequence_no
     assert after["transcriptVersion"] == 2 and after["gaps"] == []
-    assert old_by_seq[kept_seq] in by_seq[kept_seq] and all(not t.startswith("base-") for t in by_seq[kept_seq])
+    assert len(old_by_seq[kept_seq]) > 1 and by_seq[kept_seq] == old_by_seq[kept_seq]
     assert all(t.startswith("base-") for t in by_seq[1 - kept_seq])
 
 

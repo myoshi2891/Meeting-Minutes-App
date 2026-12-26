@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from minutes_local.db.models import Job
 from minutes_local.jobs import handlers
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
+from minutes_local.storage import deletion
 from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
@@ -264,50 +266,183 @@ async def test_exclude_failed_is_refused_while_recording_and_upload_continues(cl
 
 # ---- 会議の削除（確認項目書 DL-01） ----
 
-async def test_delete_keeps_the_meeting_until_its_recordings_are_removed(client: httpx.AsyncClient, ctx: AppContext,
-                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
-    """録音を消せなければ会議の行を残し、もう一度の削除でやり直せる。行を先に消すと、残った録音の掃除に二度と届かない（次の削除は 404）。"""
-    # Arrange: 録音の削除が途中で失敗する（開いているファイル・権限など）
+def _stored_audio(ctx: AppContext) -> list[str]:
+    """データディレクトリに残っている録音（退けた場所を含む）のファイル名。"""
+    return sorted(p.name for p in ctx.settings.recordings_dir.rglob("*.wav"))
+
+
+async def _two_chunk_meeting(client: httpx.AsyncClient) -> str:
+    """録音が 2 件ある会議を作り、世代を返す。"""
     await create_meeting(client)
     for seq in range(2):
-        await put_chunk(client, "m-1", seq, sine_pcm(1))
-    rec = recording_dir(ctx, "m-1")
-
-    def half_removed(path: Path, ignore_errors: bool = False) -> None:
-        (rec / "mic/000000.wav").unlink()
-        if not ignore_errors:
-            raise PermissionError(13, "in use", str(path))
-    # Act
-    with monkeypatch.context() as m:
-        m.setattr(shutil, "rmtree", half_removed)
-        failed = await delete_meeting(client, "m-1")
-    # Assert: 消せたと返さず、会議を残す
-    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
-    assert (await client.get("/v1/meetings/m-1")).status_code == 200 and (rec / "mic/000001.wav").exists()
-    # Act: やり直す
-    retried = await delete_meeting(client, "m-1")
-    # Assert
-    assert retried.status_code == 204 and not rec.exists()
-    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+        assert (await put_chunk(client, "m-1", seq, sine_pcm(1))).status_code == 201
+    return str((await client.get("/v1/meetings/m-1")).json()["generation"])
 
 
-async def test_delete_interrupted_after_removing_recordings_can_be_retried(client: httpx.AsyncClient, ctx: AppContext,
-                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """録音を消した後・会議の行を消す前に落ちても行が残る。次の削除は、もう無い録音を消せたものとして扱い、行を消す。"""
+def _half_removed(path: Path) -> None:
+    """途中で失敗する録音の削除（開いているファイル・権限など）。"""
+    sorted(Path(path).rglob("*.wav"))[0].unlink()
+    raise PermissionError(13, "in use", str(path))
+
+
+@pytest.mark.parametrize("failing", ["rename", "sync", "row", "commit"])
+async def test_failed_delete_keeps_every_recording_of_the_remaining_meeting(client: httpx.AsyncClient, ctx: AppContext,
+                                                                            monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
+    """削除が失敗して会議が残るなら、録音は 1 つも欠けない。ブラウザを経ずに届いた録音（IndexedDB に保存できなかった Chunk）は手元に控えが無く、
+    一部でも先に消すと、残った会議の録音を二度と直せない。もう一度の削除でやり直せる。"""
     # Arrange
-    await create_meeting(client)
-    await put_chunk(client, "m-1", 0, sine_pcm(1))
-    rec = recording_dir(ctx, "m-1")
+    generation = await _two_chunk_meeting(client)
+    rec, real_rename, real_delete = recording_dir(ctx, "m-1"), os.rename, repo.delete_meeting
 
-    def interrupted(*_args: object) -> None:
-        raise RuntimeError("interrupted")
+    def in_use(src: Any, dst: Any) -> None:
+        if Path(src) == rec:
+            raise PermissionError(13, "in use", str(src))
+        real_rename(src, dst)
+
+    def broken(*_args: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    def delete_then_break_the_commit(conn: Any, meeting_id: str) -> None:
+        real_delete(conn, meeting_id)
+        conn.execute("PRAGMA defer_foreign_keys = ON")              # 外部キーの検査を COMMIT まで遅らせる
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('x','gone','merge_transcript','pending',1,1)")
     # Act
     with monkeypatch.context() as m:
-        m.setattr(repo, "delete_meeting", interrupted)
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+        if failing == "rename":
+            m.setattr(os, "rename", in_use)
+        elif failing == "sync":
+            m.setattr(deletion, "sync_directories", broken)
+        else:
+            m.setattr(repo, "delete_meeting", broken if failing == "row" else delete_then_break_the_commit)
+        failed = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 会議も録音も元のまま（一覧でも登録済みのまま）
+    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert [(rec / f"mic/{seq:06d}.wav").is_file() for seq in range(2)] == [True, True]
+    assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
+    # Act / Assert: やり直せば、どこにも残らない
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404 and _stored_audio(ctx) == [] and not rec.exists()
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_it(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                   monkeypatch: pytest.MonkeyPatch, recreated: bool) -> None:
+    """会議の行を消した後で録音を消せなければ、消せたとは返さない（500）。会議は残らず、同じ要求を送り直せば続きを消す（確認項目書 DL-01）。
+    その間に同じ ID で作り直した会議の録音は消さない。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", _half_removed)
+        failed = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 欠けた録音の会議を残さない
+    assert failed.status_code == 500 and _stored_audio(ctx) != []
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404 and (await client.get("/v1/meetings")).json()["meetings"] == []
+    if recreated:
+        await create_meeting(client)
+        assert (await put_chunk(client, "m-1", 7, sine_pcm(1))).status_code == 201
+    # Act
+    resent = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 消し終えた後の送り直しは、従来どおり 404
+    assert resent.status_code == 204 and _stored_audio(ctx) == (["000007.wav"] if recreated else [])
+    assert (await client.get("/v1/meetings/m-1")).status_code == (200 if recreated else 404)
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 404
+
+
+async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音は、会議の行の削除がディスクに残ってから消す。コミットしただけ（WAL。synchronous = NORMAL）だと、電源断で行だけが戻り、録音の無い会議が残る。"""
+    # Arrange: 録音を消し始めた時点の DB の本体（電源断で WAL を失った状態）を控える。会議は、もう本体に書かれている
+    generation = await _two_chunk_meeting(client)
+    await ctx.db.flush()
+    real_rmtree = shutil.rmtree
+
+    def meetings_after_power_loss() -> int:
+        copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, tmp_path / "copy.sqlite"))
+        try:
+            return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
+        finally:
+            copy.close()
+    assert meetings_after_power_loss() == 1
+    seen: list[int] = []
+
+    def snapshot_then_remove(path: Path) -> None:
+        seen.append(meetings_after_power_loss())
+        real_rmtree(path)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", snapshot_then_remove)
+        assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
     # Assert
-    assert not rec.exists() and (await client.get("/v1/meetings/m-1")).status_code == 200
-    assert (await delete_meeting(client, "m-1")).status_code == 204
+    assert seen == [0]
+
+
+@pytest.mark.parametrize("generation", ["", ".", "..", "../recordings", "../m-1", "../../recordings/m-1"])
+async def test_delete_never_uses_the_generation_header_as_a_path(client: httpx.AsyncClient, ctx: AppContext, generation: str) -> None:
+    """If-Match は外部入力。退けた録音を探すときにパスへつなぐと、ほかの会議の録音やデータディレクトリを消せてしまう。"""
+    # Arrange: 退けたままの録音がある
+    await _two_chunk_meeting(client)
+    leftover = ctx.settings.recordings_dir / deletion.DELETED_DIR / "someone-else" / "mic" / "000009.wav"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"x")
+    # Act
+    responses = [await client.delete(f"/v1/meetings/{meeting}", headers={"If-Match": generation}) for meeting in ("m-1", "unknown")]
+    # Assert
+    assert [r.status_code for r in responses] == [404, 404]
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav", "000009.wav"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_interrupted_delete_is_settled_at_startup(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                        committed: bool) -> None:
+    """削除の途中で落ちたら、次の起動で決着させる。会議の行が残っていれば（コミットの前に落ちた）録音を戻し、消えていれば録音を消す。"""
+    # Arrange: 録音を退けた後に落ちた。もう 1 つ、前から消せずに残っている録音がある
+    generation = await _two_chunk_meeting(client)
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+        if committed:
+            repo.delete_meeting(conn, "m-1")
+    stuck = ctx.settings.recordings_dir / deletion.DELETED_DIR / "00-stuck"
+    (stuck / "mic").mkdir(parents=True)
+    real_rmtree = shutil.rmtree
+
+    def remove(path: Path) -> None:
+        if Path(path) == stuck:
+            raise PermissionError(13, "in use", str(path))
+        real_rmtree(path)
+    monkeypatch.setattr(shutil, "rmtree", remove)
+    # Act: 1 つを消せなくても、残りを片付ける（起動を止めない）
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Assert
+    assert _stored_audio(ctx) == ([] if committed else ["000000.wav", "000001.wav"]) and stuck.exists()
+    assert (recording_dir(ctx, "m-1") / "mic/000001.wav").exists() is not committed
+    if not committed:
+        assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
+
+
+async def test_delete_refuses_a_linked_recordings_directory(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path) -> None:
+    """会議の録音のディレクトリがリンクなら、会議を残して断る。rmtree はリンクを消さないので、行だけを消すと録音が残り続ける。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    rec, elsewhere = recording_dir(ctx, "m-1"), tmp_path / "elsewhere"
+    rec.rename(elsewhere)
+    rec.symlink_to(elsewhere, target_is_directory=True)
+    # Act
+    r = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert r.status_code == 500 and (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert len(list(elsewhere.rglob("*.wav"))) == 2 and rec.is_symlink()
+
+
+async def test_delete_of_a_meeting_without_recordings_succeeds(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """録音のディレクトリが既に無ければ、消せたものとして扱う。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    shutil.rmtree(recording_dir(ctx, "m-1"))
+    # Act / Assert
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
     assert (await client.get("/v1/meetings/m-1")).status_code == 404
 
 

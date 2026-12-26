@@ -782,6 +782,34 @@ def test_deadline_era_must_match_the_quote() -> None:
     assert reasons_for("平成元年5月1日") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 午前と午後が違う・片方にしか無い
+    ("午後5:30", "鈴木さんが午前5:30に提出", False),
+    ("午後5:30", "鈴木さんが5:30に提出", False),
+    ("5:30", "鈴木さんが午後5:30に提出", False),
+    ("午後の5:30", "鈴木さんが午前の5:30に提出", False),
+    ("午後の5時", "鈴木さんが午前の5時に提出", False),
+    ("Friday 午後5:30", "鈴木さんがFriday 午前5:30に提出", False),
+    # 日付・曜日などと 1 つの表現。別の句の時間帯と時刻を寄せ集めない
+    ("11月20日午後5:30", "鈴木さんが11月20日午前5:30に提出", False),
+    ("11月20日午後5:30", "11月20日午後に確認し、5:30に提出", False),
+    ("明日午後5:30", "明日午後に確認し、明後日5:30に提出", False),
+    # 時刻が違う
+    ("午後5:30", "鈴木さんが午後5:00に提出", False),
+    # 午前・午後と時刻がそろえば通す（「の」・空白は問わない）
+    ("午後5:30", "鈴木さんが午後5:30に提出", True),
+    ("午後5:30", "鈴木さんが午後の 5:30に提出", True),
+    ("午後5時", "鈴木さんが午後の5時に提出", True),
+    ("11月20日午後5:30", "鈴木さんが11月20日の午後5:30に提出", True),
+    ("来週金曜午後5:30", "鈴木さんが来週の金曜、午後5:30に提出", True),
+    ("11/20 午後5:30", "鈴木さんが11/20 午後5:30に提出", True),
+    ("5:30", "鈴木さんが5:30に提出", True),
+])
+def test_colon_time_keeps_the_japanese_meridiem(deadline: str, quote: str, supported: bool) -> None:
+    """「午後5:30」も「午後5時」と同じく、午前・午後まで 1 つの時刻として比べる。落とすと、「午前5:30」が「午後5:30」を裏付けてしまう（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_deadline_time_must_match_the_quote() -> None:
     """日付と時刻は 1 つの表現。quote の「11月20日午前9時」は deadline の「11月20日午後5時」を裏付けない（段 5）。"""
     # Arrange

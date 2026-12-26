@@ -404,7 +404,7 @@ async def test_resend_clears_a_missing_mark_when_the_file_is_intact(client: http
     assert path.stat().st_mtime_ns == written_at
 
 
-@pytest.mark.parametrize("outcome", ["deleted", "recreated", "half-removed"])
+@pytest.mark.parametrize("outcome", ["deleted", "recreated", "file-lost"])
 async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_check(client: httpx.AsyncClient, ctx: AppContext,
                                                                                     monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     """再送の照合が「無事」と分かった後・応答の前に会議が削除されたら、登録済みと返さない。ブラウザは 200 を見て手元の録音を消しうる。"""
@@ -422,18 +422,14 @@ async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_ch
         resume.wait(timeout=5)
         return intact
 
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
     with monkeypatch.context() as m:
         m.setattr(owner, name, paused_check)
         resending = asyncio.create_task(_raw_put(client))
         await asyncio.wait_for(checked.wait(), timeout=5)
         m.setattr(owner, name, real_check)
-        # Act: 照合の後・応答の前に削除する（完了・作り直し・途中で失敗）
-        if outcome == "half-removed":
-            m.setattr(shutil, "rmtree", half_removed)
-            assert (await delete_meeting(client, "m-1")).status_code == 500
+        # Act: 照合の後・応答の前に、会議を削除する（完了・作り直し）か、録音だけが失われる（手で消した・記憶装置の故障など）
+        if outcome == "file-lost":
+            (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
         else:
             assert (await delete_meeting(client, "m-1")).status_code == 204
         if outcome == "recreated":
@@ -443,7 +439,7 @@ async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_ch
         r = await resending
     # Assert: 会議が残っていれば書き戻してから 200。消えていれば（作り直した会議も別の会議）404
     path = recording_dir(ctx, "m-1") / "mic/000000.wav"
-    if outcome == "half-removed":
+    if outcome == "file-lost":
         assert r.status_code == 200 and sha256_hex(path.read_bytes()) == r.json()["sha256"]
     else:
         assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
@@ -530,9 +526,9 @@ async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(c
     assert (await _raw_put(client, seq=1)).status_code == 201
 
 
-async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
-                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける。行の比較だけでは、欠けた録音を確定する。"""
+async def test_finalize_rejects_audio_lost_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。行の比較だけでは、欠けた録音を確定する。"""
     # Arrange: 照合を終えたところで止める
     await client.post("/v1/meetings", json=MEETING)
     assert (await _raw_put(client)).status_code == 201
@@ -545,16 +541,12 @@ async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_che
         resume.wait(timeout=5)
         return intact
 
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
     with monkeypatch.context() as m:
         m.setattr(pipeline, "chunk_file_intact", paused_check)
-        m.setattr(shutil, "rmtree", half_removed)
         finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
         await asyncio.wait_for(checked.wait(), timeout=5)
-        # Act: 照合の後・確定の前に、削除が録音を 1 つ消してから失敗する
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+        # Act: 照合の後・確定の前に、録音が 1 つ失われる
+        (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
         resume.set()
         r = await finalizing
     # Assert: 確定しない。ブラウザの再送で直り、確定できる
@@ -911,21 +903,14 @@ async def test_finalize_does_not_verify_audio_until_its_directories_are_synced(c
     assert state() == ("transcribing", "verified", 1)
 
 
-async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext,
-                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """途中で失敗した削除の後（行は残り、録音の一部が無い）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は
+async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """録音だけが失われた後（行は残る。手で消した・記憶装置の故障など）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は
     送り直さずに登録済みとみなし、手元の録音が消えた後は直せなくなる。"""
     # Arrange: 2 件のうち 1 件の録音だけが消えた
     await client.post("/v1/meetings", json=MEETING)
     for seq in range(2):
         assert (await _raw_put(client, seq=seq)).status_code == 201
-
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
-    with monkeypatch.context() as m:
-        m.setattr(shutil, "rmtree", half_removed)
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+    (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
 
     async def registered() -> list[tuple[int, bool]]:
         return [(c["sequenceNo"], c["registered"]) for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]]

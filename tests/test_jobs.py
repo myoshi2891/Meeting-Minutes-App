@@ -1122,7 +1122,7 @@ async def test_transcribe_retry_during_merge_schedules_followup_merge(client: ht
                 assert repo.finish_job(conn, again.id, "w-retry", again.attempts, "completed")
         return result
 
-    runner.handlers["merge_transcript"] = merge_then_retry
+    monkeypatch.setitem(runner.handlers, "merge_transcript", merge_then_retry)   # HANDLERS は共有なのでテスト後に戻す
     published: list[dict] = []
     monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
     # Act
