@@ -5,7 +5,7 @@
 **対となる文書:** Phase 2 詳細設計書 ── サーバー側（`docs/design-local-phase2-server.md`）。API 契約はそちらの §21 と 1 対 1。
 **配置:** `docs/design-local-phase2-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** ブラウザ標準 API（`MediaStream` / `AudioContext` / `AudioWorklet` / `IndexedDB` / `fetch` / `EventSource`）と TypeScript のみ。UI フレームワークは本書で選定せず、状態モデル（§11）をフレームワーク非依存の reducer として定義する。
-**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 706 件が全件通過することを確認している（2026-12-25）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
+**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 708 件が全件通過することを確認している（2026-12-26）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
 
 ---
 
@@ -42,7 +42,7 @@ Phase 2 のブラウザ側の責務は次の 3 つである。
 
 ## 1.2 検証状態
 
-本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-25 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 706 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
+本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-26 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 708 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
 
 Phase 1 のファイルを全文で載せているブロック（`recording-controller.ts`・`finalizer.ts`・`types/recording.ts`）は、**Phase 1 の現行ソースに Phase 2 の差分を当てたもの**である。Phase 1 側を直したら、同じ修正を本書のブロックにも当てて上の検証をやり直す（CLAUDE.md ルール 3）。
 
@@ -3993,7 +3993,7 @@ export function reduce(state: UiState, action: UiAction): UiState {
       // SSE で先に届いた新しい状態を、後から解決した一覧取得の古い行が巻き戻す。
       const jobs = new Map(state.jobs);
       // 全件だが置き換えない（jobs イベントと違い、live のイベントとの前後が決まっていない。取得の後に作られたジョブを消してしまう）
-      for (const j of action.jobs) putJob(jobs, j);
+      putJobs(jobs, action.jobs);
       return { ...state, jobs };
     }
     case "backend":
@@ -4005,25 +4005,52 @@ export function reduce(state: UiState, action: UiAction): UiState {
   }
 }
 
+/** ジョブの種別と Chunk の組。サーバーはこの組ごとに 1 行しか持たない（種別に空白は入らない） */
+function jobSlot(job: JobSummary): string {
+  return `${job.jobType} ${job.chunkId ?? ""}`;
+}
+
 /**
- * job を jobs に入れる。古い行（補完・一覧の取得の後着）なら入れずに false を返す。
+ * rows を順に jobs に入れる。古い行（補完・一覧の取得の後着）は入れない。1 件でも入れたら true を返す。
  * サーバーのジョブは種別と Chunk の組（merge・要約は種別）ごとに 1 行だけ（サーバー §6 の一意制約）で、作り直すと id が変わる
  * （撮り直しの後の merge など）。1 件ずつの job イベントでは前の行が消えたことは知らされないので、作り直した行を受けたときに入れ替える。
- * 残すと、件数が合わず、作り直す前の失敗が再試行できないまま失敗の一覧に残る
+ * 残すと、件数が合わず、作り直す前の失敗が再試行できないまま失敗の一覧に残る。
+ * 前の行は、id（jobs のキー）と、種別と Chunk の組の索引で引く。1 行ごとに jobs 全体を探すと、長い会議の一覧（Chunk ごとに 2 件以上）で
+ * 件数の 2 乗の比較になり、読み直すたびに画面が止まる
  */
-function putJob(jobs: Map<string, JobSummary>, job: JobSummary): boolean {
-  const same = [...jobs.values()].filter((j) => j.jobId === job.jobId || (j.jobType === job.jobType && j.chunkId === job.chunkId));
-  if (same.some((j) => j.updatedAt > job.updatedAt)) return false;
-  for (const j of same) jobs.delete(j.jobId);
-  jobs.set(job.jobId, job);
-  return true;
+function putJobs(jobs: Map<string, JobSummary>, rows: ReadonlyArray<JobSummary>): boolean {
+  const idsBySlot = new Map<string, Set<string>>();
+  const index = (job: JobSummary): void => {
+    const ids = idsBySlot.get(jobSlot(job));
+    if (ids === undefined) idsBySlot.set(jobSlot(job), new Set([job.jobId]));
+    else ids.add(job.jobId);
+  };
+  for (const j of jobs.values()) index(j);
+  let changed = false;
+  for (const row of rows) {
+    const same: JobSummary[] = [];
+    for (const id of new Set([row.jobId, ...(idsBySlot.get(jobSlot(row)) ?? [])])) {
+      const held = jobs.get(id);
+      if (held !== undefined) same.push(held);
+    }
+    if (same.some((j) => j.updatedAt > row.updatedAt)) continue;
+    // 入れ替えた行は索引からも消す（後の行が、消えた前の行と比べられないように）
+    for (const j of same) {
+      jobs.delete(j.jobId);
+      idsBySlot.get(jobSlot(j))?.delete(j.jobId);
+    }
+    jobs.set(row.jobId, row);
+    index(row);
+    changed = true;
+  }
+  return changed;
 }
 
 function applyEvent(state: UiState, event: MeetingEvent): UiState {
   switch (event.type) {
     case "job": {
       const jobs = new Map(state.jobs);
-      return putJob(jobs, event.job) ? { ...state, jobs } : state;
+      return putJobs(jobs, [event.job]) ? { ...state, jobs } : state;
     }
     // 全件。一覧に無い前のジョブは捨てる。同じ id の新しい行を既に受けていれば、それを残す
     case "jobs":
@@ -9378,6 +9405,30 @@ describe("UI reducer", () => {
     expect([...s.jobs.keys()].sort()).toEqual(["g2", "t1", "t2"]);
   });
 
+  it("1 つの一覧に同じ種別・同じ Chunk の行が続けて来ても、新しい方だけを残す", () => {
+    // Arrange: 作り直す前後の merge が、順不同で混ざった一覧
+    const merge = (id: string, updatedAt: number): JobSummary => ({ ...job(id, "completed", updatedAt), jobType: "merge_transcript", chunkId: null });
+    // Act
+    const s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: [merge("g1", 7), job("t1", "completed", 6), merge("g3", 9), merge("g2", 8)] });
+    // Assert: 入れ替えた行は末尾に入る
+    expect([...s.jobs.keys()]).toEqual(["t1", "g3"]);
+  });
+
+  it("一覧の取り込みは、1 行ごとに今のジョブ全部を見直さない", () => {
+    // Arrange: 種別を読んだ回数を数える、Chunk 500 個分のジョブ
+    let reads = 0;
+    const counted = (id: string, updatedAt: number): JobSummary =>
+      Object.defineProperty(job(id, "completed", updatedAt), "jobType", { get: () => { reads += 1; return "transcribe_chunk"; } });
+    const rows = (updatedAt: number): JobSummary[] => Array.from({ length: 500 }, (_, i) => counted(`j${i}`, updatedAt));
+    const first = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: rows(1) });
+    reads = 0;
+    // Act: 同じ会議の一覧を取り直す
+    const again = reduce(first, { type: "jobs_loaded", meetingId: "m", jobsGeneration: 0, jobs: rows(2) });
+    // Assert: 読む回数は件数に比例する（総当たりなら 500 × 500 以上）
+    expect(again.jobs.size).toBe(500);
+    expect(reads).toBeLessThan(500 * 20);
+  });
+
   it("新しい版の通知は stale に記録し、取得で解消する", () => {
     let s = reduce(INITIAL_UI_STATE, { type: "event", event: { type: "transcript_version", transcriptVersion: 2 } });
     expect(s.staleTranscriptVersion).toBe(2);
@@ -9572,7 +9623,7 @@ describe("UI reducer", () => {
 | 2 AI failure ≠ Transcript loss | §11 `summary_loaded` は `transcript` を触らない。`staleSummaryVersion` は通知のみ |
 | 3 STT failure ≠ Recording loss | §11 `TranscriptResponse.gaps` を失敗区間として表示するだけ。IndexedDB の Chunk は Phase 1 §26 の保持期間まで残る |
 | 4 Queue failure ≠ Job metadata loss | §8 接続・再接続時の補完は `GET /meetings/{id}`（status と各版）と `GET /jobs`（SQLite）から復元。ブラウザは進捗を SSE だけに依存しない |
-| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て（`putJob`）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない。置き換えより前に要求した一覧の応答は `jobsGeneration` の比較で捨て、消えたジョブを戻さない |
+| 5 Duplicate delivery ≠ Duplicate transcript | §11 `applyEvent` と `jobs_loaded` の両方が `updatedAt` で古い job 行を捨て（`putJobs`）、`jobs` は `jobId` キーの Map。SSE と一覧取得のどちらが先に解決しても巻き戻らない。作り直されて消えたジョブは、全件の `jobs` イベントでの置き換えと、同じ種別・同じ Chunk の作り直した行との入れ替えで残さない。置き換えより前に要求した一覧の応答は `jobsGeneration` の比較で捨て、消えたジョブを戻さない |
 | 6 AI regeneration ≠ Manual note overwrite | §10 `NotesStore` は AI 出力を書かない。`409` は `conflict` にして自動上書きしない |
 | 7 VAD false negative ≠ Original audio loss | §9 `transcribeSilentChunk` で無音判定 Chunk を手動 STT できる。Chunk は削除されない |
 | 8 Browser tab hidden ≠ timer-based recording failure | §4 は Phase 1 と同じくフレーム基準。§6 `sampleDrift` はタイマーではなく Chunk 生成イベントで呼ぶ。§10 の debounce タイマーは保存の遅延にしか影響しない |

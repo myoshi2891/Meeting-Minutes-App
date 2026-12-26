@@ -6,7 +6,7 @@
 **配置:** `docs/design-local-phase2-server.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **設計方針:** Local-First / Zero External Data Egress / Recording-First / Fault-Tolerant / At-Least-Once / Hardware-Aware Degradation。v4.0 の Recording is Source of Truth と Invariant 1〜10 を継承する。
 **実装状態:** 2026-12-23 に `__main__.py` 以外を `minutes_local/`・`tests/` へ並置した（§1.2 の 1・2）。動いているサーバーは今も Phase 1 の `phase1.py`。本書のコードブロックを変えたらリポジトリのファイルにも同じ変更を当てる（照合は `design-doc-sync` スキルのスクリプトに本書を渡す）。
-**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 585 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-25、§23）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
+**検証状態:** 本書のコードブロック（61 ファイル：`pyproject.toml`・実装 47・テスト 13）はパッケージとして抽出でき、Fake Provider による pytest 641 件が Python 3.11.17・3.12・3.14.7 + FastAPI + pydantic v2 で全件通過し、pyflakes の指摘もないことを確認している（2026-12-26、§23。numpy の無い環境では、Silero の呼び出しの 5 件を skip する）。再現は、3.12 が `scripts/verify-design-docs.sh server`、3.11.17 と 3.14.7 が §23.1「ほかの Python の版で確かめる」の手順。実モデル（faster-whisper / Silero / Ollama）は実行していない。Fake Provider のテストが通らない経路（実行デバイスの選定、faster-whisper の呼び出し、プロセスプールの作り直し、起動後のモデルの選び直し、モデルの取得、Silero の集計、Ollama の HTTP、SSE の keepalive）は §23.8.2 がスタブと実プロセスで確かめる。本書のコードを変えたら同じスクリプトを通す。Phase 3 サーバー設計書は本書のファイルを全文で差し替えているので、**本書を変えたら Phase 3 側の同じファイルにも同じ変更を当てる**（スクリプトが Phase 3 も続けて検証する）。
 
 ---
 
@@ -182,6 +182,7 @@ class Thresholds:
     stt_timeout_factor_cpu: int = 60
     llm_connect_timeout_s: float = 10.0
     llm_read_timeout_s: float = 600.0
+    llm_read_timeout_cpu_s: float = 1800.0   # GPU の無い区分（cpu_only）。基本設計 §12.2
     llm_ctx_fill_ratio: float = 0.6
 
 
@@ -1478,7 +1479,7 @@ def record_metric(conn: sqlite3.Connection, metric: str, amount: float, *, model
 
 **区分（`tier`）と実行デバイス（`device`）は別のもの**として扱う。区分は「どの大きさのモデルを候補にするか」で、Apple Silicon は物理メモリから `gpu_*` になる。実行デバイスは「faster-whisper をどこで動かすか」で、CUDA があるときだけ `cuda`、それ以外（Apple Silicon・GPU なし）は `cpu` の `int8` になる（基本設計 §7.2。faster-whisper は Metal を使わない）。`SttCandidate.device` が `STTRequest.device` を経て `WhisperModel(device=...)` まで届く。`compute_type` から `device` を推測する箇所を作らない（`int8` は CUDA でも CPU でも動くので推測できない）。
 
-**LLM の大きさはモデル名の表記の全体で読む**（`llm_size_b`。「7b」「1.5b」）。部分文字列で比べると、「13b」が「3b」に、「3.8b」が「8b」に当たり、小さい区分で大きいモデルを選ぶ。MoE の「8x7b」「30b-a3b」の後ろ半分にも当てない。STT と LLM を重ねてよいかの判定（`allow_concurrent_stt_and_llm`、基本設計 §5.2）には、選んだ LLM の目安（`estimate_llm_bytes`）を使う。§7.2 の表に無い大きさは、それ以上で最小の表の値で見積もる（9B は 13B 級の 8 GiB）。表の最大を超えるモデル・名前から大きさを読めないモデル（「mistral:latest」）は見積もれないので重ねず、STT が終わってから要約する。STT の側も、利用者が区分の候補に無いモデルを指定したとき（`gpu_medium` に `large-v3`）は、表のそのモデルの最大の値で見積もる（`_forced_stt_bytes`。0 にすると、場所を取らないとみなして重ねる）。選定中のモデルと違うモデルで走るジョブ（再実行で指定したモデル・前のモデルのままの会議）は、ジョブごとに同じ規則で見積もる（`stt_candidate`。§13 `allowed_types`）。目安は候補を絞るための値で、重ねても OOM しない保証ではない（OOM は従来どおり retryable）。
+**LLM の大きさはモデル名の表記の全体で読む**（`llm_size_b`。「7b」「1.5b」）。部分文字列で比べると、「13b」が「3b」に、「3.8b」が「8b」に当たり、小さい区分で大きいモデルを選ぶ。MoE の「8x7b」「30b-a3b」の後ろ半分にも当てない。STT と LLM を重ねてよいかの判定（`allow_concurrent_stt_and_llm`、基本設計 §5.2）には、選んだ LLM の目安（`estimate_llm_bytes`）を使い、STT の目安はワーカーの本数（`stt_workers`）分を引く。ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さないので、走っている数では数えない。§7.2 の表に無い大きさは、それ以上で最小の表の値で見積もる（9B は 13B 級の 8 GiB）。表の最大を超えるモデル・名前から大きさを読めないモデル（「mistral:latest」）は見積もれないので重ねず、STT が終わってから要約する。STT の側も、利用者が区分の候補に無いモデルを指定したとき（`gpu_medium` に `large-v3`）は、表のそのモデルの最大の値で見積もる（`_forced_stt_bytes`。0 にすると、場所を取らないとみなして重ねる）。選定中のモデルと違うモデルで走るジョブ（再実行で指定したモデル・前のモデルのままの会議）は、ジョブごとに同じ規則で見積もる（`stt_candidate`。§13 `allowed_types`）。目安は候補を絞るための値で、重ねても OOM しない保証ではない（OOM は従来どおり retryable）。
 
 ```python
 # minutes_local/hw/detect.py
@@ -1761,8 +1762,9 @@ def is_smaller_stt(name: str, than: str) -> bool:
     return STT_DOWNGRADE_ORDER.index(name) > STT_DOWNGRADE_ORDER.index(than)
 
 
-def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None) -> bool:
-    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。"""
+def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | None, llm_bytes: int | None, stt_workers: int) -> bool:
+    """基本設計 §5.2 の VRAM 予算判定。llm_bytes は選んだ LLM の目安（estimate_llm_bytes）。目安なので、重ねても OOM しない保証ではない。
+    stt_workers は STT のワーカーの本数。ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さないので、走っている数ではなく本数分を引く。"""
     if tier == "cpu_only":
         return True
     if tier == "gpu_small":
@@ -1770,7 +1772,7 @@ def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | N
     if llm_bytes is None:
         return False            # 見積もれない（未選定・大きさ不明・表の最大超え）。小さいとみなさず、STT が終わってから要約する
     vram = hw.gpu.vram_bytes or 0
-    used = stt.estimated_memory_bytes if stt is not None else 0
+    used = stt.estimated_memory_bytes * stt_workers if stt is not None else 0
     return vram - used >= llm_bytes
 ```
 
@@ -2626,7 +2628,7 @@ class EventBroker:
 | `refresh_stt` | `handle_transcribe`（`models.stt` が `None` のとき）、モデル取得の完了時、`PUT /v1/settings`（`sttModel` を変えたとき）、`GET /v1/models` | モデル未配置で `MODEL_MISSING` の待機に入ったジョブが、配置後の再試行で進む |
 | `refresh_llm` | `handle_summary`（毎回）、`PUT /v1/settings`（`llmModel` を変えたとき）、`GET /v1/models` | Ollama をサーバーより後に起動しても、`PROVIDER_UNREACHABLE` の待機から再起動なしで進む |
 
-STT・LLM のどちらを選び直しても、STT と LLM を重ねてよいか（`allow_concurrent_stt_and_llm`。`False` なら `JobRunner.allowed_types` が STT と要約を双方向に排他にする。§13）を計算し直す（`_allow_concurrent`）。起動時の値のままだと、後から選んだ LLM の大きさを見ずに重ねる。`max_concurrent_stt` と `tier` は選び直さない（Runner とプロセスプールの本数は起動時に決まる。ハードウェアは変わらない）。
+STT・LLM のどちらを選び直しても、STT と LLM を重ねてよいか（`allow_concurrent_stt_and_llm`。`False` なら `JobRunner.allowed_types` が STT と要約を双方向に排他にする。§13）を計算し直す（`_allow_concurrent`）。起動時の値のままだと、後から選んだ LLM の大きさを見ずに重ねる。`max_concurrent_stt` と `tier` は選び直さない（Runner とプロセスプールの本数は起動時に決まる。ハードウェアは変わらない）。STT の目安は `max_concurrent_stt` 本分を引く（§9）。
 
 ```python
 # minutes_local/jobs/selection.py
@@ -2655,23 +2657,25 @@ def _select_llm(settings: Settings, hw: Hardware, tier: tiers.Tier, available: l
     return tiers.select_llm(tier, available, _memory_budget(hw), settings.llm_model)
 
 
-def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None) -> bool:
+def _allow_concurrent(hw: Hardware, tier: tiers.Tier, stt: tiers.SttCandidate | None, llm: str | None, stt_workers: int) -> bool:
     """STT と LLM を重ねてよいか。どちらかを選び直したら計算し直す（起動時のままだと、後から選んだ LLM の大きさを見ない）。"""
-    return tiers.allow_concurrent_stt_and_llm(tier, hw, stt, tiers.estimate_llm_bytes(llm))
+    return tiers.allow_concurrent_stt_and_llm(tier, hw, stt, tiers.estimate_llm_bytes(llm), stt_workers)
 
 
 def may_overlap(ctx: AppContext, stt_models: Iterable[str | None]) -> bool:
     """stt_models（ジョブが実際に読むモデル。repo.active_stt_models）のどれを走らせても、要約と重ねてよいか。
 
     allow_concurrent_stt_and_llm は選定中のモデルで決めた値なので、それだけを見ると、再実行で指定した大きいモデル・前のモデルのままの会議の
-    ジョブが、予算を超えて LLM と重なる。None（選定中のモデルで走るジョブ）は、その値で判定済み
+    ジョブが、予算を超えて LLM と重なる。None（選定中のモデルで走るジョブ）は、その値で判定済み。
+    前のジョブで読んだモデル（resident_models）も同じく数える。ワーカーはジョブが終わってもモデルを抱えたままなので、STT が走っていなくても場所を取る。
+    どのワーカーがどれを抱えているかは分からないので、どのモデルも本数分あるとみなす（少なく見積もらない）
     """
     m = ctx.models
     if not m.allow_concurrent_stt_and_llm:
         return False
     selected = m.stt.name if m.stt is not None else None
-    return all(_allow_concurrent(ctx.hardware, m.tier, tiers.stt_candidate(m.tier, name, ctx.hardware.gpu.backend), m.llm)
-               for name in stt_models if name is not None and name != selected)
+    return all(_allow_concurrent(ctx.hardware, m.tier, tiers.stt_candidate(m.tier, name, ctx.hardware.gpu.backend), m.llm, m.max_concurrent_stt)
+               for name in {*stt_models, *ctx.stt.resident_models()} if name is not None and name != selected)
 
 
 def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:
@@ -2679,11 +2683,12 @@ def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ol
     installed = installed_whisper_models(settings.models_dir)
     stt = _select_stt(settings, hw, tier, installed)
     llm = _select_llm(settings, hw, tier, available_llm)
+    stt_workers = settings.max_concurrent_stt or tiers.max_concurrent_stt(tier, hw.cpu_cores)
     return ModelSelection(
         tier=tier, stt=stt, llm=llm, installed_stt=installed, available_llm=available_llm,
         ollama_reachable=ollama_reachable,
-        max_concurrent_stt=settings.max_concurrent_stt or tiers.max_concurrent_stt(tier, hw.cpu_cores),
-        allow_concurrent_stt_and_llm=_allow_concurrent(hw, tier, stt, llm),
+        max_concurrent_stt=stt_workers,
+        allow_concurrent_stt_and_llm=_allow_concurrent(hw, tier, stt, llm, stt_workers),
     )
 
 
@@ -2692,7 +2697,7 @@ def refresh_stt(ctx: AppContext) -> None:
     m = ctx.models
     m.installed_stt = installed_whisper_models(ctx.settings.models_dir)
     m.stt = _select_stt(ctx.settings, ctx.hardware, m.tier, m.installed_stt)
-    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm, m.max_concurrent_stt)
 
 
 async def refresh_llm(ctx: AppContext) -> None:
@@ -2702,7 +2707,7 @@ async def refresh_llm(ctx: AppContext) -> None:
     m.ollama_reachable = listed is not None
     m.available_llm = listed or []
     m.llm = _select_llm(ctx.settings, ctx.hardware, m.tier, m.available_llm)
-    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm)
+    m.allow_concurrent_stt_and_llm = _allow_concurrent(ctx.hardware, m.tier, m.stt, m.llm, m.max_concurrent_stt)
 ```
 
 ## 13.2 Runner
@@ -2766,6 +2771,15 @@ class JobRunner:
             types.append("synthesize_minutes")
         return types
 
+    def _release_idle_stt_models(self, conn: sqlite3.Connection) -> None:
+        """重ねない要約を始める前に、待機中の STT のワーカーが抱えるモデルを手放す。ワーカーはジョブが終わってもモデルを抱えたままなので、
+        STT が終わるのを待つだけでは LLM の分のメモリが空かない。run_once が lease と同じ書き込みロックの中で呼ぶので、STT は割り込まない。
+        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）"""
+        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) > 0:
+            return
+        if not may_overlap(self.ctx, repo.active_stt_models(conn, now_ms())):
+            self.ctx.stt.release_models()
+
     # ---- 1 件実行 ----
 
     async def run_once(self) -> bool:
@@ -2775,6 +2789,8 @@ class JobRunner:
             job = repo.lease_job(conn, self.owner, self.allowed_types(), now, LEASE_MS)
             if job is not None:
                 job = self._follow_downgrade(conn, job)
+                if job.job_type == "synthesize_minutes":
+                    self._release_idle_stt_models(conn)
         if job is None:
             return False
         await self._execute(job)
@@ -3027,7 +3043,9 @@ class JobRunner:
 
 `_heartbeat` は、延長の書き込みが失敗しても（DB のロック・ディスク満杯。`sqlite3.Error`）記録して次の周で続ける。1 回の失敗で終わると、走っているジョブの lease が切れ、Sweeper が戻して二重に実行する。lease（5 分）は延長の間隔（60 秒）より長いので、続けて失敗しなければ間に合う。
 
-`allowed_types` は、重ねない設定（`allow_concurrent_stt_and_llm` が `False`）では STT と要約を双方向に排他にする：STT の実行中は要約を、要約の実行中は STT を lease しない（基本設計 §5.2）。この設定は選定中の STT モデルで決めた値なので、`True` でも、実行中か今すぐ lease できる STT ジョブが実際に読むモデル（`repo.active_stt_models`。ジョブの `model_name`、無ければ会議の `stt_model_used`）が予算を超えるなら重ねない（`selection.may_overlap`）。選定だけを見ると、再実行で指定した `large-v3`（3 GiB）と 8B 級の LLM（5 GiB）が 6 GiB の GPU で重なる。再試行の時刻が来ていないジョブは数えない（モデル未配置の待機が、ほかの会議の重ねを止め続けない）。判定は `run_once` が lease と同じ書き込みロックの中で行うので、判定と lease の間に別の Runner の lease は入らない。vad と merge は GPU を使わないので止めない。要約の時間だけ、ほかの会議の STT が待つ。
+`allowed_types` は、重ねない設定（`allow_concurrent_stt_and_llm` が `False`）では STT と要約を双方向に排他にする：STT の実行中は要約を、要約の実行中は STT を lease しない（基本設計 §5.2）。この設定は選定中の STT モデルで決めた値なので、`True` でも、実行中か今すぐ lease できる STT ジョブが実際に読むモデル（`repo.active_stt_models`。ジョブの `model_name`、無ければ会議の `stt_model_used`）と、前のジョブで読んで待機中のワーカーが抱えているモデル（`STTExecutor.resident_models`。§16.2）のどれかが、ワーカーの本数分で予算を超えるなら重ねない（`selection.may_overlap`）。選定だけを見ると、再実行で指定した `large-v3`（3 GiB）と 8B 級の LLM（5 GiB）が 6 GiB の GPU で重なる。再試行の時刻が来ていないジョブは数えない（モデル未配置の待機が、ほかの会議の重ねを止め続けない）。判定は `run_once` が lease と同じ書き込みロックの中で行うので、判定と lease の間に別の Runner の lease は入らない。vad と merge は GPU を使わないので止めない。要約の時間だけ、ほかの会議の STT が待つ。
+
+重ねない要約を lease したら、`run_once` は同じ書き込みロックの中で待機中の STT のワーカーを止め、モデルを手放させる（`_release_idle_stt_models`）。ワーカーはジョブが終わってもモデルを抱えたままなので、STT の終わりを待つだけでは、LLM を読み込むときのメモリの合計は重ねたときと変わらない。引き換えに、次の STT はモデルを読み直す。手放した後は `resident_models` が空になるので、一度だけ大きいモデルで再実行したために重ねられなくなった状態も、次の要約で元に戻る。STT が走っている間は止めない（推論を巻き込む）。要約の側の LLM は Ollama の `keep_alive`（5 分）で残るので、要約の直後に始まる STT とは重なりうる（OOM の扱いに任せる。基本設計 §12.2）。
 
 `run_once` は、lease した STT のジョブのモデルを、同じトランザクションの中で会議のモデルに合わせる（`_follow_downgrade`）。OOM で会議のモデルを落としたとき（§15）、一括更新が変えるのは待機中の行だけで、そのとき実行中・`failed` だったジョブの行には前のモデルが残る。その行は、lease 切れの回収（§14）・OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使う側の 1 か所で合わせる。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。
 
@@ -3067,6 +3085,8 @@ VAD も同じ隙間（ハンドラのコミットと `finish_job` の間）で�
 
 回収したジョブ（`pending` に戻したもの・`failed` にしたもの）と、その会議の状態は、書き込みトランザクションのコミット後に `events` へ流す（Runner の `_job_events` と同じ `job` / `meeting_status` の形。会議の状態は会議ごとに 1 回）。流さないと、SSE で見ている画面は `processing` のまま止まる。コミット前に流すと、受け取ったブラウザの `GET /jobs` が回収前の状態を読む。流す内容（ジョブは `UPDATE ... RETURNING` の行と、`on_job_failed` が作ったジョブ（戻り値の id。Phase 2 では作らないが、Phase 3 の差し替え版は分離の失敗で merge を作る）をトランザクションの中で読んだ行、会議は `on_job_failed` の後に読んだ行）はトランザクションの中で確定させ、コミット後に DB を読み直さない。読み直しが失敗すると、次の周は回収済みのジョブを選ばないので、そのイベントは二度と流れない。このため `sweep_once` / `run_forever` は `EventBroker` を受け取り、`repo.sweep_expired` は戻したジョブを返す。
 
+起動時の回収（`resume_finalized`）の照合は、ジョブの音声の読み取りと同じくイベントループの外のデーモンのスレッドで行い、`CHUNK_READ_TIMEOUT_S` で打ち切る（§20 `_read_off_loop`）。`serve` は回収が終わってから要求を受け付けるので、打ち切らないと、止まった記憶装置（取り外し中など）の 1 ファイルでサーバーがいつまでも起動しない。枠（`RESUME_READ_MAX_WORKERS`）はジョブの枠と分け、止まった照合が VAD・STT の読み取りの枠を埋めないようにする。枠が尽きたら残りの会議は読み始めないので、起動が待つのは 30 秒 × 枠の数（2）まで。打ち切った会議は無事か分からないだけなので、欠損とは記録せずに `finalized` のまま残し、次の起動で確かめ直す。
+
 常駐ループ（`sweeper.run_forever`、`JobRunner.run_forever`）は、1 周の失敗（DB のロック、ディスク満杯）を記録して次の周へ進む。例外でループを抜けると、その `asyncio.Task` は誰も待っていないので黙って終わり、サーバーは Chunk を受け取り続けるのにジョブが 1 件も動かない状態になる。記録は標準の `logging`（`minutes_local.jobs.*`）に `ERROR` で出す。ハンドラを設定していなくても標準エラーに出る。
 
 ```python
@@ -3077,6 +3097,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
+from functools import partial
 from pathlib import Path
 
 from ..db import repo
@@ -3084,10 +3106,17 @@ from ..db.connection import Database, now_ms
 from ..db.models import AudioChunk, Job, Meeting
 from . import pipeline
 from .events import EventBroker
+from .handlers import _read_off_loop
+from .retry import JobTimeoutError
 
 log = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_S = 30.0
+# 起動時の照合（resume_finalized）の読み取りの枠。ジョブの枠（handlers._read_slots）と分け、止まった照合が VAD・STT の読み取りの枠を埋めないようにする。
+# 普段同時に読むのは 1 件だけ。2 にして、読み取りの止まるファイルが 1 つあっても、残りの会議を確かめられるようにする。
+# 記憶装置ごと止まっていれば、枠が尽きた後は読み始めない（起動が待つのは handlers.CHUNK_READ_TIMEOUT_S × この数まで）
+RESUME_READ_MAX_WORKERS = 2
+_resume_read_slots = threading.BoundedSemaphore(RESUME_READ_MAX_WORKERS)
 
 
 async def resume_finalized(db: Database, data_dir: Path) -> int:
@@ -3100,11 +3129,12 @@ async def resume_finalized(db: Database, data_dir: Path) -> int:
     始める前に finalize と同じ規則（source ごとの連番の連続、pipeline.chunk_file_intact）で登録済みファイルを照合する。
     欠損・破損があれば始めず finalized のまま残す（失敗する vad ジョブで止めない。ファイルを直せば次の起動で拾う）。
     sha256 の計算は書き込みロックの外で行い、ロック下では状態だけ確かめ直す。
+    読み取りはイベントループの外で行い、止まれば打ち切る（_chunks_intact）。打ち切った会議も finalized のまま残し、次の起動で拾う。
     """
     with db.read() as conn:
         ids = [r["id"] for r in conn.execute("SELECT id FROM meetings WHERE status = 'finalized' ORDER BY id").fetchall()]
         chunks_of = {meeting_id: repo.list_chunks(conn, meeting_id) for meeting_id in ids}
-    intact = [meeting_id for meeting_id in ids if _chunks_intact(data_dir, chunks_of[meeting_id])]
+    intact = [meeting_id for meeting_id in ids if await _chunks_intact(data_dir, chunks_of[meeting_id])]
     resumed = 0
     async with db.write() as conn:
         for meeting_id in intact:
@@ -3118,12 +3148,24 @@ async def resume_finalized(db: Database, data_dir: Path) -> int:
     return resumed
 
 
-def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
+async def _chunks_intact(data_dir: Path, chunks: list[AudioChunk]) -> bool:
+    """会議の登録済みファイルがそろっていて無事か。最初の欠損・破損・打ち切りで終える。
+
+    ファイルは、ジョブと同じくイベントループの外のデーモンのスレッドで読む（handlers._read_off_loop）。ループで読むと、止まった記憶装置
+    （取り外し中など）でサーバーがいつまでも起動しない。打ち切り・枠が無いとき（JobTimeoutError）は、無事か分からないので始めない（欠損とも記録しない）
+    """
     for source in ("mic", "system"):
         seqs = sorted(c.sequence_no for c in chunks if c.source == source)
         if seqs != list(range(len(seqs))):
             return False
-    return all(pipeline.chunk_file_intact(data_dir, c) for c in chunks)
+    for c in chunks:
+        try:
+            if not await _read_off_loop(partial(pipeline.chunk_file_intact, data_dir, c), c.id, _resume_read_slots):
+                return False
+        except JobTimeoutError as e:
+            log.warning("meeting %s stays finalized until the next start: %s", c.meeting_id, e)
+            return False
+    return True
 
 
 def _fail_exhausted(conn: sqlite3.Connection, now: int) -> tuple[list[Job], list[Job]]:
@@ -3384,7 +3426,7 @@ def probe_in_worker(req: STTRequest) -> STTResult:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Protocol
@@ -3395,6 +3437,8 @@ from .provider import STTProvider, STTRequest, STTResult
 
 class STTExecutor(Protocol):
     async def transcribe(self, req: STTRequest, timeout_s: float) -> STTResult: ...
+    def resident_models(self) -> Collection[str]: ...
+    def release_models(self) -> None: ...
     def shutdown(self) -> None: ...
 
 
@@ -3407,6 +3451,12 @@ class InlineExecutor:
     async def transcribe(self, req: STTRequest, timeout_s: float) -> STTResult:
         return await asyncio.wait_for(asyncio.to_thread(self.provider.transcribe, req), timeout=timeout_s)
 
+    def resident_models(self) -> Collection[str]:
+        return ()
+
+    def release_models(self) -> None:
+        return None
+
     def shutdown(self) -> None:
         return None
 
@@ -3414,13 +3464,15 @@ class InlineExecutor:
 class PoolExecutor:
     """faster-whisper をワーカープロセスで実行する（基本設計 §5.1）。ワーカーは DB を触らない。
 
-    プールは壊れたら作り直す（基本設計 §5.1「プールの再生成が必要」）。作り直すのは次の 2 つの場合：
+    プールは壊れたら作り直す（基本設計 §5.1「プールの再生成が必要」）。壊れたとみなすのは次の 2 つの場合：
     - タイムアウト：実行中のタスクは cancel できない。放置すると固まった推論がワーカーと GPU を握り続け、
       ワーカーが 1 本なら後続のジョブも順番待ちのままタイムアウトする。
     - ワーカーの異常終了（OS のメモリ不足による kill、ネイティブ層のクラッシュ）：ProcessPoolExecutor は
       BrokenProcessPool になり、以後の submit がすべて失敗する。
     作り直しは同じプールを使っていた他のジョブも巻き込む（max_workers が 2 のとき）。巻き込まれた側は
     原因ではないので OOM にせず、通常の再試行（INTERNAL）にする。
+
+    壊れていなくても、待機中のワーカーが抱えるモデルのメモリを空けるために作り直すことがある（release_models。重ねない要約の前に Runner が呼ぶ）。
     """
 
     def __init__(self, max_workers: int, fn: Callable[[STTRequest], STTResult] | None = None) -> None:
@@ -3430,7 +3482,8 @@ class PoolExecutor:
         self._fn = fn                    # spawn で渡すので、モジュールのトップレベル関数であること
         self._max_workers = max_workers
         self._pool = self._new_pool()
-        self.recycle_count = 0           # 作り直した回数（doctor・テスト用）
+        self._resident: set[str] = set()  # 今のプールに渡したモデル（resident_models）
+        self.recycle_count = 0           # 作り直した回数（release_models を含む。doctor・テスト用）
 
     def _new_pool(self) -> ProcessPoolExecutor:
         import multiprocessing as mp
@@ -3438,6 +3491,7 @@ class PoolExecutor:
 
     async def transcribe(self, req: STTRequest, timeout_s: float) -> STTResult:
         pool = self._pool
+        self._resident.add(req.model_name)   # 結果を待たずに記録する。推論が失敗しても、読み込んだモデルはワーカーに残る
         loop = asyncio.get_running_loop()
         try:
             return await asyncio.wait_for(loop.run_in_executor(pool, self._fn, req), timeout=timeout_s)
@@ -3456,9 +3510,22 @@ class PoolExecutor:
         if pool is not self._pool:
             return False
         self._pool = self._new_pool()
+        self._resident = set()
         self.recycle_count += 1
         _stop_pool(pool)
         return True
+
+    def resident_models(self) -> Collection[str]:
+        """ワーカーが抱えている可能性のあるモデル（今のプールに渡したもの全部）。ワーカーは最後に使った 1 つをジョブの後も手放さない（FasterWhisperProvider）。"""
+        return frozenset(self._resident)
+
+    def release_models(self) -> None:
+        """ワーカーを止めてモデルのメモリを空ける。次の STT は新しいワーカーで読み直す。STT が走っていないときに呼ぶ（走っていれば巻き込む）。
+
+        止めるのを待たない（呼び出し側はイベントループ）。メモリは、OS がプロセスを片付けたときに空く
+        """
+        if self._resident:
+            self._recycle(self._pool)
 
     def shutdown(self) -> None:
         _stop_pool(self._pool)           # 推論の途中でもサーバーの終了を待たせない（未完了のジョブは次の起動で Sweeper が戻す）
@@ -3584,7 +3651,7 @@ class FasterWhisperProvider(STTProvider):
 
 ## 16.4 Overlap `stt/overlap.py`
 
-基本設計 §10.3。前 Chunk 末尾 3 秒（`overlap_ms`）を連結し、結果のうち実際に付けた長さ（`prefix_ms`。前 Chunk が短ければその長さ、前 Chunk が無い・読めない・打ち切った・読み取りの枠が無かったときは 0）に完全に収まるセグメント（`end_ms <= prefix_ms`）を捨て、残りを `chunk_start_ms - prefix_ms` だけずらして絶対時刻に補正する。`prefix_ms` が 0 なら、捨てるのは長さ 0 で時刻 0 に終わるセグメントだけで、時刻もずらさない。
+基本設計 §10.3。前 Chunk 末尾 3 秒（`overlap_ms`）を連結し、結果のうち実際に付けた長さ（`prefix_ms`。前 Chunk が短ければその長さで、1 ms 未満の端数は付けない。前 Chunk が無い・読めない・打ち切った・読み取りの枠が無かったときは 0）に完全に収まるセグメント（`end_ms <= prefix_ms`）を捨て、残りを `chunk_start_ms - prefix_ms` だけずらして絶対時刻に補正する。`prefix_ms` が 0 なら、捨てるのは長さ 0 で時刻 0 に終わるセグメントだけで、時刻もずらさない。
 
 ```python
 # minutes_local/stt/overlap.py
@@ -3608,11 +3675,11 @@ class AbsoluteSegment:
 
 
 def build_input(prev_pcm: bytes | None, cur_pcm: bytes, overlap_ms: int) -> tuple[bytes, int]:
-    """(STT 入力 PCM, 先頭に付いた Overlap の長さ ms)。前 Chunk が短ければあるだけ付ける。"""
+    """(STT 入力 PCM, 先頭に付いた Overlap の長さ ms)。前 Chunk が短ければあるだけ付ける。1ms 未満の端数は付けない（返す長さと付けた長さをそろえる）。"""
     if prev_pcm is None or overlap_ms <= 0:
         return cur_pcm, 0
     tail_bytes = min(len(prev_pcm), overlap_ms * BYTES_PER_MS)
-    tail_bytes -= tail_bytes % 2
+    tail_bytes -= tail_bytes % BYTES_PER_MS
     return prev_pcm[len(prev_pcm) - tail_bytes:] + cur_pcm, tail_bytes // BYTES_PER_MS
 
 
@@ -3707,7 +3774,6 @@ class FakeVADProvider(VADProvider):
 """Silero VAD（ONNX）。基本設計 §13.1。CPU で実行し、モデル未配置なら呼び出し側が skipped 扱いにする。"""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
@@ -3718,21 +3784,19 @@ CONTEXT = 64
 WINDOW_MS = WINDOW * 1000 / 16000
 
 
-def voiced_windows(probs: list[float], threshold: float, min_speech_ms: int) -> int:
-    """threshold 以上が min_speech_ms 以上続いた区間の、窓の数の合計（基本設計 §13.1）。
+def voiced_windows(probs: list[float], threshold: float, min_speech_ms: int, last: float = 1.0) -> float:
+    """threshold 以上が min_speech_ms 以上続いた区間の、窓の数の合計（基本設計 §13.1）。last は最後の窓のうち音声が占める割合（0 で埋めた分を除く）。
 
     区間が min_speech_ms に届いたら、届くまでの窓も含めて全部数える。届いた後の窓だけを数えると、512ms の発話が 320ms になり、
-    min_voiced_ms（500ms）に届かず無音と判定される。要る窓の数は切り上げる（切り捨てると、224ms の区間が 250ms 以上とみなされる）
+    min_voiced_ms（500ms）に届かず無音と判定される。届いたかは長さで比べる（窓の数で比べると、短い最後の窓を含む 240ms の区間が 256ms とみなされる）
     """
-    min_run = max(1, math.ceil(min_speech_ms / WINDOW_MS))
-    total = run = 0
-    for p in probs:
-        run = run + 1 if p >= threshold else 0
-        if run == min_run:
-            total += min_run
-        elif run > min_run:
-            total += 1
-    return total
+    runs = [0.0]        # 続いた区間ごとの長さ（窓の数）
+    for i, p in enumerate(probs):
+        if p >= threshold:
+            runs[-1] += last if i == len(probs) - 1 else 1.0
+        else:
+            runs.append(0.0)
+    return sum((r for r in runs if r * WINDOW_MS >= min_speech_ms), 0.0)
 
 
 class SileroVADProvider(VADProvider):
@@ -3752,18 +3816,19 @@ class SileroVADProvider(VADProvider):
         context = np.zeros((1, CONTEXT), dtype=np.float32)
         sr = np.array(16000, dtype=np.int64)
         probs: list[float] = []
-        for start in range(0, len(audio) - WINDOW + 1, WINDOW):
-            frame = audio[start:start + WINDOW][None, :]
+        for start in range(0, len(audio), WINDOW):
+            frame = audio[start:start + WINDOW]
+            frame = np.pad(frame, (0, WINDOW - len(frame)))[None, :]   # 最後の短い窓は 0 で埋める。捨てると、500ms の発話が 480ms になる
             x = np.concatenate([context, frame], axis=1)
             out, state = self._sess.run(None, {"input": x, "state": state, "sr": sr})
             context = frame[:, -CONTEXT:]
             probs.append(float(out[0][0]))
-        voiced = voiced_windows(probs, self.threshold, self.min_speech_ms)
-        ratio = voiced / len(probs) if probs else 0.0
+        voiced = voiced_windows(probs, self.threshold, self.min_speech_ms, last=(len(audio) % WINDOW or WINDOW) / WINDOW)   # 埋めた分は数えない
+        ratio = voiced * WINDOW / len(audio) if probs else 0.0
         return VADResult(voiced * WINDOW_MS >= self.min_voiced_ms, round(ratio, 4))
 ```
 
-音声区間の集計（`voiced_windows`）は基本設計 §13.1 のとおり、`min_speech_ms` 以上続いた区間の窓を先頭から全部数え、要る窓の数は切り上げる。区間が届いた後の窓だけを数えると、512ms の発話が 320ms になり、`min_voiced_ms`（500ms）に届かず無音と判定されて文字起こしから落ちる。切り捨てると、224ms の区間が 250ms 以上とみなされる。集計は numpy・onnxruntime に依らない関数に分け、§23.8.2 で確かめる。
+音声区間の集計（`voiced_windows`）は基本設計 §13.1 のとおり、`min_speech_ms` 以上続いた区間の窓を先頭から全部数え、届いたかは長さで比べる。区間が届いた後の窓だけを数えると、512ms の発話が 320ms になり、`min_voiced_ms`（500ms）に届かず無音と判定されて文字起こしから落ちる。512 サンプルに満たない最後の音声は、0 で埋めてモデルに渡し、長さは実際の音声の分だけ数える（`last`）。捨てるとちょうど 500ms の発話が 480ms になり、埋めた分まで数えると 240ms の区間が 256ms とみなされる。集計は numpy・onnxruntime に依らない関数に分け、§23.8.2 で確かめる。
 
 Silero の ONNX 入出力名（`input` / `state` / `sr`）と窓長はモデルのバージョンに依存する。上記は v5 系を前提としており、配置したモデルのバージョンを `doctor` で確認する（§3 の「断定しない」事項に追加）。
 
@@ -4426,9 +4491,11 @@ _TIME_OF_DAY_JA = r"(?:午前|午後)"
 # 時間帯は時刻の後に試す（「午後5時」は時刻として取り、数字の続かない「午後」だけが時間帯になる）。
 # 数字と数字の間の区切りは、照合する文字列（_hint_text）に空白 1 つで残るので、空白も挟んでよい（「2026/12/1 7pm」）。
 # 文の終わり（「。」「！」「？」）は改行で残るので挟めない（「明日？午後5時」「11/20。17:00」は別々の表現になる）
+# 数字の時刻の前の「at」も挟んでよい（「11/20 at 5pm」「11/20 at 17:00」。英語の日の _EN_DAY_TIME と同じ）。挟めないと日付と時刻に分かれ、別の句の日付と時刻
+# （「reviews it 11/20 and calls at 5pm」）を寄せ集めて deadline の「11/20 at 5pm」を裏付け、quote の「11/20 at 5pm」が時刻だけの「5pm」も裏付けてしまう
 # 英語の時刻は後ろに英字が続かないところで終わる（_EN_DEADLINE_HINTS の語の境目と同じ）。続けて当てると「明日5pmish」の「5pm」を切り出し、
 # 「5pmish」が deadline の「明日5pm」を裏付けてしまう。後ろの数字は見ない（_hint_text は区切りを落とすので、「5pm、11月…」の数字が続く）
-_TIME_SUFFIX = rf"(?: ?の?(?:{_TIME_EN}(?![a-z])|{_TIME}|{_TIME_OF_DAY_JA}))?"
+_TIME_SUFFIX = rf"(?: ?の?(?:(?:at ?(?=\d))?(?:{_TIME_EN}(?![a-z])|{_TIME})|{_TIME_OF_DAY_JA}))?"
 _WEEKDAYS_EN = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
 # 英語の日（曜日・週と曜日の組・tomorrow）。後ろに時刻を付けてよい
 _EN_DAY = (
@@ -4531,8 +4598,8 @@ _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
 # 正規化前の quote（_spaced）で、日付・日本語の曜日・相対の月と日・相対の月の時期・週末・相対の日・相対の年・相対の週と月の後ろに付いた英語の時刻（「11/20 5pm」「金曜日の 5pm」「明日 5pm」「来月 5pm」）。
 # 日本語・数字の表現を切り出す文字列（_hint_text）では日付と 1 つの表現（「11/20 5pm」）になるので、_quote_hints は英語の表現を切り出す前にこの時刻を
 # 落とす。落とさないと、同じ時刻が時刻だけの表現（「5pm」）としても数えられ、quote の「11/20 5pm」が deadline の「5pm」を裏付けてしまう。
-# 区切りは _spaced で空白 1 つになり、「の」は挟んでよい（_TIME_SUFFIX と同じ）。「at」を挟んだもの（「11/20 at 5pm」）は日付に付かない
-_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?){_TIME_EN}")
+# 区切りは _spaced で空白 1 つになり、「の」と「at」は挟んでよい（_TIME_SUFFIX と同じ。「11/20 at 5pm」の「5pm」も日付に付いた時刻）
+_ATTACHED_TIME_EN = re.compile(rf"((?:{_DATE}|{_NUM_WEEK_JA}|{_DAY_JA}|{_MONTH_DAY_JA}|{_MONTH_PERIOD_JA}|{_WEEK_END_JA}|{_REL_DAY_JA}|{_REL_YEAR_JA}|{_REL_PERIOD_JA}) ?(?:の ?)?(?:at ?)?){_TIME_EN}")
 # 期限の表現を切り出した残りの、組にならなかった英語の修飾（normalize 済みで空白が無い。_deadline_supported）。
 # 週・月・年（「next month 5pm」「this year」）と時間帯（「friday afternoon」の「afternoon」）は表現として切り出さないので、
 # 残っていれば deadline 全体を句として求める（時間帯を落とすと、quote の「friday morning」が「friday afternoon」を裏付ける）。
@@ -4544,15 +4611,20 @@ _EN_UNPAIRED_QUALIFIER = re.compile(r"(?:next|this|last)(?:week|month|year)|morn
 _MONTHS_EN = {name[:3]: name for name in ("january", "february", "march", "april", "may", "june", "july", "august",
                                           "september", "october", "november", "december")}
 _MONTH_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_MONTHS_EN.values())}|{'|'.join(_MONTHS_EN)}|sept)(?![a-z])")
+# 英語の略記の曜日（「Fri. 5pm」の「Fri」）。期限の表現には足さない（切り出すのは空白の無い文字列なので、「month」の「mon」に当たる）。
+# 切り出した時刻・日付だけで比べると、quote の「Mon. 5pm」が deadline の「Fri. 5pm」を裏付けるので、月名と同じく deadline 全体を句として求める
+_WEEKDAY_ABBREVIATIONS_EN = ("mon", "tue", "tues", "wed", "weds", "thu", "thur", "thurs", "fri", "sat", "sun")
+_WEEKDAY_ABBR_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_WEEKDAY_ABBREVIATIONS_EN)})(?![a-z])")
 _ORDINAL_EN = re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])")
 _AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
 
-# 数字と数字の間の区切り（空白・「の」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる。
+# 数字と数字の間の区切り（空白・「の」・時刻の前の「at」。_hint_text が残した空白）。_hint_key が空白 1 つにそろえる。
+# 「at」を区切りとして残さず落とすと、「12/1 at 17:00」が「12/117:00」になり、「12/11 at 7:00」と同じ形になる
 # 切り出した表現の中の空白は続かない（_hint_text・_spaced が 1 つにそろえてある）ので、空白は 1 つだけ見る
-_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s?の\s?|\s)(?=[0-9])")
+_DIGIT_JOINER = re.compile(r"(?<=[0-9])(?:\s?(?:の|at)\s?|\s)(?=[0-9])")
 
 
 def _hint_key(hint: str) -> str:
@@ -4662,7 +4734,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「明日確認し、明後日午後5時に提出」の「明日」と時刻、「今年度末午後5時に確認し、来年度末に提出」の別の年の時刻、
     「今月午後5時に確認し、来月に提出」の別の月の時刻では通らない。
     部分文字列で比べると、「next week」が「next weekend」の、「end of month」が「end of monthly」の先頭に当たる。
-    期限の表現として切り出せない日付（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、曜日に添えた日「来週金曜(20日)」）が残る
+    期限の表現として切り出せない日付（英語の月名の日付「Friday, November 20」、序数「Friday the 20th」、略記の曜日「Fri. 5pm」、曜日に添えた日「来週金曜(20日)」）が残る
     deadline も、表現のすべてに加えて deadline 全体が句として現れることを求める（_has_unmatched_date。曜日だけで比べると、quote の
     「Friday, November 27」が通る）。月名の略記・序数・時刻の前の「at」の違いは問わない（_plain_dates）。
     quote は正規化前のもの（正規化は空白を落とし、語の境目が分からなくなる）。
@@ -4691,9 +4763,9 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
 
 
 def _has_unmatched_date(deadline: str) -> bool:
-    """期限の表現を切り出した残りに、数字か英語の月名があるか。あれば、切り出した表現（曜日・時刻）だけでは日付を確かめていない。"""
+    """期限の表現を切り出した残りに、数字か、英語の月名・略記の曜日（「Fri.」）があるか。あれば、切り出した表現（曜日・時刻）だけでは日付を確かめていない。"""
     rest = _DEADLINE_HINTS.sub(" ", _hint_text(deadline))
-    return re.search(r"[0-9]", rest) is not None or _MONTH_EN.search(_spaced(deadline)) is not None
+    return re.search(r"[0-9]", rest) is not None or any(p.search(_spaced(deadline)) for p in (_MONTH_EN, _WEEKDAY_ABBR_EN))
 
 
 def _plain_dates(text: str) -> str:
@@ -4722,8 +4794,9 @@ def _quote_hints(quote: str) -> set[str]:
 
 def _is_japanese_hint(hint: str) -> bool:
     """日本語・数字の表現か。英字を含むものは英語の表現（_EN_DEADLINE_HINTS が語の境目つきで切り出す）。
-    日付の後ろの英語の時刻（「11月20日5pm」）だけは日付と 1 つの表現なので、英字として数えない（時刻だけの「5pm」は英語の表現）。"""
-    rest = _TRAILING_TIME_EN.sub("", hint)
+    日付の後ろの英語の時刻（「11月20日5pm」）と時刻の前の「at」（「11/20at17:00」）だけは日付と 1 つの表現なので、英字として数えない
+    （時刻だけの「5pm」は英語の表現）。"""
+    rest = _TRAILING_TIME_EN.sub("", re.sub(r"at ?(?=\d)", " ", hint))
     return rest != "" and not re.search(r"[a-z]", rest)
 
 
@@ -4731,8 +4804,9 @@ def _is_japanese_hint(hint: str) -> bool:
 _SEPARATORS = re.compile(r"[。、，．,.!?！？「」()（）\[\]【】…・\s　]+")
 
 
-# 数字と数字の間にある区切り（_SEPARATORS と同じ文字の並び）。_hint_text が空白 1 つで残す
-_DIGIT_GAP = re.compile(r"(?<=[0-9])[。、，．,.!?！？「」()（）\[\]【】…・\s　]+(?=[0-9])")
+# 数字と数字の間と、「am」「pm」と英字の間にある区切り（_SEPARATORS と同じ文字の並び）。_hint_text が空白 1 つで残す。
+# 後者を落とすと、「11/20 at 5pm sharp」が「5pmsharp」になり、時刻が語の境目で終わらない（_TIME_SUFFIX の「5pmish」と見分けられない）
+_DIGIT_GAP = re.compile(rf"(?<=[0-9]){_SEPARATORS.pattern}(?=[0-9])|(?<=[ap]m){_SEPARATORS.pattern}(?=[a-z])")
 
 
 # 文の終わり（NFKC 後。「！」「？」は半角に、半角の「｡」は「。」になる）。
@@ -4745,7 +4819,7 @@ _PERIOD = re.compile(r"([a-z]{0,6})\.(?=[\"'”’)\]」』]{0,8}(?:\s|$)|(?<=[a
 _DOTTED_AM_PM = re.compile(r"(?<=\d)(\s{0,3})([ap])\.\s{0,3}m(?:\.|(?![a-z0-9]))")
 # 「.」を付けて書く略記：月名と曜日。1 文字の語（「p.m.」の「m」）も略記として扱う。「may」は略記ではなく月名そのものなので除く
 _ABBREVIATIONS_EN = (frozenset(_MONTHS_EN) - frozenset(_MONTHS_EN.values())) | frozenset(
-    ("sept", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"))
+    ("sept", *_WEEKDAY_ABBREVIATIONS_EN))
 
 
 def _sentences(text: str) -> list[str]:
@@ -4762,7 +4836,7 @@ def _sentences(text: str) -> list[str]:
 
 
 def _hint_text(text: str) -> str:
-    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間の区切りを空白 1 つで残す。
+    """期限の表現を切り出す文字列。normalize と同じ形にし、文の終わりを改行 1 つで、数字と数字の間・英語の時刻と英字の間の区切りを空白 1 つで残す。
 
     normalize は区切りを落とすので、「2026/12/1 7pm」が「2026/12/17pm」になり、日と時刻の数字がつながって 17 日と読める
     （quote の「2026/12/17」が裏付けてしまう）。「12/1 17:00」も「12/117:00」になり「12/11」と「7:00」に切れる。
@@ -5257,19 +5331,20 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], bytes], what: str) -> bytes:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（CHUNK_READ_MAX_WORKERS）は読み取りのスレッドが実際に終わったときに返す。枠が無ければ読み取りを始めずに ReadSlotBusyError にする
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
     確かめ直しの _recheck_stored_pcm の枠が無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。
     ただし handle_transcribe が Overlap に使う前の Chunk の読み取りは、打ち切りと同じく呼び出し側が捕まえて Overlap なしで続ける（再試行しない）。
     fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
-    slots = _read_slots   # 返す先を取った時点のものに固定する
+    slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
     if not slots.acquire(blocking=False):
         raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:
@@ -6733,6 +6808,7 @@ from .config import Settings
 from .db import repo
 from .db.connection import Database
 from .db.migrate import migrate
+from .hw import tiers
 from .hw.detect import Hardware, detect
 from .jobs.context import AppContext
 from .jobs.selection import select_models
@@ -6895,7 +6971,9 @@ async def build_context(settings: Settings, *, stt_provider: STTProvider | None 
     if llm_provider is None:
         from .llm.ollama_provider import OllamaProvider
         th = settings.thresholds
-        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, th.llm_read_timeout_s)
+        # 区分は select_models と同じ規則で決める（Provider はモデルの一覧を取るのに要るので、選定より先に作る）
+        read_timeout_s = th.llm_read_timeout_cpu_s if tiers.classify(hw) == "cpu_only" else th.llm_read_timeout_s
+        llm_provider = OllamaProvider(settings.ollama_base_url, th.llm_connect_timeout_s, read_timeout_s)
     # None = 届かない（Ollama 未起動）、[] = 届くがモデルがない。起動は止めず、後で選び直す（jobs/selection.py）
     listed = await llm_provider.list_models()
     models = select_models(settings, hw, listed or [], listed is not None)
@@ -9323,7 +9401,7 @@ from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
 from minutes_local.hw.tiers import SttCandidate
-from minutes_local.jobs import handlers, sweeper
+from minutes_local.jobs import handlers, pipeline, sweeper
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.retry import JobError, JobTimeoutError, OOMError, ReadSlotBusyError, decide, InvalidAudioError, ModelMissingError, normalize_exception
 from minutes_local.jobs.runner import JobRunner
@@ -9416,6 +9494,82 @@ async def test_resume_finalized_skips_meeting_when_file_check_raises(client: htt
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").status == "finalized"
         assert repo.list_jobs(conn, "m-1") == []
+
+
+async def test_resume_finalized_checks_files_off_the_event_loop_and_skips_stalled_reads(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """起動時の照合は、イベントループの外のデーモンのスレッドで読み、止まった読み取りは打ち切ってその会議だけを残す。
+
+    ループで読むと、止まった記憶装置（取り外し中など）でサーバーがいつまでも起動しない。枠はジョブの読み取りと分ける（止まった照合が VAD・STT を止めない）
+    """
+    # Arrange: 確定済みの会議 2 つ。先の会議の録音は、読み取りが止まる
+    for mid in ("m-1", "m-2"):
+        await create_meeting(client, mid)
+        for seq in range(2):
+            await put_chunk(client, mid, seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE meetings SET status = 'finalized'")
+    release = threading.Event()
+    readers: list[threading.Thread] = []
+    stalled: list[str] = []
+    real_sha256 = pipeline.sha256_file
+
+    def sha256_or_stall(path: Path) -> str:
+        readers.append(threading.current_thread())
+        if "m-2" in path.parts:
+            return real_sha256(path)
+        stalled.append(path.parts[-3])
+        release.wait(5)
+        raise OSError("stalled read")
+    monkeypatch.setattr(pipeline, "sha256_file", sha256_or_stall)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sweeper, "_resume_read_slots", threading.BoundedSemaphore(sweeper.RESUME_READ_MAX_WORKERS))
+    job_slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(handlers, "_read_slots", job_slots)
+    try:
+        # Act
+        resumed = await asyncio.wait_for(resume_finalized(ctx.db, ctx.settings.data_dir), 10)
+        # Assert: 止まった会議は 1 件目で打ち切り、残りの Chunk を読み始めない。無事な会議は進める
+        assert resumed == 1 and stalled == ["m-1"]
+        assert all(t is not threading.main_thread() and t.daemon for t in readers)
+        assert job_slots.acquire(blocking=False)      # ジョブの読み取りの枠は使っていない
+        with ctx.db.read() as conn:
+            assert [repo.get_meeting(conn, m).status for m in ("m-1", "m-2")] == ["finalized", "transcribing"]
+            # 無事かどうか分からないだけなので、欠損とは記録しない
+            assert all(c.save_status != "missing" for c in repo.list_chunks(conn, "m-1"))
+    finally:
+        release.set()
+
+
+async def test_resume_finalized_stops_starting_reads_when_its_slots_are_stalled(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """止まった読み取りが枠を埋めたら、残りの会議は読み始めずに次の起動へ回す（会議の数だけスレッドと待ち時間を増やさない）。"""
+    # Arrange: 枠は 1 つ。どの会議の録音も読み取りが止まる
+    for mid in ("m-1", "m-2", "m-3"):
+        await create_meeting(client, mid)
+        await put_chunk(client, mid, 0, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE meetings SET status = 'finalized'")
+    release = threading.Event()
+    started: list[bool] = []
+
+    def stall(_path: Path) -> str:
+        started.append(True)
+        release.wait(5)
+        raise OSError("stalled read")
+    monkeypatch.setattr(pipeline, "sha256_file", stall)
+    monkeypatch.setattr(handlers, "CHUNK_READ_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(sweeper, "_resume_read_slots", threading.BoundedSemaphore(1), raising=False)
+    try:
+        # Act
+        resumed = await asyncio.wait_for(resume_finalized(ctx.db, ctx.settings.data_dir), 10)
+    finally:
+        release.set()
+    # Assert
+    assert (resumed, started) == (0, [True])
+    with ctx.db.read() as conn:
+        skipped = conn.execute("SELECT amount FROM usage_metrics WHERE metric = 'resume_finalized_skipped'").fetchall()
+        assert [r[0] for r in skipped] == [3]
 
 
 def test_retry_decisions() -> None:
@@ -11337,6 +11491,18 @@ def test_build_input_prepends_tail_and_reports_prefix() -> None:
     assert build_input(None, cur, 3000) == (cur, 0)
 
 
+def test_build_input_prefix_is_a_whole_number_of_milliseconds() -> None:
+    """付けた Overlap の長さと、返す ms が一致する。前 Chunk の端数（1ms 未満のサンプル）を付けると、切り捨てた分だけ時刻がずれる。"""
+    # Arrange: 前 Chunk は 500ms と 15 サンプル（1ms = 16 サンプル）
+    prev = b"\x00\x00" * 15 + b"\x02\x00" * 8000
+    cur = b"\x01\x00" * 16000
+    # Act
+    joined, prefix_ms = build_input(prev, cur, 3000)
+    # Assert: 端数は先頭（古い側）から落とし、今の Chunk に接する末尾を残す
+    assert prefix_ms == 500 and joined == b"\x02\x00" * 8000 + cur
+    assert build_input(b"\x00\x00" * 15, cur, 3000) == (cur, 0)      # 1ms に満たなければ付けない
+
+
 def test_to_absolute_drops_prefix_only_segments_and_shifts() -> None:
     segs = [STTSegment(0.5, 2.5, "前 Chunk 担当", -0.1, 0.0),
             STTSegment(2.0, 4.0, "境界跨ぎ", -0.1, 0.0),
@@ -12601,6 +12767,61 @@ def test_shared_weekday_does_not_hide_a_different_calendar_date(deadline: str, q
     assert _deadline_supported(deadline, quote) is supported
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 時刻・日付が同じでも、略記の曜日が違う・quote に無いなら通さない
+    ("Fri. 5pm", "Suzuki will submit it Mon. 5pm", False),
+    ("Fri 5pm", "Suzuki will submit it by 5pm", False),
+    ("Thurs. 17:00", "Suzuki will submit it Tues. 17:00", False),
+    ("Fri. 11/20", "Suzuki will submit it by Mon. 11/20", False),
+    ("Weds. 5pm", "Suzuki will submit it Mon. 5pm", False),
+    ("next Fri 5pm", "Suzuki will submit it this Fri 5pm", False),
+    # 別の句の曜日と時刻を寄せ集めない
+    ("Fri. 5pm", "Suzuki reviews it Fri. 9am and submits it Mon. 5pm", False),
+    # 同じ書き方なら、「.」の有無・大文字小文字・「at」を問わない
+    ("Fri. 5pm", "Suzuki will submit it by Fri. 5pm", True),
+    ("Fri. 5pm", "Suzuki will submit it fri at 5 p.m.", True),
+    ("Fri. 11/20", "Suzuki will submit it by Fri, 11/20.", True),
+    ("Weds. 5pm", "Suzuki will submit it by Weds. 5pm", True),
+    # 語の一部の並び（「monthly」の「mon」）は曜日ではない
+    ("5pm monthly sync", "Suzuki will submit it at the monthly sync, 5pm", True),
+])
+def test_abbreviated_weekday_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """期限の表現として切り出せない略記の曜日（「Fri.」）が残る deadline は、曜日も quote に求める（段 5）。時刻だけで比べると別の曜日が通る。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の日付と時刻を寄せ集めない
+    ("11/20 at 5pm", "Suzuki reviews it 11/20 and calls at 5pm", False),
+    ("11/20 at 17:00", "鈴木さんが11/20に確認し、17:00に提出", False),
+    ("11/20 at 5pm", "Suzuki submits it 11/20 at 9am, then calls at 5pm", False),
+    ("2026-12-01 at 5pm", "Suzuki submits it 2026-12-01 at 9am, reviews it 5pm", False),
+    # 日付に付いた時刻は、時刻だけの期限を裏付けない（「at」の無い形と同じ）
+    ("5pm", "Suzuki will submit it by 11/20 at 5pm", False),
+    ("17:00", "Suzuki will submit it by 11/20 at 17:00", False),
+    # 「at」を落とすとき、日と時刻の数字をつなげない
+    ("12/1 at 17:00", "Suzuki will submit it by 12/11 at 7:00", False),
+    ("2026/12/1 at 7pm", "Suzuki will submit it by 2026/12/17", False),
+    # 長い語の中の時刻は切り出さない
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pmish", False),
+    # 日付と時刻の組が揃っていれば、「at」の有無を問わない
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pm.", True),
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 5pm", True),
+    ("11/20 5pm", "Suzuki will submit it by 11/20 at 5 p.m.", True),
+    ("11/20 at 17:00", "Suzuki will submit it by 11/20 at 17:00", True),
+    ("2026-12-01 at 5pm", "Suzuki will submit it by 2026-12-01 at 5pm", True),
+    ("11月20日 at 5pm", "鈴木さんが11月20日 5pmに提出", True),
+    ("金曜 at 17:00", "鈴木さんが金曜 at 17:00に提出", True),
+    ("11/20 at 午後5時", "鈴木さんが11/20 at 午後5時に提出", True),
+    # 時刻の後ろに英語の語が続いても、時刻は語の境目で終わる
+    ("11/20 at 5pm", "Suzuki will submit it by 11/20 at 5pm sharp", True),
+    ("11/20 5pm", "Suzuki will submit it by 11/20 5 p.m. and call", True),
+])
+def test_numeric_date_and_time_joined_by_at_are_one_expression(deadline: str, quote: str, supported: bool) -> None:
+    """「11/20 at 5pm」も「11/20 5pm」と同じ 1 つの表現（段 5）。別々に切り出すと、別の句の日付と時刻で通り、時刻だけの期限も裏付ける。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_english_deadline_hints_need_word_boundaries_in_the_quote() -> None:
     """英語の期限の表現は、quote の中で語として現れるときだけ数える。正規化で空白が落ちて別の語にまたがった並びは数えない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:
@@ -13138,6 +13359,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from minutes_local.bootstrap import build_context
+from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
@@ -13148,7 +13371,7 @@ from minutes_local.jobs.handlers import HANDLERS
 from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
                                       is_oom_message)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
-from minutes_local.jobs.selection import refresh_llm, refresh_stt, select_models
+from minutes_local.jobs.selection import may_overlap, refresh_llm, refresh_stt, select_models
 from minutes_local.jobs.sweeper import sweep_once
 from minutes_local.llm.caveats import caveats_for
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -13161,7 +13384,7 @@ from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
 from minutes_local.stt.provider import STTRequest, STTResult
 from minutes_local.vad import silero_provider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import CPU_HW, create_meeting, finalize, put_chunk, sine_pcm
 
 GIB = 1024 ** 3
 
@@ -13269,6 +13492,50 @@ async def test_concurrency_follows_the_selected_llm(ctx: AppContext, llm_provide
     assert (at_startup, after_stt, ctx.models.allow_concurrent_stt_and_llm) == (allowed, allowed, allowed)
 
 
+@pytest.mark.parametrize(("vram_gib", "workers", "llm", "allowed"), [
+    (12, None, "llama2:13b", False),       # 12 - 3 × 2 本 = 6 GiB に 8 GiB は載らない（1 本分だけ引くと 9 GiB で載ってしまう）
+    (12, None, "llama3.1:8b", True),       # 6 GiB に 5 GiB
+    (16, None, "llama2:13b", True),
+    (12, 1, "llama2:13b", True),           # 1 本なら 9 GiB 残る
+    (16, 4, "llama3.1:8b", False),         # 設定で 4 本にした
+])
+async def test_overlap_counts_every_resident_stt_worker(ctx: AppContext, vram_gib: int, workers: int | None, llm: str, allowed: bool) -> None:
+    """ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さない。重ねてよいかは、全部の本数分を引いた残りで決める。"""
+    # Arrange: large-v3（目安 3 GiB）を配置した GPU（gpu_large。既定の本数は 2）
+    model = models_dir.whisper_model_dir(ctx.settings.models_dir, "large-v3")
+    model.mkdir(parents=True)
+    (model / "model.bin").write_bytes(b"x")
+    if workers is not None:
+        ctx.settings = ctx.settings.with_overrides({"max_concurrent_stt": workers})
+    # Act
+    selected = select_models(ctx.settings, _cuda(vram_gib), [llm], True)
+    # Assert
+    assert selected.stt is not None and (selected.stt.name, selected.max_concurrent_stt) == ("large-v3", workers or 2)
+    assert selected.allow_concurrent_stt_and_llm is allowed
+
+
+@pytest.mark.parametrize(("hardware", "expected_s"), [
+    (CPU_HW, 1800.0),
+    (_cuda(4), 600.0),
+    (Hardware(gpu=GpuInfo(True, "apple-silicon", 8 * GIB, "apple"), cpu_cores=8, total_memory_bytes=16 * GIB, free_disk_bytes=GIB), 600.0),
+], ids=["cpu_only", "gpu_small", "apple"])
+async def test_llm_read_timeout_follows_the_tier(settings: Settings, monkeypatch: pytest.MonkeyPatch, hardware: Hardware, expected_s: float) -> None:
+    """LLM の応答の上限は、GPU の無い区分だけ 1,800 秒（基本設計 §12.2）。600 秒で切ると、CPU で正常に進んでいる要約が時間切れを繰り返す。"""
+    # Arrange: 実際の Ollama には問い合わせない
+    async def no_models(_self: OllamaProvider) -> list[str]:
+        return []
+    monkeypatch.setattr(OllamaProvider, "list_models", no_models)
+    # Act
+    ctx = await build_context(settings, stt_provider=FakeSTTProvider(), vad_provider=FakeVADProvider(), hardware=hardware)
+    # Assert: 接続の上限は区分で変えない
+    try:
+        assert isinstance(ctx.llm, OllamaProvider)
+        assert (ctx.llm._timeout.read, ctx.llm._timeout.connect) == (expected_s, 10.0)
+    finally:
+        ctx.stt.shutdown()
+        ctx.db.close()
+
+
 @pytest.mark.parametrize("forced", models_dir.WHISPER_MODELS)
 def test_forced_stt_outside_the_tier_keeps_a_memory_estimate(forced: str) -> None:
     """区分の候補に無いモデルを指定しても、目安を 0 にしない。0 だと、大きい STT を「場所を取らない」とみなして LLM と重ねる。"""
@@ -13282,8 +13549,8 @@ def test_forced_large_stt_is_not_overlapped_beyond_the_vram_budget() -> None:
     hw = _cuda(7)
     stt = tiers.select_stt("gpu_medium", {"large-v3"}, None, "large-v3", "cuda")
     # Act / Assert: 8 GiB なら載る
-    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", hw, stt, 5 * GIB) is False
-    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", _cuda(8), stt, 5 * GIB) is True
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", hw, stt, 5 * GIB, 1) is False
+    assert tiers.allow_concurrent_stt_and_llm("gpu_medium", _cuda(8), stt, 5 * GIB, 1) is True
 
 
 @pytest.mark.parametrize(("llm", "small", "medium"), [
@@ -13313,6 +13580,51 @@ def test_voiced_windows_count_whole_runs(runs: list[int], voiced: int) -> None:
         probs += [0.9] * n + [0.1]
     # Act / Assert: 512 サンプル = 32ms の窓
     assert silero_provider.voiced_windows(probs, 0.5, 250) == voiced
+
+
+@pytest.mark.parametrize(("full", "last_samples", "voiced_ms"), [
+    (15, 320, 500.0),     # ちょうど 500ms の発話。最後の 20ms を捨てると 480ms になり、min_voiced_ms（500ms）に届かない
+    (7, 416, 250.0),      # 224 + 26ms = 250ms。min_speech_ms に届く
+    (7, 256, 0.0),        # 224 + 16ms = 240ms。窓の数（8）では 256ms とみなしてしまう
+    (0, 100, 0.0),
+])
+def test_last_partial_window_counts_only_its_audio(full: int, last_samples: int, voiced_ms: float) -> None:
+    """最後の短い窓は、0 で埋めた分を除いた音声の長さだけ数える（基本設計 §13.1）。"""
+    # Arrange
+    probs = [0.9] * (full + 1)
+    # Act
+    voiced = silero_provider.voiced_windows(probs, 0.5, 250, last=last_samples / silero_provider.WINDOW)
+    # Assert
+    assert voiced * silero_provider.WINDOW_MS == voiced_ms
+
+
+@pytest.mark.parametrize(("samples", "frames", "has_voice", "ratio"), [
+    (8000, 16, True, 1.0),                  # 500ms の発話。15.625 窓
+    (7999, 16, False, 1.0),                 # 500ms に 1 サンプル足りない。埋めた分を数えると 512ms になる
+    (8192, 16, True, 1.0),                  # 割り切れる長さでは、空の窓を足さない
+    (100, 1, False, 0.0),
+    (0, 0, False, 0.0),
+])
+def test_silero_reads_the_last_partial_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, samples: int, frames: int,
+                                              has_voice: bool, ratio: float) -> None:
+    """窓に満たない最後の音声も、0 で埋めてモデルに渡す（捨てない）。長さの判定には埋めた分を含めない。"""
+    np = pytest.importorskip("numpy")   # numpy は extras（stt / cuda）。無い環境では上の集計のテストだけを走らせる
+    # Arrange: どの窓も音声と答えるモデル
+    seen: list[object] = []
+
+    class Session:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        def run(self, _outputs: object, inputs: dict[str, object]) -> tuple[object, object]:
+            seen.append(inputs["input"])
+            return np.array([[0.9]], dtype=np.float32), inputs["state"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(SessionOptions=types.SimpleNamespace, InferenceSession=Session))
+    provider = silero_provider.SileroVADProvider(tmp_path / "silero_vad.onnx")
+    # Act
+    result = provider.detect(b"\x00\x40" * samples)
+    # Assert: モデルが受け取る形は、どの窓でも（文脈 + 窓）の固定長
+    assert (len(seen), result.has_voice, result.voiced_ratio) == (frames, has_voice, ratio)
+    assert all(x.shape == (1, silero_provider.CONTEXT + silero_provider.WINDOW) for x in seen)  # type: ignore[attr-defined]
 
 
 # ---- Ollama の呼び出し（127.0.0.1 の実サーバー） ----
@@ -13457,6 +13769,63 @@ async def test_pool_is_rebuilt_after_a_worker_crash() -> None:
         ex.shutdown()
 
 
+async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
+    """ワーカーはジョブが終わってもモデルを抱えたまま。どのモデルを読んだかを答え、手放した後は空になり、次の STT はそのまま走る。"""
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        ex.release_models()                                           # まだ何も読んでいなければ作り直さない
+        assert (set(ex.resident_models()), ex.recycle_count) == (set(), 0)
+        await ex.transcribe(_probe("ok"), 30.0)
+        assert set(ex.resident_models()) == {"ok"}
+        ex.release_models()
+        assert (set(ex.resident_models()), ex.recycle_count) == (set(), 1)
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """実行中・待機中の STT が無くても、前のジョブで読んだ大きいモデルを抱えたワーカーがあれば、その分を引いて決める。"""
+    # Arrange: 選定は small（0.5 GiB）で 8B 級（5 GiB）と重ねられる 6 GiB の GPU
+    ctx.hardware = _cuda(6)
+    ctx.models.tier, ctx.models.llm, ctx.models.allow_concurrent_stt_and_llm = tiers.classify(ctx.hardware), "llama3.1:8b", True
+    # Act / Assert: large-v3（3 GiB）の再実行が終わった後は、残り 3 GiB で載らない
+    monkeypatch.setattr(ctx.stt, "resident_models", lambda: frozenset({"small"}), raising=False)
+    assert may_overlap(ctx, [])
+    monkeypatch.setattr(ctx.stt, "resident_models", lambda: frozenset({"small", "large-v3"}), raising=False)
+    assert not may_overlap(ctx, [])
+
+
+@pytest.mark.parametrize(("overlap", "stt_status", "released"), [
+    (False, None, True), (True, None, False),
+    (False, "processing", False),          # 判定の間に状態が変わっても、走っている STT のワーカーは止めない
+])
+async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                            overlap: bool, stt_status: str | None, released: bool) -> None:
+    """重ねない設定では、STT が終わっていてもワーカーがモデルを抱えている。手放してから要約を始める（始めないと LLM の分が空かない）。"""
+    # Arrange
+    ctx.models.allow_concurrent_stt_and_llm = overlap
+    async with ctx.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
+        if stt_status is not None:
+            conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('stt','m','transcribe_chunk',?,1,1)",
+                         (stt_status,))
+    events: list[str] = []
+    monkeypatch.setattr(ctx.stt, "release_models", lambda: events.append("release"), raising=False)
+
+    async def summarize(_ctx: AppContext, _job: Job) -> str | None:
+        events.append("summary")
+        return None
+    runner = JobRunner(ctx, {"synthesize_minutes": summarize})
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["synthesize_minutes"])
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert events == (["release", "summary"] if released else ["summary"])
+
+
 @pytest.mark.parametrize("pinned_by", ["job", "meeting"])
 @pytest.mark.parametrize("stt_status", ["pending", "processing"])
 async def test_overlap_follows_the_model_the_job_will_load(ctx: AppContext, pinned_by: str, stt_status: str) -> None:
@@ -13466,7 +13835,7 @@ async def test_overlap_follows_the_model_the_job_will_load(ctx: AppContext, pinn
     ctx.hardware = _cuda(6)
     ctx.models.tier, ctx.models.llm = tiers.classify(ctx.hardware), "llama3.1:8b"
     ctx.models.stt = tiers.select_stt(ctx.models.tier, {"small"}, None, "small", "cuda")
-    ctx.models.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(ctx.models.tier, ctx.hardware, ctx.models.stt, 5 * GIB)
+    ctx.models.allow_concurrent_stt_and_llm = tiers.allow_concurrent_stt_and_llm(ctx.models.tier, ctx.hardware, ctx.models.stt, 5 * GIB, 1)
     assert ctx.models.allow_concurrent_stt_and_llm
     runner = JobRunner(ctx, {})
 
@@ -14534,11 +14903,14 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
 | AI 再生成 / Manual Notes 保護（revision の無い保存・削除した会議の revision で上書きしない） | `test_regenerate_creates_new_version_and_keeps_notes`、`test_notes_put_requires_a_revision`、`test_notes_of_a_recreated_meeting_do_not_accept_a_revision_of_the_deleted_one`、`test_first_save_of_a_deleted_meeting_does_not_enter_its_replacement`（前の会議の保存が先でも後でも） |
 | Reduce の要求も指示文を含めて予算に収め、段階を分けても、LLM を通さずにつないでも、根拠を失わない（§19.5） | `test_reduce_requests_stay_within_the_context_budget`、`test_reduce_prompt_asks_to_keep_every_piece_of_evidence` |
 | スキーマ不一致の再生成は 1 回だけ（ジョブの再試行を重ねない。基本設計 §9.4） | `test_schema_failure_is_regenerated_only_once`、`test_synthesize_schema_failure_twice_raises` |
-| 期限表現として切り出せない日付（月名・序数）が残る期限は、曜日が同じでも日付が違えば通さない（基本設計 §12.5 段 5） | `test_shared_weekday_does_not_hide_a_different_calendar_date` |
+| 期限表現として切り出せない日付（月名・序数）が残る期限は、曜日が同じでも日付が違えば通さない（基本設計 §12.5 段 5） | `test_shared_weekday_does_not_hide_a_different_calendar_date`、略記の曜日は `test_abbreviated_weekday_must_match_the_quote` |
+| 数字・日本語の日付と時刻の間の「at」の有無を問わず 1 つの表現として比べる（基本設計 §12.5 段 5） | `test_numeric_date_and_time_joined_by_at_are_one_expression` |
 | Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing`、予算に収まるモデルが無いときの待機の理由は `test_summary_waiting_for_a_model_that_fits_says_so`、形の違う応答も待つことは `test_ollama_malformed_response_is_unreachable`、形の違う一覧を「モデルが無い」にしないことは `test_ollama_malformed_inventory_is_not_an_empty_one` |
 | ハードウェア区分と実行デバイス（Apple Silicon は CPU の int8） | `test_apple_silicon_runs_whisper_on_cpu_int8`、`test_cuda_keeps_tier_compute_type_and_small_gpu_uses_the_gpu`、`test_cpu_only_and_forced_model_follow_the_backend` |
-| LLM は大きさの表記の全体で、メモリの予算内から選び、STT と重ねるかは選んだ LLM の目安で決める（起動時・選び直しのどちらでも） | `test_llm_size_is_matched_as_a_whole_token`、`test_automatic_llm_selection_stays_within_the_memory_budget`、`test_startup_and_refresh_select_the_llm_with_the_same_budget`、`test_concurrency_follows_the_selected_llm`、区分外の STT の指定は `test_forced_stt_outside_the_tier_keeps_a_memory_estimate`・`test_forced_large_stt_is_not_overlapped_beyond_the_vram_budget`、注意書き（§19.6）は `test_llm_caveats_match_the_size_as_a_whole_token` |
-| サーバー VAD の音声区間の集計（基本設計 §13.1） | `test_voiced_windows_count_whole_runs` |
+| LLM は大きさの表記の全体で、メモリの予算内から選び、STT と重ねるかは選んだ LLM の目安で決める（起動時・選び直しのどちらでも） | `test_llm_size_is_matched_as_a_whole_token`、`test_automatic_llm_selection_stays_within_the_memory_budget`、`test_startup_and_refresh_select_the_llm_with_the_same_budget`、`test_concurrency_follows_the_selected_llm`、STT はワーカーの本数分を引く `test_overlap_counts_every_resident_stt_worker`、区分外の STT の指定は `test_forced_stt_outside_the_tier_keeps_a_memory_estimate`・`test_forced_large_stt_is_not_overlapped_beyond_the_vram_budget`、注意書き（§19.6）は `test_llm_caveats_match_the_size_as_a_whole_token` |
+| サーバー VAD の音声区間の集計（基本設計 §13.1） | `test_voiced_windows_count_whole_runs`、最後の短い窓は `test_last_partial_window_counts_only_its_audio`・`test_silero_reads_the_last_partial_window`（後者は numpy が要る） |
+| LLM の応答の上限は、GPU の無い区分だけ 1,800 秒（基本設計 §12.2） | `test_llm_read_timeout_follows_the_tier` |
+| 起動時の照合は、イベントループの外で専用の枠を使って読み、止まれば打ち切ってその会議を `finalized` のまま残す（§14） | `test_resume_finalized_checks_files_off_the_event_loop_and_skips_stalled_reads`、`test_resume_finalized_stops_starting_reads_when_its_slots_are_stalled` |
 | モデル未配置で待機 → 配置後に再開 | `test_transcribe_runs_once_a_model_is_placed_after_the_server`、`test_download_result_is_visible_and_reselects_the_model` |
 | モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost` |
 | 保存とモデルの取得は、内容とディレクトリを同期してから成功を返す（やり直しも同じ。§10・§21.2） | `test_atomic_write_syncs_the_directories_after_the_rename`、`test_atomic_write_propagates_directory_sync_failures`、`test_download_is_synced_before_and_after_it_is_published`、`test_failed_download_sync_leaves_nothing_published_and_can_be_retried`、`test_download_whose_directory_sync_fails_is_not_shown_as_installed`、`test_resend_does_not_succeed_until_the_directories_are_synced`、`test_put_of_a_chunk_registered_while_waiting_syncs_before_success` |
@@ -14553,6 +14925,7 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
 | 大文字小文字だけが違う ID は、録音のディレクトリが同じになるときだけ断り、録音のディレクトリを共有する会議を消さない | `test_create_rejects_an_id_that_differs_only_in_case`、`test_create_accepts_a_case_variant_that_has_its_own_directory`、`test_delete_does_not_remove_recordings_shared_with_another_meeting` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
 | STT 実行中は要約を、要約の実行中は STT を lease しない（重ねてよいときを除く。ジョブが実際に読むモデルで決める） | `test_allowed_types_excludes_summary_while_stt_running`、`test_allowed_types_excludes_stt_while_summary_running`、`test_overlap_follows_the_model_the_job_will_load`、`test_waiting_job_does_not_block_overlap_before_it_can_run` |
+| 待機中のワーカーが抱えるモデルも予算に数え、重ねない要約の前に手放す（§13） | `test_overlap_counts_a_model_left_in_an_idle_worker`、`test_summary_that_cannot_overlap_starts_after_idle_workers_release`、`test_pool_reports_and_releases_the_models_its_workers_hold` |
 | 外部通信ゼロ（モジュール規則・Ollama への要求はプロキシを通らない） | `test_httpx_only_in_allowed_modules`・`test_network_modules_only_in_allowed_modules`・`test_ollama_requests_do_not_go_through_a_configured_proxy` |
 | ワーカーは DB を触らない（どの import の形でも見つける） | `test_stt_worker_does_not_import_db`、`test_db_import_is_detected_in_every_form` |
 | 既存 DB のアップグレード（列補完・会議の世代） | `test_phase1_db_gains_missing_columns_and_keeps_rows`、`test_existing_meetings_get_distinct_generations_that_migrate_keeps`、`test_migrate_is_idempotent` |
