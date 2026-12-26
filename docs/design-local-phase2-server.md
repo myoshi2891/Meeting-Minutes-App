@@ -389,6 +389,16 @@ class Database:
                 _rollback(conn)
                 raise
 
+    async def flush(self) -> None:
+        """コミット済みの書き込みを、電源断でも失われないところまで書き出す。取り消せない操作（録音の削除）の前に呼ぶ。
+
+        synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する
+        """
+        async with self._lock:
+            busy = self._write_conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]
+        if busy:
+            raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
+
     def write_sync(self) -> "SyncWrite":
         """テストとマイグレーション用の同期版。asyncio ループ外でのみ使う。"""
         return SyncWrite(self._write_conn)
@@ -920,6 +930,10 @@ def insert_meeting(conn: sqlite3.Connection, m: Meeting) -> bool:
 
 def get_meeting(conn: sqlite3.Connection, meeting_id: str) -> Meeting | None:
     return _row(Meeting, conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone())
+
+
+def get_meeting_by_generation(conn: sqlite3.Connection, generation: str) -> Meeting | None:
+    return _row(Meeting, conn.execute("SELECT * FROM meetings WHERE generation = ?", (generation,)).fetchone())
 
 
 def list_meetings(conn: sqlite3.Connection) -> list[Meeting]:
@@ -1863,7 +1877,7 @@ def allow_concurrent_stt_and_llm(tier: Tier, hw: Hardware, stt: SttCandidate | N
 
 ---
 
-# 10. ファイル入出力 `storage/files.py`・`storage/models_dir.py`・`storage/model_lock.py`
+# 10. ファイル入出力 `storage/files.py`・`storage/models_dir.py`・`storage/model_lock.py`・`storage/deletion.py`
 
 ## 10.1 録音ファイル
 
@@ -2326,6 +2340,121 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
             yield
     finally:
         os.close(fd)
+```
+
+## 10.4 会議の削除で録音を退ける場所 `storage/deletion.py`
+
+録音を消す操作は取り消せない。会議の行より先に消し始めると、途中の失敗・中断で、会議は残るのに録音が欠ける。ブラウザが IndexedDB に保存できずサーバーへ直接送った Chunk（Phase 1 §15）は、サーバーの録音が唯一の控えなので、送り直して直すこともできない。会議が残っている限り録音を欠けさせないよう、行の削除が確定してから消し始める。
+
+| 段 | すること | 失敗・中断したとき |
+| --- | --- | --- |
+| 1 | 書き込みトランザクションの中で会議の行を消し、録音のディレクトリを `recordings/.deleted/{世代}/` へ移して（`set_aside`。rename 1 回）、移動を同期する | 行の削除を巻き戻し、録音を元へ戻す（`put_back`）。会議も録音も元のまま |
+| 2 | コミットし、ディスクに残す（`Database.flush`。§6）。`synchronous = NORMAL` の WAL はコミットのたびには同期しないので、そのまま消すと、電源断で行だけが戻りうる | コミットに失敗したら 1 と同じ。落ちたら、次の起動が行の有無で決める（下の `settle_deletions`） |
+| 3 | 退けた録音を消す（`discard`） | 会議は残らない。録音は退けたまま残り、同じ `DELETE` の送り直しか、次の起動で消す |
+
+`settle_deletions` は、`serve` がロックを取って `build_context` を終えた後、要求を受け付ける前に呼ぶ（§22）。退けた録音の世代の会議の行が残っていれば元へ戻し、無ければ消す。片付けられないものは記録して残し、起動は止めない。退ける場所を `recordings/` の中に置くのは、`recordings/` を別のボリュームへのリンクにしていても rename できるようにするため（外に置くと、削除が必ず失敗する）。「.」で始まる名前は会議 ID になりえない（§21.2）。空き容量が無く行の削除を書けなければ、何も消えない（`507`。§21.1）。
+
+```python
+# minutes_local/storage/deletion.py
+"""会議の削除で、録音を消し始める前に退けておく場所（recordings/.deleted/{会議の世代}/）。
+
+録音を消す操作は取り消せない。会議の行より先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。ブラウザを経ずに届いた録音
+（IndexedDB に保存できなかった Chunk。Phase 1 §15）は、送り直して直すこともできない。そこで次の順にする：
+(1) 録音のディレクトリを丸ごとここへ移す（rename 1 回なので、全部移るか、何も変わらないか）。(2) 会議の行の削除を確定させる。(3) 録音を消す。
+(2) までに失敗すれば元へ戻す。(3) に失敗すれば録音はここに残り、送り直した削除か、次の起動（settle_deletions）が消す
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+from ..db import repo
+from ..db.models import Meeting
+from .files import sync_directories
+
+log = logging.getLogger(__name__)
+
+# recordings/ の中に置く。外（データディレクトリの直下）だと、recordings が別のボリュームへのリンクのとき rename できず、削除が必ず失敗する。
+# 「.」で始まる名前は会議 ID・利用者 ID になりえない（SAFE_ID）
+DELETED_DIR = ".deleted"
+
+
+def _set_aside_entries(recordings_dir: Path) -> list[Path]:
+    try:
+        return sorted((recordings_dir / DELETED_DIR).iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def _entry(recordings_dir: Path, generation: str) -> Path | None:
+    """generation の退けた録音。要求のヘッダの値で呼ぶので、パスにつながず、ある名前とちょうど比べる（「..」で外へ出ない）。"""
+    return next((p for p in _set_aside_entries(recordings_dir) if p.name == generation), None)
+
+
+def is_set_aside(recordings_dir: Path, generation: str) -> bool:
+    return _entry(recordings_dir, generation) is not None
+
+
+def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
+    """会議の録音のディレクトリを、消し始める前に退ける。既に無ければ何もしない。失敗したら元のまま OSError を送出する。
+
+    会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す
+    """
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        return
+    if directory.is_symlink():
+        # rmtree はリンクを消さない。退けた後に分かっても、会議の行はもう無い
+        raise OSError(f"recordings directory is a symbolic link: {directory}")
+    target = recordings_dir / DELETED_DIR / generation
+    target.parent.mkdir(exist_ok=True)
+    directory.rename(target)
+    try:
+        # 同期しないと、電源断で移動だけが失われ、行の無い会議の録音が元の場所に残る（次の起動の後始末が見つけられない）
+        sync_directories(target.parent, recordings_dir)
+        sync_directories(directory.parent, recordings_dir)
+    except BaseException:
+        put_back(recordings_dir, directory, generation)
+        raise
+
+
+def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
+    """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。"""
+    entry = _entry(recordings_dir, generation)
+    if entry is None:
+        return
+    try:
+        entry.rename(directory)
+    except OSError:
+        log.exception("could not put back the recordings %s", entry)
+
+
+def discard(recordings_dir: Path, generation: str) -> None:
+    """退けた録音を消す。会議の行の削除がディスクに残ってから呼ぶ。無ければ何もしない。消せなければ OSError を送出する。"""
+    entry = _entry(recordings_dir, generation)
+    if entry is not None:
+        shutil.rmtree(entry)
+
+
+def settle_deletions(conn: sqlite3.Connection, recordings_dir: Path, directory_of: Callable[[Meeting], Path]) -> None:
+    """途中で落ちた・消し終えていない削除の後始末。会議の行が残っていれば録音を directory_of の場所へ戻し、無ければ消す。
+
+    データディレクトリのロックを取った後、要求を受け付ける前に呼ぶ（動いているサーバーの削除と重ねない）。片付けられないものは記録して残す
+    """
+    for entry in _set_aside_entries(recordings_dir):
+        meeting = repo.get_meeting_by_generation(conn, entry.name)
+        if meeting is not None:
+            put_back(recordings_dir, directory_of(meeting), entry.name)
+            continue
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            log.exception("could not remove the recordings of a deleted meeting: %s", entry)
 ```
 
 ---
@@ -4777,8 +4906,9 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 _WEEKDAYS_JA = "月曜|火曜|水曜|木曜|金曜|土曜|日曜"
 # 時刻（「午後5時」「17時30分」「5時半」「17:00」）。日付の後に付けば日付と 1 つの表現にする（「の」は挟んでよい。_hint_key が落とす）。
 # 日付だけを切り出すと、quote の「11月20日午前9時」が deadline の「11月20日午後5時」を裏付けてしまう（時刻が落ちる）。
+# 前の「午前」「午後」（「の」は挟んでよい）は、「5時」にも「5:30」にも含める。外すと、「午前5:30」が「午後5:30」を裏付けてしまう。
 # 時刻だけの表現も切り出す（「午後5時」は「午前9時」と別の表現）。「2時間」の「2時」は時刻ではないので当てない
-_TIME = r"(?:(?:午前|午後)?\d{1,2}時(?!間)(?:\d{1,2}分|半)?|\d{1,2}:\d{2})"
+_TIME = r"(?:(?:(?:午前|午後)の?)?(?:\d{1,2}時(?!間)(?:\d{1,2}分|半)?|\d{1,2}:\d{2}))"
 # 英語の時刻（「5pm」「9 am」「5:30pm」）。日付・英語の曜日（「next friday 5pm」「tomorrow at 9am」）の後に付けば 1 つの表現にする
 # （「at」は挟んでよい。_hint_key が落とす）。別々に切り出すと、quote の「next Friday 9am」が deadline の「next Friday 5pm」を裏付け、
 # 別の句の曜日と時刻（「next Friday 9am and Monday 5pm」）を寄せ集めても通ってしまう。_TIME より前に試す（「5:30pm」を「5:30」と
@@ -6162,11 +6292,11 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | PUT の宛先の会議 | 本文を受け取る前に見た会議の行（世代 `generation`。§8）のまま。受け取った後と、書き込みロックを取った後に確かめ直す | 会議が無い・本文を受け取る間に削除されて同じ ID で作り直されたなら `404 NOT_FOUND`。登録すると、作り直した会議の本来の音声が後から `409` で断られる。作り直した後に**始まった**前の録音の PUT と確定は見分けられない（要求が持つのは会議 ID と、source・連番か件数だけ。§26 R8） |
 | 登録済み Chunk の再送 | sha256 が同じでファイルも無事なら `200`。**ファイルが失われた・壊れていれば書き戻して `200`**（確定後の会議でも受け付ける）。照合（ロックの外）の後、書き込みロックの中で会議の世代・Chunk の行・ファイルの有無を確かめ直してから返す。ファイルが無事なら、ディレクトリを同期してから返す（`_sync_stored`。前の書き戻しが rename の後の同期に失敗していると、見えているファイルも電源断で失われうる。同期できなければ `500`、満杯なら `507`）。ファイルが無事なのに `save_status` が `missing` なら（VAD・STT が読めなかったのが一時的だった）、`registered` に戻す。どちらでも、録音を読めずに `failed` になっていた VAD・STT を同じトランザクションで待機に戻し、コミットの後に `job` イベントを流す（§14） | sha256 が違えば `409 CONFLICT_HASH_MISMATCH`。照合の間に会議が削除された・作り直されたなら `404 NOT_FOUND`（`200` を返すと、ブラウザが手元の録音を消しうる） |
 | 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ。登録された行のファイルが無い・壊れていれば書き戻してから返す） | 内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
-| 一覧（`GET …/chunks`） | 登録済みの行をすべて返す。`registered` は、録音のファイルがあり（`pipeline.missing_chunk_files`。有無だけを見る）、`save_status` が `missing` でないときだけ `true` | 途中で失敗した削除（§21.3）は行を残して録音の一部を消す。行があるだけで `true` にすると、ブラウザの確定処理（Phase 1 §22）は送り直さずに登録済みとみなし、手元の録音が消えた後は直せない。`false` なら送り直しで直る。形は Phase 1 §12 のまま（`registered: false` は同 §12 の定義の範囲） |
+| 一覧（`GET …/chunks`） | 登録済みの行をすべて返す。`registered` は、録音のファイルがあり（`pipeline.missing_chunk_files`。有無だけを見る）、`save_status` が `missing` でないときだけ `true` | 録音だけが失われることがある（手で消した・記憶装置の故障など。削除の失敗では欠けない。§10.4）。行があるだけで `true` にすると、ブラウザの確定処理（Phase 1 §22）は送り直さずに登録済みとみなし、手元の録音が消えた後は直せない。`false` なら送り直しで直る。形は Phase 1 §12 のまま（`registered: false` は同 §12 の定義の範囲） |
 | 確定の本文 | `expectedChunkCounts` のキーはちょうど `mic` と `system`、値は 0 以上 | `422 VALIDATION` |
 | 確定の照合 | 件数一致に加え、source ごとの連番が `0..n-1` で連続し、登録済み Chunk に欠損・破損（ファイルなし・sha256 不一致）が 1 件もない | `409 CONFLICT_CHUNKS_MISSING` |
 | 確定の対象 | 照合した会議の行（世代 `generation`）と Chunk の行（`id` と `sha256` の集合）のまま。照合は書き込みロックの外で行うので、確定のトランザクションの中で確かめ直す | 会議が削除された・同じ ID で作り直されたなら `404 NOT_FOUND`、Chunk の行が増えた・入れ替わったなら `409 CONFLICT_CHUNKS_MISSING` |
-| 確定の録音 | 照合の後も全 Chunk のファイルが残っている（`pipeline.missing_chunk_files`。確定のトランザクションの中で、有無だけを見る） | `409 CONFLICT_CHUNKS_MISSING`。会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける（§21.3） |
+| 確定の録音 | 照合の後も全 Chunk のファイルが残っている（`pipeline.missing_chunk_files`。確定のトランザクションの中で、有無だけを見る） | `409 CONFLICT_CHUNKS_MISSING`。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける |
 | 確定の前の同期 | 録音を載せているディレクトリ（source ごとに 1 つ）を、同じトランザクションの中で、`verified` にする前に同期する（`_sync_chunk_directories`） | 同期できなければ `500`、満杯なら `507`。`verified` にも確定にもせず、ジョブも作らない。書き戻しが rename の後の同期に失敗した Chunk（PUT は `500`）も、ファイルは見えていて一覧では `registered: true` になるので、ブラウザは送り直さずに確定へ進む。確定の成功を見て手元の録音を消すと、電源断で両方を失う |
 | `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直し、あればディレクトリを同期してから返す（Chunk の再送と同じ）。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く | ディスク不足は `507 INSUFFICIENT_STORAGE` |
 
@@ -6460,7 +6590,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             if latest is None or latest.generation != meeting.generation or current is None or current.id != existing.id:
                 return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
             # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
-            # ブラウザが再送して回復する経路）。照合の後に削除が途中で失敗すると行は残って録音だけが欠けるので、有無はロックの中で見直す
+            # ブラウザが再送して回復する経路）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、有無はロックの中で見直す
             if not intact or await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]):
                 failed = _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
@@ -6565,7 +6695,7 @@ async def list_chunks(meeting_id: str, request: Request) -> Any:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         chunks = repo.list_chunks(conn, meeting_id)
-    # 録音が無い Chunk（途中で失敗した削除は行を残す。§21.3）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
+    # 録音が無い Chunk（手で消した・記憶装置の故障など。行は残る）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
     # この一覧で送り直す Chunk を決める。行があるだけで true にすると、送り直さないまま手元の録音を消し、直せなくなる
     gone = {c.id for c in await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, chunks)}
     return {"meetingId": meeting_id, "chunks": [
@@ -6617,7 +6747,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         stored = repo.list_chunks(conn, meeting_id)
         if current.status in OPEN_STATUSES and {(c.id, c.sha256) for c in stored} != {(c.id, c.sha256) for c in chunks}:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
-        # 照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける（§21.3 は行を残す）。削除も書き戻しも同じロックの中なので、
+        # 照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。書き戻しは同じロックの中なので、
         # ここではファイルが残っているかだけを見る（内容は照合済み。sha256 はロックの中で計算し直さない）
         gone = await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, stored)
         if gone:
@@ -6652,7 +6782,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     return {"meetingId": meeting_id, "status": "finalized", "registeredChunkCounts": counts}
 ```
 
-`finalize` は冪等である。2 回目の呼び出しはジョブを生成せず、最初に確定した `ended_at` / `total_audio_frames` も書き換えない（書き込みロック下で `created` / `recording` / `finalizing` の会議だけを更新する。`transcribing` 以降の会議を `finalized` に戻さない）。Phase 1 はファイルの照合と確定を 1 つのトランザクションで行っていた。本実装は照合（sha256 の計算）を書き込みロックの外で行うので、確定のトランザクションの中で「照合した実体のままか」を確かめ直す：Chunk の行が増えた・入れ替わったなら 409、会議が削除された・同じ ID で作り直された（世代が違う）なら 404 を返す（確定したとは返さない）。ID・状態・件数だけを比べると、照合の間に作り直された別の録音を、照合しないまま元の要求の終了時刻で確定し、以後の Chunk の PUT を断ってしまう。Chunk 0 件の会議どうしは Chunk の比較では見分けられないので、会議の行でも比べる。行がそのままでも録音が欠けることがある（照合の後に、会議の削除が録音の一部を消してから失敗した）ので、全 Chunk のファイルが残っているかもここで見て、欠けていれば 409 を返す。削除も書き戻しも同じロックの中なので有無だけで足り、sha256 をロックの中で計算し直さない。`meeting.json` は書き込みトランザクションのコミット後に、DB に残った確定値（停止理由・検出時刻を含む）から書き出す。再送を含む成功した finalize のたびに書き直すので、書き出しに失敗しても再送で回復する（Phase 1 §12。Phase 3 §20.2 は Chunk 一覧も加えて同じ位置で書く）。確定後の会議への新しい Chunk の PUT は `409 CONFLICT_MEETING_FINALIZED` で拒否し、登録済み Chunk の冪等再送は受け付ける。再送でのファイルの照合も finalize と同じ `pipeline.chunk_file_intact()` で行い、読めないファイル（権限など）は 500 にせず欠損として書き戻す。照合は書き込みロックの外（スレッド）で行うので、応答は、ファイルが無事だったときも書き戻すときも、書き込みロック下で会議の世代と Chunk の行を確かめ直してから返し、照合中に削除されていれば `404` を返す（削除は録音と会議の行を同じロックの中で消す。§21.3。ロックの外で書くと、消えた録音を作り直す）。新しい Chunk の PUT も同じで、ロックを待つ間に会議が消えていれば、ファイルを書かずに `404` を返す。再送はジョブを作らないので、Phase 1 のサーバーで確定した会議（移行した DB に `finalized` のまま残る）は、`serve` の起動時に `sweeper.resume_finalized()` が `on_finalized` を呼んで回収する（§14・§22。`transcribing` に進めるので 2 回目の起動では拾わない）。回収の前に finalize と同じ規則（連番の連続と `pipeline.chunk_file_intact()`）でファイルを照合し、欠損・破損があれば `finalized` のまま残す（直せば次の起動で拾う）。
+`finalize` は冪等である。2 回目の呼び出しはジョブを生成せず、最初に確定した `ended_at` / `total_audio_frames` も書き換えない（書き込みロック下で `created` / `recording` / `finalizing` の会議だけを更新する。`transcribing` 以降の会議を `finalized` に戻さない）。Phase 1 はファイルの照合と確定を 1 つのトランザクションで行っていた。本実装は照合（sha256 の計算）を書き込みロックの外で行うので、確定のトランザクションの中で「照合した実体のままか」を確かめ直す：Chunk の行が増えた・入れ替わったなら 409、会議が削除された・同じ ID で作り直された（世代が違う）なら 404 を返す（確定したとは返さない）。ID・状態・件数だけを比べると、照合の間に作り直された別の録音を、照合しないまま元の要求の終了時刻で確定し、以後の Chunk の PUT を断ってしまう。Chunk 0 件の会議どうしは Chunk の比較では見分けられないので、会議の行でも比べる。行がそのままでも録音が欠けることがある（照合の後に、手で消された・記憶装置が故障した）ので、全 Chunk のファイルが残っているかもここで見て、欠けていれば 409 を返す。書き戻しは同じロックの中なので有無だけで足り、sha256 をロックの中で計算し直さない。`meeting.json` は書き込みトランザクションのコミット後に、DB に残った確定値（停止理由・検出時刻を含む）から書き出す。再送を含む成功した finalize のたびに書き直すので、書き出しに失敗しても再送で回復する（Phase 1 §12。Phase 3 §20.2 は Chunk 一覧も加えて同じ位置で書く）。確定後の会議への新しい Chunk の PUT は `409 CONFLICT_MEETING_FINALIZED` で拒否し、登録済み Chunk の冪等再送は受け付ける。再送でのファイルの照合も finalize と同じ `pipeline.chunk_file_intact()` で行い、読めないファイル（権限など）は 500 にせず欠損として書き戻す。照合は書き込みロックの外（スレッド）で行うので、応答は、ファイルが無事だったときも書き戻すときも、書き込みロック下で会議の世代と Chunk の行を確かめ直してから返し、照合中に削除されていれば `404` を返す（削除は録音と会議の行を同じロックの中で消す。§21.3。ロックの外で書くと、消えた録音を作り直す）。新しい Chunk の PUT も同じで、ロックを待つ間に会議が消えていれば、ファイルを書かずに `404` を返す。再送はジョブを作らないので、Phase 1 のサーバーで確定した会議（移行した DB に `finalized` のまま残る）は、`serve` の起動時に `sweeper.resume_finalized()` が `on_finalized` を呼んで回収する（§14・§22。`transcribing` に進めるので 2 回目の起動では拾わない）。回収の前に finalize と同じ規則（連番の連続と `pipeline.chunk_file_intact()`）でファイルを照合し、欠損・破損があれば `finalized` のまま残す（直せば次の起動で拾う）。
 
 ## 21.3 Phase 2 ルート `api/routes_meetings.py`
 
@@ -6664,7 +6794,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 | `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る。今のジョブの全件（作った transcribe を含み、消した merge を含まない）を、コミットの後に `jobs` で流す（§21.4） |
 | `PUT /v1/settings` | `language` は `ja` / `en` / `auto`、`sttModel` は Whisper のモデル名、`vadSamplingRatio` は 0〜1（`common.clean_settings`） | 422 `VALIDATION`。1 つも保存しない | `sttModel` / `llmModel` の空文字は「指定を外して自動選定に戻す」。変更したら `refresh_stt` / `refresh_llm` で選定をやり直す（§13.1）。`vadSamplingRatio` は、以後に VAD が無音と判定した Chunk のうち STT にも回す割合（基本設計 §13.2。既定 0。`handlers._sampled_for_stt` が Chunk の ID で決めるので、やり直しても同じ Chunk が選ばれる） |
 | `POST …/jobs/exclude-failed`（§21.4） | 会議が存在し、確定後（`transcribing`〜`failed`） | 404 `NOT_FOUND`。確定前は 422 `VALIDATION` | 会議を確かめないと外部キー違反で 500 になる。確定前に通すと、Chunk がまだ 1 件も無い録音中の会議に merge が作られて `transcribed` に進み、以後の Chunk の PUT が 409 になる。0 件で確定した会議の merge は `on_finalized` が作る（§12） |
-| `DELETE /v1/meetings/{id}` | `If-Match` に会議の世代（`GET /meetings`・`GET /meetings/{id}` の `generation`）。会議が存在し、世代が同じ。録音（`recordings/{id}/`）を、大文字小文字だけが違う ID の別の会議と共有していない。録音を消せる | `If-Match` が無ければ 428 `VALIDATION`。会議が無い・世代が違えば 404 `NOT_FOUND`。共有していれば 422 `VALIDATION`。録音を消せなければ 500 `INTERNAL` で、会議は残る | 会議 ID だけで受けると、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す。世代が違えば指した会議はもう無い（削除は済んでいる）ので 404 を返し、途中で失敗した削除は行と世代が残るので同じ要求でやり直せる。録音を消してから会議の行を消し、どちらも同じ書き込みロックの中で行う。行を先に消すと、録音の削除に失敗した・途中で落ちたときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。行が残っていれば、もう一度の削除でやり直せる。録音が既に無いときは消せたものとして扱う（前の削除が録音を消した後に落ちた）。消せなかった理由はサーバーのログに残る（§21.1）。ディレクトリの共有は、作成時に断る（§21.2）ので、その検査より前からある行だけに起こる。実体が同じか（`samefile`）で見るので、大文字小文字を区別するファイルシステムでは断らない。作成の応答（Phase 1 §12 の契約）には世代を足さない |
+| `DELETE /v1/meetings/{id}` | `If-Match` に会議の世代（`GET /meetings`・`GET /meetings/{id}` の `generation`）。会議が存在し、世代が同じ（または、その世代の会議の録音だけを消し終えていない）。録音（`recordings/{id}/`）を、大文字小文字だけが違う ID の別の会議と共有していない。録音のディレクトリがリンクでない | `If-Match` が無ければ 428 `VALIDATION`。会議が無い・世代が違えば 404 `NOT_FOUND`。共有していれば 422 `VALIDATION`。失敗したら 500 `INTERNAL`（空き容量が無ければ 507）で、**会議が残っていれば録音は 1 つも欠けておらず、会議が無ければ録音を消し終えていない** | 会議 ID だけで受けると、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す。世代が違えば指した会議はもう無い（削除は済んでいる）ので 404 を返す。録音は取り消せないので、行の削除が確定してから消し始める（§10.4）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠け、ブラウザに控えの無い Chunk は二度と直せない。行を消した後に録音を消せなければ、消せたとは返さない（確認項目書 DL-01）。どちらの 500 も、同じ要求の送り直しでやり直せる（行が残っていれば最初から、無ければ録音の続きから）。録音だけが残ったものは、次の起動でも消す。`If-Match` は外部の値なので、退けた録音を探すときにパスへつながず、ある名前と比べる。録音が既に無いときは消せたものとして扱う。消せなかった理由はサーバーのログに残る（§21.1）。ディレクトリの共有は、作成時に断る（§21.2）ので、その検査より前からある行だけに起こる。実体が同じか（`samefile`）で見るので、大文字小文字を区別するファイルシステムでは断らない。作成の応答（Phase 1 §12 の契約）には世代を足さない |
 | `PUT …/notes` | `If-Match` に今の revision（`GET …/notes` の値。ノートがまだ無ければ最初の番号で、ふつうは `0`） | 無ければ 428、0 以上の 10 進数でなければ 422（どちらも `VALIDATION`）。今の revision と違えば 409 `CONFLICT_HASH_MISMATCH` | 基本設計 §14 で必須。無い・読めないときに無条件の上書きとして通すと、別の画面の新しい保存を 409 なしで消し、競合の画面も出ない。`repo.put_notes` も revision を必須にし、無条件の上書きの経路を残さない。会議を削除すると、その会議の画面が使いうるどの番号よりも大きい番号を `retired_note_revisions` に控え（ノートを一度も保存していなくても控える）、同じ ID で作り直した会議のノートはそこから始める（`repo.notes_revision`。`GET` もその番号を返す）。`0` から始めると、消した会議で待っていた保存が一致し、新しいノートを上書きするか、まだ空のノートに前の内容を入れて、新しい画面の最初の保存を 409 にする。反映した要約の版 `lastAppliedSummaryVersion` は、`null` なら消し（要約を反映していない内容）、省略なら前の値のまま残す（`model_fields_set` で見分ける。`null` を省略と同じに扱うと、要約を含まない内容に置き換えても前の版が残る） |
 
 `GET …/transcript?version=` で読めるのは今の版（`meetings.transcript_version`）だけで、ほかの版は 404 `NOT_FOUND` にする。merge は残す行の `merged_version` を新しい版に付け替える（§18 `run_merge`）ので、前の版の行は残らない。空の一覧を 200 で返すと、発話の無い会議と区別できない。`version` を省略すれば今の版を返す（merge の前は版 0 で、空の一覧）。
@@ -6675,9 +6805,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -6688,6 +6816,7 @@ from pydantic import BaseModel
 from ..db import repo
 from ..jobs import pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
+from ..storage import deletion
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
 from .routes_jobs import job_events, jobs_event
 
@@ -6743,36 +6872,39 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
-def _remove_recordings(path: Path) -> None:
-    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return
-    shutil.rmtree(path)
-
-
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[str | None, Header()] = None) -> Response:
     ctx = get_ctx(request)
     # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
     if if_match is None:
         return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
-    async with ctx.db.write() as conn:
-        m = repo.get_meeting(conn, meeting_id)
-        if m is None or m.generation != if_match:
-            # 世代が違えば、指した会議はもう無い（削除は済んでいる）。途中で失敗した削除は行と世代が残るので、同じ要求でやり直せる
-            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        recordings = ctx.settings.recordings_dir / meeting_id
-        if any(same_directory(recordings, ctx.settings.recordings_dir / v.id) for v in repo.list_case_variants(conn, meeting_id)):
-            # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
-            # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
-            return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
-        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
-        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
-        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
-        _remove_recordings(recordings)
-        repo.delete_meeting(conn, meeting_id)
+    recordings_dir = ctx.settings.recordings_dir
+    moved: Path | None = None      # 退けた録音の元の場所
+    try:
+        async with ctx.db.write() as conn:
+            m = repo.get_meeting(conn, meeting_id)
+            if m is not None and m.generation == if_match:
+                recordings = recordings_dir / meeting_id
+                if any(same_directory(recordings, recordings_dir / v.id) for v in repo.list_case_variants(conn, meeting_id)):
+                    # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
+                    # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
+                    return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
+                # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
+                # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                repo.delete_meeting(conn, meeting_id)
+                deletion.set_aside(recordings_dir, recordings, m.generation)
+                moved = recordings
+            elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
+                # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
+                return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+    except BaseException:
+        # 失敗（COMMIT の失敗を含む）で会議の行は残った。ロックは外れているが、ここまで await を挟まないので、ほかの要求・ジョブは割り込まない
+        if moved is not None:
+            deletion.put_back(recordings_dir, moved, if_match)
+        raise
+    # ここから先に失敗しても会議は残らない。500 を返し、録音は退けたまま残る（同じ要求の送り直しか、次の起動で消す）
+    await ctx.db.flush()
+    deletion.discard(recordings_dir, if_match)
     return Response(status_code=204)
 
 
@@ -7385,6 +7517,7 @@ import sys
 from .bootstrap import (UnsafeWindowsPythonError, acquire_data_dir_lock, bind_listen_socket, build_context, read_token,
                         require_windows_mkdir_acl, rotate_token)
 from .config import NetworkDataDirError, settings_from_env
+from .storage.deletion import settle_deletions
 from .storage.models_dir import settle_whisper_downloads
 
 
@@ -7456,6 +7589,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"token: {token}")
         app = create_app(ctx, token)
         stop = asyncio.Event()
+        with ctx.db.read() as conn:
+            settle_deletions(conn, s.recordings_dir, lambda m: s.recordings_dir / m.id)     # 途中で落ちた会議の削除の後始末（§10.4）
         await sweeper.sweep_once(ctx.db, ctx.events)
         await sweeper.resume_finalized(ctx.db, s.data_dir)  # Phase 1 で確定した会議（移行した DB）のジョブを作る
         runners = [JobRunner(ctx, HANDLERS, i) for i in range(ctx.models.max_concurrent_stt)]
@@ -7501,7 +7636,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。版の番号が境目と同じ先行版の 3.11.10rc1・3.12.4rc1 も含む。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、途中で落ちたモデルの取得を片付け（`settle_whisper_downloads`。§10.2）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
+起動シーケンスと基本設計 §5.3 の対応：`_cmd_serve` は `--bind` が `127.0.0.1` 以外なら、何にも触らずに終了コード 2 で終わる（LAN 共有は Phase 3。確認項目 SE-01）。使うデータディレクトリがネットワーク上の場所（UNC パス・URL）なら、`settings_from_env` が拒否し（`MINUTES_DATA_DIR` に加え、それが無いときの既定＝Windows の `LOCALAPPDATA`・`XDG_DATA_HOME` から作るものも確かめる）、どのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（作成・SQLite・icacls が SMB で外へ接続するため。§4.4）。Windows で `mkdir(mode=0o700)` が新しいディレクトリの ACL を締めない Python（3.11.10 より前・3.12.0〜3.12.3・3.13.0a1〜a6。版の番号が境目と同じ先行版の 3.11.10rc1・3.12.4rc1 も含む。CVE-2024-4030）でも、`main` が `require_windows_mkdir_acl` で同じくデータディレクトリに触れずに終了コード 2 で終わる（作成の瞬間から締まらず、`restrict_to_current_user` までの間、親の ACL のまま他の利用者から開ける。確認項目書 AU-02。Windows 以外は mode が効くので版を問わない）。続いてデータディレクトリのロックを取り（取れなければ migrate もトークンの作り直しもせずに終了）、途中で落ちたモデルの取得を片付け（`settle_whisper_downloads`。§10.2）、`build_context` が「migrate → HW 検出 → モデル配置確認 → Ollama 到達確認 → プール生成」を、`_cmd_serve` が「bind → token 表示 → 途中で落ちた会議の削除の後始末（`settle_deletions`。§10.4。録音を戻すことがあるので、録音を読む回収より先） → Sweeper 起動時実行 → 確定済みで止まった会議の回収（`resume_finalized`）」を担う。bind 失敗は uvicorn の例外で即終了する。
 
 ---
 
@@ -8865,7 +9000,7 @@ async def test_resend_clears_a_missing_mark_when_the_file_is_intact(client: http
     assert path.stat().st_mtime_ns == written_at
 
 
-@pytest.mark.parametrize("outcome", ["deleted", "recreated", "half-removed"])
+@pytest.mark.parametrize("outcome", ["deleted", "recreated", "file-lost"])
 async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_check(client: httpx.AsyncClient, ctx: AppContext,
                                                                                     monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     """再送の照合が「無事」と分かった後・応答の前に会議が削除されたら、登録済みと返さない。ブラウザは 200 を見て手元の録音を消しうる。"""
@@ -8883,18 +9018,14 @@ async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_ch
         resume.wait(timeout=5)
         return intact
 
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
     with monkeypatch.context() as m:
         m.setattr(owner, name, paused_check)
         resending = asyncio.create_task(_raw_put(client))
         await asyncio.wait_for(checked.wait(), timeout=5)
         m.setattr(owner, name, real_check)
-        # Act: 照合の後・応答の前に削除する（完了・作り直し・途中で失敗）
-        if outcome == "half-removed":
-            m.setattr(shutil, "rmtree", half_removed)
-            assert (await delete_meeting(client, "m-1")).status_code == 500
+        # Act: 照合の後・応答の前に、会議を削除する（完了・作り直し）か、録音だけが失われる（手で消した・記憶装置の故障など）
+        if outcome == "file-lost":
+            (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
         else:
             assert (await delete_meeting(client, "m-1")).status_code == 204
         if outcome == "recreated":
@@ -8904,7 +9035,7 @@ async def test_resend_is_not_acknowledged_when_the_copy_is_removed_during_the_ch
         r = await resending
     # Assert: 会議が残っていれば書き戻してから 200。消えていれば（作り直した会議も別の会議）404
     path = recording_dir(ctx, "m-1") / "mic/000000.wav"
-    if outcome == "half-removed":
+    if outcome == "file-lost":
         assert r.status_code == 200 and sha256_hex(path.read_bytes()) == r.json()["sha256"]
     else:
         assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
@@ -8991,9 +9122,9 @@ async def test_finalize_does_not_confirm_a_meeting_recreated_during_file_check(c
     assert (await _raw_put(client, seq=1)).status_code == 201
 
 
-async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
-                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける。行の比較だけでは、欠けた録音を確定する。"""
+async def test_finalize_rejects_audio_lost_during_file_check(client: httpx.AsyncClient, ctx: AppContext,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。行の比較だけでは、欠けた録音を確定する。"""
     # Arrange: 照合を終えたところで止める
     await client.post("/v1/meetings", json=MEETING)
     assert (await _raw_put(client)).status_code == 201
@@ -9006,16 +9137,12 @@ async def test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_che
         resume.wait(timeout=5)
         return intact
 
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
     with monkeypatch.context() as m:
         m.setattr(pipeline, "chunk_file_intact", paused_check)
-        m.setattr(shutil, "rmtree", half_removed)
         finalizing = asyncio.create_task(finalize(client, "m-1", mic=1))
         await asyncio.wait_for(checked.wait(), timeout=5)
-        # Act: 照合の後・確定の前に、削除が録音を 1 つ消してから失敗する
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+        # Act: 照合の後・確定の前に、録音が 1 つ失われる
+        (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
         resume.set()
         r = await finalizing
     # Assert: 確定しない。ブラウザの再送で直り、確定できる
@@ -9372,21 +9499,14 @@ async def test_finalize_does_not_verify_audio_until_its_directories_are_synced(c
     assert state() == ("transcribing", "verified", 1)
 
 
-async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext,
-                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """途中で失敗した削除の後（行は残り、録音の一部が無い）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は
+async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """録音だけが失われた後（行は残る。手で消した・記憶装置の故障など）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は
     送り直さずに登録済みとみなし、手元の録音が消えた後は直せなくなる。"""
     # Arrange: 2 件のうち 1 件の録音だけが消えた
     await client.post("/v1/meetings", json=MEETING)
     for seq in range(2):
         assert (await _raw_put(client, seq=seq)).status_code == 201
-
-    def half_removed(path: Path) -> None:
-        (path / "mic/000000.wav").unlink()
-        raise PermissionError(13, "in use", str(path))
-    with monkeypatch.context() as m:
-        m.setattr(shutil, "rmtree", half_removed)
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+    (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
 
     async def registered() -> list[tuple[int, bool]]:
         return [(c["sequenceNo"], c["registered"]) for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]]
@@ -10969,7 +11089,7 @@ async def test_transcribe_retry_during_merge_schedules_followup_merge(client: ht
                 assert repo.finish_job(conn, again.id, "w-retry", again.attempts, "completed")
         return result
 
-    runner.handlers["merge_transcript"] = merge_then_retry
+    monkeypatch.setitem(runner.handlers, "merge_transcript", merge_then_retry)   # HANDLERS は共有なのでテスト後に戻す
     published: list[dict] = []
     monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
     # Act
@@ -12312,7 +12432,9 @@ async def test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_exclu
     """やり直しの STT に失敗して除外した Chunk は、前の行を残して merge し、gap にしない（§18 render_lines）。"""
     # Arrange
     before = await _merged_two_chunk_meeting(client, runner)
-    old_by_seq = {s["chunkSequenceNo"]: s["text"] for s in before["segments"]}
+    old_by_seq: dict[int, list[str]] = {}
+    for s in before["segments"]:
+        old_by_seq.setdefault(s["chunkSequenceNo"], []).append(s["text"])
     stt_provider.fail_first = InvalidAudioError("corrupt")     # 再試行しない失敗。最初に走る 1 Chunk だけ
     # Act
     assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
@@ -12329,7 +12451,7 @@ async def test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_exclu
         by_seq.setdefault(s["chunkSequenceNo"], []).append(s["text"])
     kept_seq = failed[0].sequence_no
     assert after["transcriptVersion"] == 2 and after["gaps"] == []
-    assert old_by_seq[kept_seq] in by_seq[kept_seq] and all(not t.startswith("base-") for t in by_seq[kept_seq])
+    assert len(old_by_seq[kept_seq]) > 1 and by_seq[kept_seq] == old_by_seq[kept_seq]
     assert all(t.startswith("base-") for t in by_seq[1 - kept_seq])
 
 
@@ -13421,6 +13543,34 @@ def test_deadline_era_must_match_the_quote() -> None:
     assert reasons_for("平成元年5月1日") == ["DEADLINE_NOT_IN_TRANSCRIPT"]
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 午前と午後が違う・片方にしか無い
+    ("午後5:30", "鈴木さんが午前5:30に提出", False),
+    ("午後5:30", "鈴木さんが5:30に提出", False),
+    ("5:30", "鈴木さんが午後5:30に提出", False),
+    ("午後の5:30", "鈴木さんが午前の5:30に提出", False),
+    ("午後の5時", "鈴木さんが午前の5時に提出", False),
+    ("Friday 午後5:30", "鈴木さんがFriday 午前5:30に提出", False),
+    # 日付・曜日などと 1 つの表現。別の句の時間帯と時刻を寄せ集めない
+    ("11月20日午後5:30", "鈴木さんが11月20日午前5:30に提出", False),
+    ("11月20日午後5:30", "11月20日午後に確認し、5:30に提出", False),
+    ("明日午後5:30", "明日午後に確認し、明後日5:30に提出", False),
+    # 時刻が違う
+    ("午後5:30", "鈴木さんが午後5:00に提出", False),
+    # 午前・午後と時刻がそろえば通す（「の」・空白は問わない）
+    ("午後5:30", "鈴木さんが午後5:30に提出", True),
+    ("午後5:30", "鈴木さんが午後の 5:30に提出", True),
+    ("午後5時", "鈴木さんが午後の5時に提出", True),
+    ("11月20日午後5:30", "鈴木さんが11月20日の午後5:30に提出", True),
+    ("来週金曜午後5:30", "鈴木さんが来週の金曜、午後5:30に提出", True),
+    ("11/20 午後5:30", "鈴木さんが11/20 午後5:30に提出", True),
+    ("5:30", "鈴木さんが5:30に提出", True),
+])
+def test_colon_time_keeps_the_japanese_meridiem(deadline: str, quote: str, supported: bool) -> None:
+    """「午後5:30」も「午後5時」と同じく、午前・午後まで 1 つの時刻として比べる。落とすと、「午前5:30」が「午後5:30」を裏付けてしまう（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_deadline_time_must_match_the_quote() -> None:
     """日付と時刻は 1 つの表現。quote の「11月20日午前9時」は deadline の「11月20日午後5時」を裏付けない（段 5）。"""
     # Arrange
@@ -14044,7 +14194,7 @@ async def test_event_broker_subscribe_delivers_and_stops_after_overflow() -> Non
     task = asyncio.create_task(gen.__anext__())
     await asyncio.sleep(0)
     broker.publish("m", {"type": "job", "n": 1})
-    assert (await task)["n"] == 1
+    assert (await asyncio.wait_for(task, 1))["n"] == 1
     for n in (2, 3, 4):
         broker.publish("m", {"type": "job", "n": n})
     assert [ev["n"] for ev in await asyncio.wait_for(_rest(gen), 1)] == [3]   # あふれたら終わる（待ち続けない）
@@ -14100,13 +14250,13 @@ async def test_sse_stream_survives_keepalive(ctx: AppContext, monkeypatch) -> No
     assert await asyncio.wait_for(body.__anext__(), 1) == b": keepalive\n\n"      # 2 回目の周回でも落ちない
     assert ctx.events.subscriber_count("m-1") == 1                                 # 購読は外れていない
     ctx.events.publish("m-1", {"type": "meeting_status", "status": "transcribing"})
-    chunk = await asyncio.wait_for(body.__anext__(), 1)
-    while chunk == b": keepalive\n\n":
+    async with asyncio.timeout(5):                                                 # 1 回ごとの上限だけだと、keepalive が続く限り終わらない
         chunk = await asyncio.wait_for(body.__anext__(), 1)
+        while chunk == b": keepalive\n\n":
+            chunk = await asyncio.wait_for(body.__anext__(), 1)
     assert chunk.startswith(b"event: meeting_status\n")
     disconnected = True
-    async for _ in body:                                                           # 切断を見て抜け、購読を外す
-        pass
+    await asyncio.wait_for(_rest(body), 5)                                         # 切断を見て抜け、購読を外す
     assert ctx.events.subscriber_count("m-1") == 0
 
 
@@ -15751,6 +15901,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -15763,6 +15914,7 @@ from minutes_local.db.models import Job
 from minutes_local.jobs import handlers
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
+from minutes_local.storage import deletion
 from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
@@ -16011,50 +16163,183 @@ async def test_exclude_failed_is_refused_while_recording_and_upload_continues(cl
 
 # ---- 会議の削除（確認項目書 DL-01） ----
 
-async def test_delete_keeps_the_meeting_until_its_recordings_are_removed(client: httpx.AsyncClient, ctx: AppContext,
-                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
-    """録音を消せなければ会議の行を残し、もう一度の削除でやり直せる。行を先に消すと、残った録音の掃除に二度と届かない（次の削除は 404）。"""
-    # Arrange: 録音の削除が途中で失敗する（開いているファイル・権限など）
+def _stored_audio(ctx: AppContext) -> list[str]:
+    """データディレクトリに残っている録音（退けた場所を含む）のファイル名。"""
+    return sorted(p.name for p in ctx.settings.recordings_dir.rglob("*.wav"))
+
+
+async def _two_chunk_meeting(client: httpx.AsyncClient) -> str:
+    """録音が 2 件ある会議を作り、世代を返す。"""
     await create_meeting(client)
     for seq in range(2):
-        await put_chunk(client, "m-1", seq, sine_pcm(1))
-    rec = recording_dir(ctx, "m-1")
-
-    def half_removed(path: Path, ignore_errors: bool = False) -> None:
-        (rec / "mic/000000.wav").unlink()
-        if not ignore_errors:
-            raise PermissionError(13, "in use", str(path))
-    # Act
-    with monkeypatch.context() as m:
-        m.setattr(shutil, "rmtree", half_removed)
-        failed = await delete_meeting(client, "m-1")
-    # Assert: 消せたと返さず、会議を残す
-    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
-    assert (await client.get("/v1/meetings/m-1")).status_code == 200 and (rec / "mic/000001.wav").exists()
-    # Act: やり直す
-    retried = await delete_meeting(client, "m-1")
-    # Assert
-    assert retried.status_code == 204 and not rec.exists()
-    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+        assert (await put_chunk(client, "m-1", seq, sine_pcm(1))).status_code == 201
+    return str((await client.get("/v1/meetings/m-1")).json()["generation"])
 
 
-async def test_delete_interrupted_after_removing_recordings_can_be_retried(client: httpx.AsyncClient, ctx: AppContext,
-                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """録音を消した後・会議の行を消す前に落ちても行が残る。次の削除は、もう無い録音を消せたものとして扱い、行を消す。"""
+def _half_removed(path: Path) -> None:
+    """途中で失敗する録音の削除（開いているファイル・権限など）。"""
+    sorted(Path(path).rglob("*.wav"))[0].unlink()
+    raise PermissionError(13, "in use", str(path))
+
+
+@pytest.mark.parametrize("failing", ["rename", "sync", "row", "commit"])
+async def test_failed_delete_keeps_every_recording_of_the_remaining_meeting(client: httpx.AsyncClient, ctx: AppContext,
+                                                                            monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
+    """削除が失敗して会議が残るなら、録音は 1 つも欠けない。ブラウザを経ずに届いた録音（IndexedDB に保存できなかった Chunk）は手元に控えが無く、
+    一部でも先に消すと、残った会議の録音を二度と直せない。もう一度の削除でやり直せる。"""
     # Arrange
-    await create_meeting(client)
-    await put_chunk(client, "m-1", 0, sine_pcm(1))
-    rec = recording_dir(ctx, "m-1")
+    generation = await _two_chunk_meeting(client)
+    rec, real_rename, real_delete = recording_dir(ctx, "m-1"), os.rename, repo.delete_meeting
 
-    def interrupted(*_args: object) -> None:
-        raise RuntimeError("interrupted")
+    def in_use(src: Any, dst: Any) -> None:
+        if Path(src) == rec:
+            raise PermissionError(13, "in use", str(src))
+        real_rename(src, dst)
+
+    def broken(*_args: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    def delete_then_break_the_commit(conn: Any, meeting_id: str) -> None:
+        real_delete(conn, meeting_id)
+        conn.execute("PRAGMA defer_foreign_keys = ON")              # 外部キーの検査を COMMIT まで遅らせる
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('x','gone','merge_transcript','pending',1,1)")
     # Act
     with monkeypatch.context() as m:
-        m.setattr(repo, "delete_meeting", interrupted)
-        assert (await delete_meeting(client, "m-1")).status_code == 500
+        if failing == "rename":
+            m.setattr(os, "rename", in_use)
+        elif failing == "sync":
+            m.setattr(deletion, "sync_directories", broken)
+        else:
+            m.setattr(repo, "delete_meeting", broken if failing == "row" else delete_then_break_the_commit)
+        failed = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 会議も録音も元のまま（一覧でも登録済みのまま）
+    assert failed.status_code == 500 and failed.json()["code"] == "INTERNAL"
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert [(rec / f"mic/{seq:06d}.wav").is_file() for seq in range(2)] == [True, True]
+    assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
+    # Act / Assert: やり直せば、どこにも残らない
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404 and _stored_audio(ctx) == [] and not rec.exists()
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_it(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                   monkeypatch: pytest.MonkeyPatch, recreated: bool) -> None:
+    """会議の行を消した後で録音を消せなければ、消せたとは返さない（500）。会議は残らず、同じ要求を送り直せば続きを消す（確認項目書 DL-01）。
+    その間に同じ ID で作り直した会議の録音は消さない。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", _half_removed)
+        failed = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 欠けた録音の会議を残さない
+    assert failed.status_code == 500 and _stored_audio(ctx) != []
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404 and (await client.get("/v1/meetings")).json()["meetings"] == []
+    if recreated:
+        await create_meeting(client)
+        assert (await put_chunk(client, "m-1", 7, sine_pcm(1))).status_code == 201
+    # Act
+    resent = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert: 消し終えた後の送り直しは、従来どおり 404
+    assert resent.status_code == 204 and _stored_audio(ctx) == (["000007.wav"] if recreated else [])
+    assert (await client.get("/v1/meetings/m-1")).status_code == (200 if recreated else 404)
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 404
+
+
+async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """録音は、会議の行の削除がディスクに残ってから消す。コミットしただけ（WAL。synchronous = NORMAL）だと、電源断で行だけが戻り、録音の無い会議が残る。"""
+    # Arrange: 録音を消し始めた時点の DB の本体（電源断で WAL を失った状態）を控える。会議は、もう本体に書かれている
+    generation = await _two_chunk_meeting(client)
+    await ctx.db.flush()
+    real_rmtree = shutil.rmtree
+
+    def meetings_after_power_loss() -> int:
+        copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, tmp_path / "copy.sqlite"))
+        try:
+            return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
+        finally:
+            copy.close()
+    assert meetings_after_power_loss() == 1
+    seen: list[int] = []
+
+    def snapshot_then_remove(path: Path) -> None:
+        seen.append(meetings_after_power_loss())
+        real_rmtree(path)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", snapshot_then_remove)
+        assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
     # Assert
-    assert not rec.exists() and (await client.get("/v1/meetings/m-1")).status_code == 200
-    assert (await delete_meeting(client, "m-1")).status_code == 204
+    assert seen == [0]
+
+
+@pytest.mark.parametrize("generation", ["", ".", "..", "../recordings", "../m-1", "../../recordings/m-1"])
+async def test_delete_never_uses_the_generation_header_as_a_path(client: httpx.AsyncClient, ctx: AppContext, generation: str) -> None:
+    """If-Match は外部入力。退けた録音を探すときにパスへつなぐと、ほかの会議の録音やデータディレクトリを消せてしまう。"""
+    # Arrange: 退けたままの録音がある
+    await _two_chunk_meeting(client)
+    leftover = ctx.settings.recordings_dir / deletion.DELETED_DIR / "someone-else" / "mic" / "000009.wav"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"x")
+    # Act
+    responses = [await client.delete(f"/v1/meetings/{meeting}", headers={"If-Match": generation}) for meeting in ("m-1", "unknown")]
+    # Assert
+    assert [r.status_code for r in responses] == [404, 404]
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav", "000009.wav"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_interrupted_delete_is_settled_at_startup(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                        committed: bool) -> None:
+    """削除の途中で落ちたら、次の起動で決着させる。会議の行が残っていれば（コミットの前に落ちた）録音を戻し、消えていれば録音を消す。"""
+    # Arrange: 録音を退けた後に落ちた。もう 1 つ、前から消せずに残っている録音がある
+    generation = await _two_chunk_meeting(client)
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+        if committed:
+            repo.delete_meeting(conn, "m-1")
+    stuck = ctx.settings.recordings_dir / deletion.DELETED_DIR / "00-stuck"
+    (stuck / "mic").mkdir(parents=True)
+    real_rmtree = shutil.rmtree
+
+    def remove(path: Path) -> None:
+        if Path(path) == stuck:
+            raise PermissionError(13, "in use", str(path))
+        real_rmtree(path)
+    monkeypatch.setattr(shutil, "rmtree", remove)
+    # Act: 1 つを消せなくても、残りを片付ける（起動を止めない）
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Assert
+    assert _stored_audio(ctx) == ([] if committed else ["000000.wav", "000001.wav"]) and stuck.exists()
+    assert (recording_dir(ctx, "m-1") / "mic/000001.wav").exists() is not committed
+    if not committed:
+        assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
+
+
+async def test_delete_refuses_a_linked_recordings_directory(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path) -> None:
+    """会議の録音のディレクトリがリンクなら、会議を残して断る。rmtree はリンクを消さないので、行だけを消すと録音が残り続ける。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    rec, elsewhere = recording_dir(ctx, "m-1"), tmp_path / "elsewhere"
+    rec.rename(elsewhere)
+    rec.symlink_to(elsewhere, target_is_directory=True)
+    # Act
+    r = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert r.status_code == 500 and (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert len(list(elsewhere.rglob("*.wav"))) == 2 and rec.is_symlink()
+
+
+async def test_delete_of_a_meeting_without_recordings_succeeds(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """録音のディレクトリが既に無ければ、消せたものとして扱う。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    shutil.rmtree(recording_dir(ctx, "m-1"))
+    # Act / Assert
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
     assert (await client.get("/v1/meetings/m-1")).status_code == 404
 
 
@@ -16257,7 +16542,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 作り直したジョブの番号（`creation_seq`）は、消した前のジョブより必ず大きい（§21.4） | `test_recreated_job_gets_a_larger_creation_seq` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
 | 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | 反映した要約の版は、`null` で消し、省略で残す（§21.3） | `test_notes_put_distinguishes_null_from_an_omitted_summary_version` |
 | STT の再実行の途中で受け付けた要約の再生成は、再実行の merge の後に 1 回だけ走る（会議は `transcribing` のまま。前の版は読める。§14） | `test_summary_regeneration_waits_for_an_unfinished_rerun` |
@@ -16286,7 +16571,8 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent`、`test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_finds_silent` |
 | transcript は今の版だけを返し、残っていない版は 404 にする（§21.3） | `test_transcript_of_a_version_that_is_not_kept_is_rejected` |
 | 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed`、`test_exclude_failed_is_refused_while_recording_and_upload_continues` |
-| 会議の削除は録音を消せるまで終わらない（消せなければ会議が残り、やり直せる。確認項目書 DL-01）。途中で失敗した削除の後、無くなった録音は一覧で `registered: false` になり、送り直しで直せる（§21.2）。送り直した削除は、作り直した会議を消さない | `test_delete_keeps_the_meeting_until_its_recordings_are_removed`、`test_chunk_list_does_not_report_removed_audio_as_registered`、`test_chunk_list_reports_audio_marked_missing_as_unregistered`、`test_delete_interrupted_after_removing_recordings_can_be_retried`、`test_delete_resent_after_recreation_keeps_the_new_recording`、`test_delete_requires_the_generation` |
+| 会議の削除は、行の削除がディスクに残ってから録音を消す。途中で失敗しても、残った会議の録音は 1 つも欠けない。録音を消し終えなければ 500 で、送り直しか次の起動で続きを消す（§10.4・§21.3、確認項目書 DL-01）。送り直した削除は、作り直した会議を消さず、`If-Match` の値をパスに使わない | `test_failed_delete_keeps_every_recording_of_the_remaining_meeting`、`test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_it`、`test_recordings_are_removed_only_after_the_row_deletion_is_on_disk`、`test_interrupted_delete_is_settled_at_startup`、`test_delete_never_uses_the_generation_header_as_a_path`、`test_delete_refuses_a_linked_recordings_directory`、`test_delete_of_a_meeting_without_recordings_succeeds`、`test_delete_resent_after_recreation_keeps_the_new_recording`、`test_delete_requires_the_generation` |
+| 録音だけが失われた Chunk は、一覧で `registered: false` になり、送り直しで直せる（§21.2） | `test_chunk_list_does_not_report_removed_audio_as_registered`、`test_chunk_list_reports_audio_marked_missing_as_unregistered` |
 | 大文字小文字だけが違う ID は、録音のディレクトリが同じになるときだけ断り、録音のディレクトリを共有する会議を消さない | `test_create_rejects_an_id_that_differs_only_in_case`、`test_create_accepts_a_case_variant_that_has_its_own_directory`、`test_delete_does_not_remove_recordings_shared_with_another_meeting` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
 | STT 実行中は要約を、要約の実行中は STT を lease しない（重ねてよいときを除く。ジョブが実際に読むモデルで決める） | `test_allowed_types_excludes_summary_while_stt_running`、`test_allowed_types_excludes_stt_while_summary_running`、`test_overlap_follows_the_model_the_job_will_load`、`test_waiting_job_does_not_block_overlap_before_it_can_run` |
@@ -16317,7 +16603,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | `test_existing_database_gets_nullable_stop_columns_without_changing_recordings` | §23.4.1 の `test_phase1_db_gains_missing_columns_and_keeps_rows` |
 | `test_start_server_state_creates_data_dir_and_token_owner_only_from_creation` | `test_acquire_data_dir_lock_creates_data_dir_owner_only`、`test_build_context_creates_data_dir_owner_only`（データディレクトリを作る 2 つの入口）、`test_rotate_token_creates_token_owner_only_from_creation` |
 | `test_start_server_state_tightens_loose_existing_permissions` | `test_restrict_to_current_user_sets_owner_only_mode_on_unix`、`test_rotate_token_changes_value_and_keeps_owner_only_permission` |
-| （Phase 1 のテストにない規則） | `test_create_meeting_rejects_unsafe_id`、`test_put_chunk_rejects_meta_that_disagrees_with_url_or_wav`、`test_finalize_requires_both_sources_and_non_negative_counts`、`test_finalize_rejects_sequence_gap_even_when_count_matches`、`test_finalize_does_not_confirm_a_meeting_recreated_during_file_check`、`test_finalize_rejects_audio_removed_by_a_failed_delete_during_file_check`、`test_finalize_binds_to_the_verified_rows`、`test_put_does_not_store_audio_in_a_meeting_recreated_while_the_body_arrives`、`test_health_reports_the_current_free_disk_space`、`test_unhandled_exception_is_logged_with_its_traceback`、`test_rotate_token_writes_every_byte_even_when_writes_are_short`、`test_meeting_without_chunks_completes`、`test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api` ほか |
+| （Phase 1 のテストにない規則） | `test_create_meeting_rejects_unsafe_id`、`test_put_chunk_rejects_meta_that_disagrees_with_url_or_wav`、`test_finalize_requires_both_sources_and_non_negative_counts`、`test_finalize_rejects_sequence_gap_even_when_count_matches`、`test_finalize_does_not_confirm_a_meeting_recreated_during_file_check`、`test_finalize_rejects_audio_lost_during_file_check`、`test_finalize_binds_to_the_verified_rows`、`test_put_does_not_store_audio_in_a_meeting_recreated_while_the_body_arrives`、`test_health_reports_the_current_free_disk_space`、`test_unhandled_exception_is_logged_with_its_traceback`、`test_rotate_token_writes_every_byte_even_when_writes_are_short`、`test_meeting_without_chunks_completes`、`test_web_dir_is_served_at_root_without_token_and_does_not_shadow_api` ほか |
 
 ---
 
@@ -16342,7 +16628,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 
 基本設計 §29 の Step 2-a〜2-i に本書のセクションを対応付ける。
 
-`tests/conftest.py` は `jobs/handlers.py` と全 Fake Provider を読み込むので、2-a のテストを動かすには `__main__.py` 以外の 46 ファイルが要る（§1.2 の 1 で全部を並べる）。2-b 以降の自動テストも 2-a の時点で通る。2-b 以降に残るのは、各行の実機の確認と基本設計 §29 の完了判定である。
+`tests/conftest.py` は `jobs/handlers.py` と全 Fake Provider を読み込むので、2-a のテストを動かすには `__main__.py` 以外の 48 ファイルが要る（§1.2 の 1 で全部を並べる）。2-b 以降の自動テストも 2-a の時点で通る。2-b 以降に残るのは、各行の実機の確認と基本設計 §29 の完了判定である。
 
 | Step | 本書のセクション | 通過すべきテスト |
 | --- | --- | --- |
