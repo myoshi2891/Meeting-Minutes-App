@@ -281,6 +281,27 @@ def test_english_deadline_does_not_cross_sentence_end(deadline: str, quote: str,
 
 
 @pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 日が違えば、時刻が同じでも通さない（12 時間制・24 時間制）
+    ("today 5pm", "Suzuki will submit it yesterday at 5pm", False),
+    ("today at 5pm", "Suzuki will submit it by 5pm", False),
+    ("yesterday 17:00", "Suzuki submitted it today at 17:00", False),
+    ("today 5pm", "Suzuki reviews it today at 9am and submits it tomorrow at 5pm", False),
+    ("yesterday 5pm", "Suzuki submitted it the day before yesterday at 5pm", False),
+    ("yesterday", "Suzuki submitted it the day before yesterday", False),
+    ("today 5pm", "Suzuki reviews it today. 5pm is the call", False),
+    # 日と時刻がそろえば通す
+    ("today", "Suzuki will submit it today.", True),
+    ("today at 5pm", "Suzuki will submit it today, 5 p.m.", True),
+    ("today 17:00", "Suzuki will submit it Today at 17:00", True),
+    ("yesterday 5pm", "Suzuki submitted it yesterday at 5pm", True),
+    ("the day before yesterday", "Suzuki submitted it the day before yesterday", True),
+])
+def test_today_and_yesterday_are_part_of_the_time_expression(deadline: str, quote: str, supported: bool) -> None:
+    """「today」「yesterday」も、後ろの時刻と 1 つの表現として比べる。日を切り出さないと時刻だけが残り、別の日の同じ時刻が裏付けてしまう（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
     ("5 p.m.", "Suzuki will submit it by 5 p.m.", True),
     ("5pm", "Suzuki will submit it by 5 p.m.", True),                          # 書き方の違いは問わない
     ("5 p.m.", "Suzuki will submit it by 5 PM", True),

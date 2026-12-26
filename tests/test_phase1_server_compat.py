@@ -255,6 +255,37 @@ async def test_disk_full_returns_507_and_leaves_no_row(client: httpx.AsyncClient
     assert (await _raw_put(client)).status_code == 201
 
 
+async def test_full_database_returns_507_and_recovers(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """DB の書き込みがディスク満杯で失敗したときも、Phase 1 と同じ 507 で返す。500 にすると、ブラウザは満杯と分からずに再送を続ける。"""
+    # Arrange: いまの大きさから増やせない DB（本物の SQLITE_FULL を起こす）
+    await client.post("/v1/meetings", json=MEETING)
+    pages = ctx.db._write_conn.execute("PRAGMA max_page_count").fetchone()[0]
+    ctx.db._write_conn.execute("PRAGMA max_page_count = 1")
+
+    async def save(text: str) -> httpx.Response:
+        return await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": [text]}, headers={"If-Match": "0"})
+    # Act
+    full = await save("x" * 1_000_000)
+    ctx.db._write_conn.execute(f"PRAGMA max_page_count = {pages}")
+    # Assert: 空きができれば、同じ保存が通る
+    assert full.status_code == 507 and full.json()["code"] == "INSUFFICIENT_STORAGE"
+    assert (await save("x" * 1_000_000)).status_code == 200
+
+
+async def test_other_database_errors_stay_500(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """507 にするのはディスク満杯だけ。ほかの DB のエラーは従来どおり 500。"""
+    # Arrange
+    await client.post("/v1/meetings", json=MEETING)
+
+    def broken(*_args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(repo, "put_notes", broken)
+    # Act
+    r = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": []}, headers={"If-Match": "0"})
+    # Assert
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+
+
 async def test_finalize_publishes_status_even_when_snapshot_write_fails(client: httpx.AsyncClient, ctx: AppContext,
                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """状態の遷移はコミット済み。控えの書き出しが 507 でも通知し、再送（transitioned=False）で 2 度目は流さない。"""

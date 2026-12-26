@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.jobs.context import AppContext
-from minutes_local.jobs.handlers import handle_transcribe
+from minutes_local.jobs.handlers import _sampled_for_stt, handle_transcribe
 from minutes_local.jobs.retry import InvalidAudioError
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.stt.fake_provider import FakeSTTProvider
+from minutes_local.stt.provider import STTSegment
 from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
@@ -50,6 +52,49 @@ async def test_all_silent_meeting_still_completes(client: httpx.AsyncClient, ctx
     await runner.run_until_idle()
     with ctx.db.read() as conn:
         assert repo.get_meeting(conn, "m-1").status == "completed"
+
+
+@pytest.mark.parametrize("server_vad", [True, False], ids=["server-vad", "browser-vad"])
+@pytest.mark.parametrize(("ratio", "status"), [(0.0, "skipped"), (1.0, "completed")])
+async def test_sampling_ratio_sends_silent_chunks_to_stt(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider,
+                                                         server_vad: bool, ratio: float, status: str) -> None:
+    """設定 vadSamplingRatio の割合だけ、無音と判定した Chunk も STT に回す（基本設計 §13.2）。既定の 0 では回さない。VAD の判定は書き換えない。"""
+    # Arrange: サーバーの VAD があればその判定、無ければブラウザの判定（hasVoice）で無音になる Chunk。STT は小声の発話を拾う
+    stt_provider.script = lambda _req: [STTSegment(0.0, 2.0, "小声の発話", -0.2, 0.05)]
+    if not server_vad:
+        ctx.vad = None
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, silence_pcm(30))
+    async with ctx.db.write() as conn:
+        repo.update_chunk(conn, repo.list_chunks(conn, "m-1")[0].id, has_voice=False)
+    assert (await client.put("/v1/settings", json={"vadSamplingRatio": ratio})).status_code == 200
+    await finalize(client, "m-1", mic=1)
+    # Act
+    await runner.run_until_idle()
+    # Assert: 文字起こしの結果があれば、無音の判定の誤りとして数える
+    with ctx.db.read() as conn:
+        chunk = repo.list_chunks(conn, "m-1")[0]
+        missed = conn.execute("SELECT COUNT(*) AS n FROM usage_metrics WHERE metric = 'vad_false_negative'").fetchone()["n"]
+        assert repo.get_meeting(conn, "m-1").status == "completed"
+        assert bool(repo.list_segments(conn, "m-1", merged_version=1)) is (ratio == 1.0)
+    assert chunk.stt_status == status and chunk.has_voice is False
+    assert missed == (1 if ratio == 1.0 else 0)
+
+
+async def test_sampling_is_decided_by_the_chunk_id(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """サンプリングは Chunk の ID で決める。再試行で結果が変わらず、選ばれる割合は設定に近い。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, silence_pcm(1))
+    with ctx.db.read() as conn:
+        base = repo.list_chunks(conn, "m-1")[0]
+    chunks = [base.model_copy(update={"id": f"chunk-{i}"}) for i in range(2000)]
+    # Act
+    picked = [_sampled_for_stt(c, 0.1) for c in chunks]
+    # Assert
+    assert picked == [_sampled_for_stt(c, 0.1) for c in chunks]
+    assert 140 <= sum(picked) <= 260
+    assert not any(_sampled_for_stt(c, 0.0) for c in chunks) and all(_sampled_for_stt(c, 1.0) for c in chunks)
 
 
 async def test_expired_worker_with_no_segments_does_not_complete_chunk(client: httpx.AsyncClient, ctx: AppContext,

@@ -468,3 +468,19 @@ async def test_notes_put_requires_a_revision(client: httpx.AsyncClient, if_match
     assert r.status_code == status and r.json()["code"] == "VALIDATION"
     notes = (await client.get("/v1/meetings/m-1/notes")).json()
     assert notes["blocknoteJson"] == ["保存済み"] and notes["revision"] == 1
+
+
+@pytest.mark.parametrize(("sent", "stored"), [({}, 2), ({"lastAppliedSummaryVersion": None}, None), ({"lastAppliedSummaryVersion": 3}, 3)],
+                         ids=["omitted", "null", "number"])
+async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(client: httpx.AsyncClient, sent: dict[str, int | None],
+                                                                            stored: int | None) -> None:
+    """反映した要約の版は、省略なら前の値のまま、null なら消す。null を省略と同じに扱うと、要約を反映していない内容に置き換えても前の版が残る。"""
+    # Arrange: 要約の版 2 を反映したノート
+    await create_meeting(client)
+    first = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["要約入り"], "lastAppliedSummaryVersion": 2}, headers={"If-Match": "0"})
+    assert first.json()["lastAppliedSummaryVersion"] == 2
+    # Act
+    r = await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": ["書き直し"], **sent}, headers={"If-Match": "1"})
+    # Assert
+    assert r.status_code == 200 and r.json()["lastAppliedSummaryVersion"] == stored
+    assert (await client.get("/v1/meetings/m-1/notes")).json()["lastAppliedSummaryVersion"] == stored

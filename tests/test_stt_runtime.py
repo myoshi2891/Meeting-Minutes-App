@@ -1057,3 +1057,110 @@ async def test_download_failure_is_reported_not_lost(client: httpx.AsyncClient, 
     await ctx.downloads.wait()                                       # バックグラウンドのタスクの例外として消えない
     downloads = (await client.get("/v1/models")).json()["downloads"]
     assert downloads == [{"name": "tiny", "status": "failed", "error": "download host not allowed: evil.example"}]
+
+
+def _install(ctx: AppContext, name: str, content: bytes) -> Path:
+    """配置済みのモデルを作る（全ファイルが同じ内容）。"""
+    directory = models_dir.whisper_model_dir(ctx.settings.models_dir, name)
+    directory.mkdir(parents=True)
+    for fname in models_dir.whisper_files(name):
+        (directory / fname).write_bytes(content)
+    return directory
+
+
+def _contents(directory: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+
+async def _download(client: httpx.AsyncClient, ctx: AppContext, name: str) -> dict[str, str | None]:
+    assert (await client.post("/v1/models/download", json={"kind": "stt", "name": name})).status_code == 202
+    await ctx.downloads.wait()
+    return (await client.get("/v1/models")).json()["downloads"][0]
+
+
+@pytest.mark.parametrize("failing_file", ["tokenizer.json", "model.bin"])
+async def test_failed_download_keeps_the_installed_model_unchanged(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                   failing_file: str) -> None:
+    """取り直しが途中で失敗したら、配置済みのモデルを元のまま残す。1 ファイルずつ置き換えると、新しい設定と古い重みが混ざったモデルが配置済みに見える。"""
+    # Arrange
+    installed = _install(ctx, "base", b"old")
+    before = _contents(installed)
+
+    def fake_download(url: str, dest: Path, **_: object) -> Path:
+        if url.endswith(failing_file):
+            raise httpx.ConnectError("connection lost")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"new")
+        return dest
+    monkeypatch.setattr("minutes_local.api.routes_models.download_file", fake_download)
+    # Act
+    result = await _download(client, ctx, "base")
+    # Assert
+    assert result["status"] == "failed"
+    assert _contents(installed) == before and models_dir.installed_whisper_models(ctx.settings.models_dir) == {"base"}
+
+
+async def test_completed_download_replaces_the_whole_model(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """全ファイルがそろってから、モデルのディレクトリごと置き換える。前のモデルだけにあったファイルも、取得の作業場所も残さない。"""
+    # Arrange: 前のモデルには、いまの一覧に無いファイルもある
+    installed = _install(ctx, "base", b"old")
+    (installed / "vocabulary.json").write_bytes(b"old")
+    seen: list[dict[str, bytes]] = []
+
+    def fake_download(url: str, dest: Path, **_: object) -> Path:
+        seen.append(_contents(installed))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"new")
+        return dest
+    monkeypatch.setattr("minutes_local.api.routes_models.download_file", fake_download)
+    # Act
+    result = await _download(client, ctx, "base")
+    # Assert: 取得の間、配置済みのモデルは前のまま
+    assert result["status"] == "completed"
+    assert all(set(snapshot.values()) == {b"old"} for snapshot in seen)
+    assert _contents(installed) == dict.fromkeys(models_dir.whisper_files("base"), b"new")
+    assert [p.name for p in installed.parent.iterdir()] == ["base"]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize("already_installed", [False, True], ids=["first-download", "download-again"])
+def test_model_whose_publication_cannot_be_synced_is_rolled_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_installed: bool) -> None:
+    """置き換えた後の同期に失敗したら、置き換えを戻す。初めての取得なら配置済みにせず、取り直しなら前のモデルを残す。"""
+    # Arrange: 取得を終えた作業場所
+    final = models_dir.whisper_model_dir(tmp_path, "tiny")
+    if already_installed:
+        final.mkdir(parents=True)
+        (final / "model.bin").write_bytes(b"old")
+    staging = models_dir.prepare_whisper_download(tmp_path, "tiny")
+    staging.mkdir(parents=True)
+    (staging / "model.bin").write_bytes(b"new")
+
+    def failing(*_args: object) -> None:
+        raise OSError(5, "Input/output error")
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(models_dir, "sync_directories", failing)
+        with pytest.raises(OSError):
+            models_dir.publish_whisper_model(tmp_path, "tiny", tmp_path)
+    # Assert
+    assert models_dir.installed_whisper_models(tmp_path) == ({"tiny"} if already_installed else set())
+    if already_installed:
+        assert (final / "model.bin").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["before-the-new-model", "after-the-new-model"])
+def test_interrupted_publication_is_settled(tmp_path: Path, published: bool) -> None:
+    """置き換えの途中（前のモデルを退けた後）で落ちても、前のモデルか新しいモデルのどちらか 1 つがそろって残る。"""
+    # Arrange: 前のモデルは退けてある。新しいモデルは置いた後か、置く前
+    final = models_dir.whisper_model_dir(tmp_path, "tiny")
+    previous = final.with_name(".tiny.previous")
+    previous.mkdir(parents=True)
+    (previous / "model.bin").write_bytes(b"old")
+    if published:
+        final.mkdir()
+        (final / "model.bin").write_bytes(b"new")
+    # Act
+    models_dir.settle_whisper_downloads(tmp_path)
+    # Assert
+    assert (final / "model.bin").read_bytes() == (b"new" if published else b"old")
+    assert [p.name for p in final.parent.iterdir()] == ["tiny"]

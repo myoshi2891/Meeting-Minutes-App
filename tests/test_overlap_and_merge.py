@@ -165,6 +165,8 @@ async def test_only_adjacent_chunks_are_deduplicated(client: httpx.AsyncClient, 
         async with ctx.db.write() as conn:
             conn.execute("DELETE FROM transcript_segments")
             chunks = repo.list_chunks(conn, "m-1")
+            for c in chunks:      # 30 秒の続いた Chunk
+                repo.update_chunk(conn, c.id, end_offset_ms=c.start_offset_ms + 30000)
             for seq, start in starts.items():
                 conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
                              "VALUES (?,'m-1',?,'mic',0,?,?,'来週までに対応します',0.5,0)", (f"s{seq}", chunks[seq].id, start, start + 3000))
@@ -185,6 +187,7 @@ async def test_equal_confidence_keeps_the_preceding_chunk_even_if_it_starts_late
         await put_chunk(client, "m-1", seq, sine_pcm(1))
     async with ctx.db.write() as conn:
         first, second = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, first.id, end_offset_ms=second.start_offset_ms)      # 続いた Chunk
         for chunk, sid, start, conf in ((first, "from-chunk-0", 27200, 0.5), (second, "from-chunk-1", 27000, later_confidence)):
             conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
                          "VALUES (?,'m-1',?,'mic',0,?,?,'来週までに対応します',?,0)", (sid, chunk.id, start, start + 3000, conf))
@@ -192,3 +195,34 @@ async def test_equal_confidence_keeps_the_preceding_chunk_even_if_it_starts_late
         run_merge(conn, "m-1", ctx.settings.thresholds)
         # Assert: 確信度が違えば、従来どおり高い方
         assert [s.id for s in repo.list_segments(conn, "m-1", merged_version=1)] == [kept]
+
+
+@pytest.mark.parametrize(("second_start_ms", "rows", "kept"), [
+    # 続いた Chunk の境界（30 秒）の重複は、境界をまたぐ長い行も含めて従来どおり 1 つにする
+    (30000, ((28000, 30000), (28100, 30100)), ["s1"]),
+    (30000, ((18000, 30000), (27000, 31000)), ["s1"]),
+    # 続いていない Chunk には Overlap を付けない（handle_transcribe）。時刻が重なっていても別の発話
+    (29000, ((28000, 30000), (28100, 30100)), ["s1", "s2"]),
+    (31000, ((28000, 30000), (28100, 30100)), ["s1", "s2"]),
+    # 続いていても、境界から離れた行は Overlap の音声ではない（STT の時刻が Chunk の外まで伸びたとき）
+    (30000, ((36000, 40000), (36500, 40000)), ["s1", "s2"]),
+    (30000, ((20000, 24000), (20500, 24000)), ["s1", "s2"]),
+], ids=["contiguous", "long-segment", "overlapping-chunks", "gap", "after-the-window", "before-the-window"])
+async def test_only_rows_near_a_contiguous_boundary_are_deduplicated(client: httpx.AsyncClient, ctx: AppContext, second_start_ms: int,
+                                                                     rows: tuple[tuple[int, int], tuple[int, int]], kept: list[str]) -> None:
+    """重複を解決するのは、続いた Chunk の境界の前後（merge_window_ms）に両方の行が掛かる組だけ（基本設計 §11.3）。"""
+    # Arrange: 0〜30 秒の Chunk と、second_start_ms から始まる Chunk に、同じ文面の行を 1 つずつ置く
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        first, second = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, first.id, start_offset_ms=0, end_offset_ms=30000)
+        repo.update_chunk(conn, second.id, start_offset_ms=second_start_ms, end_offset_ms=second_start_ms + 30000)
+        for sid, chunk, (start, end) in zip(("s1", "s2"), (first, second), rows, strict=True):
+            conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
+                         "VALUES (?,'m-1',?,'mic',0,?,?,'来週までに対応します',0.5,0)", (sid, chunk.id, start, end))
+        # Act
+        run_merge(conn, "m-1", ctx.settings.thresholds)
+        # Assert
+        assert [s.id for s in repo.list_segments(conn, "m-1", merged_version=1)] == kept

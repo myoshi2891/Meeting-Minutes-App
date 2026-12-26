@@ -27,7 +27,7 @@ from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.stt.provider import STTRequest, STTSegment
-from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
 async def _seed(client: httpx.AsyncClient, n: int = 2) -> None:
@@ -1884,3 +1884,29 @@ async def test_vad_retry_after_committed_result_does_not_requeue_completed_chunk
         meeting = repo.get_meeting(conn, "m-1")
     assert chunk is not None and chunk.stt_status == "completed"
     assert meeting is not None and meeting.status == "completed"
+
+
+async def test_vad_expiring_after_its_committed_result_still_schedules_the_merge(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """最後の Chunk を無音と記録した後・完了の記録の前に、最後の試行の lease が切れても、merge を作って会議を進める。
+    作らないと、後に終わる Chunk が無い会議は、利用者が vad を再試行するまで transcribing のまま止まる。"""
+    # Arrange: VAD の結果（無音）はコミットしたが、完了報告の前に止まった
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, silence_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    async with ctx.db.write() as conn:
+        vad = repo.lease_job(conn, "w-slow", ["vad_chunk"], now_ms())
+        assert vad is not None
+    await handlers.handle_vad(ctx, vad)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (vad.id,))
+    published: list[dict[str, Any]] = []
+    with monkeypatch.context() as m:
+        m.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event["job"]) if event["type"] == "job" else None)
+        # Act
+        assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert: 作った merge もイベントで流し、会議は要約まで進む
+    assert [(j["job_type"], j["status"]) for j in published] == [("vad_chunk", "failed"), ("merge_transcript", "pending")]
+    await runner.run_until_idle()
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == "completed"

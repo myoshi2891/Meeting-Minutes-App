@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import Any
+
+import pytest
 
 from minutes_local.db import repo
 from minutes_local.db.connection import Database, now_ms
@@ -112,3 +115,73 @@ async def test_expired_worker_cannot_write_segments(ctx: AppContext) -> None:
     with ctx.db.read() as conn:
         rows = conn.execute("SELECT text FROM transcript_segments WHERE chunk_id='c'").fetchall()
     assert len(rows) == 1
+
+
+async def _write(db: Database, sync: bool, *statements: tuple[str, tuple[object, ...]]) -> None:
+    """write() か write_sync() の 1 トランザクションで文を実行する。"""
+    if sync:
+        with db.write_sync() as conn:
+            for sql, args in statements:
+                conn.execute(sql, args)
+        return
+    async with db.write() as conn:
+        for sql, args in statements:
+            conn.execute(sql, args)
+
+
+_PUT_SETTING = "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, 0)"
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["write", "write_sync"])
+async def test_storage_full_is_not_replaced_by_the_rollback_failure(ctx: AppContext, sync: bool) -> None:
+    """SQLite はディスク満杯でトランザクションを自分で巻き戻す。続けて ROLLBACK を出すと「no transaction is active」になり、元の原因が消える。"""
+    # Arrange: いまの大きさから増やせない DB（本物の SQLITE_FULL を起こす）
+    pages = ctx.db._write_conn.execute("PRAGMA max_page_count").fetchone()[0]
+    ctx.db._write_conn.execute("PRAGMA max_page_count = 1")
+    # Act
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        await _write(ctx.db, sync, (_PUT_SETTING, ("big", "x" * 1_000_000)))
+    # Assert: 元のエラーが残り、空きができれば同じ接続で書ける
+    assert raised.value.sqlite_errorcode == sqlite3.SQLITE_FULL
+    ctx.db._write_conn.execute(f"PRAGMA max_page_count = {pages}")
+    await _write(ctx.db, sync, (_PUT_SETTING, ("small", "1")))
+    with ctx.db.read() as conn:
+        assert repo.get_settings(conn) == {"small": 1}
+
+
+class _RollbackFails:
+    """ROLLBACK だけが失敗する接続。"""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+        if sql == "ROLLBACK":
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, *args)
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["write", "write_sync"])
+async def test_rollback_failure_does_not_replace_the_original_error(ctx: AppContext, monkeypatch: pytest.MonkeyPatch, sync: bool) -> None:
+    """後始末の失敗で、呼び出し側へ上げる元の例外を置き換えない。"""
+    # Arrange
+    monkeypatch.setattr(ctx.db, "_write_conn", _RollbackFails(ctx.db._write_conn))
+    # Act / Assert: 一意制約の違反（元の例外）がそのまま上がる
+    with pytest.raises(sqlite3.IntegrityError):
+        await _write(ctx.db, sync, (_PUT_SETTING, ("k", "1")), (_PUT_SETTING, ("k", "2")))
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["write", "write_sync"])
+async def test_failed_commit_does_not_leave_the_transaction_open(ctx: AppContext, sync: bool) -> None:
+    """COMMIT が失敗したときも巻き戻す。開いたまま残すと、以後の書き込みがすべて BEGIN で失敗する。"""
+    # Arrange / Act: 外部キーの検査を COMMIT まで遅らせ、COMMIT を失敗させる
+    with pytest.raises(sqlite3.IntegrityError):
+        await _write(ctx.db, sync, ("PRAGMA defer_foreign_keys = ON", ()),
+                     ("INSERT INTO meeting_notes (meeting_id, blocknote_json, updated_at) VALUES ('no-meeting', '[]', 0)", ()))
+    # Assert
+    await _write(ctx.db, sync, (_PUT_SETTING, ("k", "1")))
+    with ctx.db.read() as conn:
+        assert repo.get_settings(conn) == {"k": 1} and repo.get_notes(conn, "no-meeting") is None
