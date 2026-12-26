@@ -188,6 +188,26 @@ async def _merged_two_chunk_meeting(client: httpx.AsyncClient, runner: JobRunner
     return before   # type: ignore[no-any-return]
 
 
+async def test_transcript_of_a_version_that_is_not_kept_is_rejected(client: httpx.AsyncClient, runner: JobRunner) -> None:
+    """読めるのは今の版だけ（merge は残す行の版を新しい版に付け替える）。ほかの版を空の一覧の 200 で返すと、発話の無い会議と区別できない。"""
+    async def get(version: int | None = None) -> httpx.Response:
+        return await client.get("/v1/meetings/m-1/transcript", params={} if version is None else {"version": version})
+    # Arrange / Assert: merge の前（版 0）と、やり直しの途中（今の版は 1 のまま）は、今の版として読める
+    await create_meeting(client)
+    assert (await get()).status_code == 200 and (await get(0)).json() == (await get()).json()
+    before = await _merged_two_chunk_meeting(client, runner)
+    assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": "base"})).status_code == 202
+    assert (await get(1)).json() == before
+    # Act: やり直しの merge が版を 2 に進める
+    await runner.run_until_idle()
+    # Assert: 前の版・まだ無い版は 404。今の版は、明示しても省略と同じ
+    for version in (0, 1, 3, -1, 2**70):
+        r = await get(version)
+        assert (r.status_code, r.json()["code"]) == (404, "NOT_FOUND"), version
+    current = await get(2)
+    assert current.status_code == 200 and current.json()["segments"] and current.json() == (await get()).json()
+
+
 async def test_rerun_keeps_published_transcript_until_its_merge_replaces_it(client: httpx.AsyncClient, ctx: AppContext,
                                                                            runner: JobRunner) -> None:
     """手動 STT は公開中の segments を消さない。やり直しの結果は merge が版を上げるときに入れ替える（§12 request_rerun_stt）。"""

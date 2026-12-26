@@ -768,6 +768,96 @@ async def test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model
     assert (job.status, job.error_class, job.model_name) == ("retrying", "TIMEOUT", "base")
 
 
+async def _manual_job(client: httpx.AsyncClient, ctx: AppContext, max_attempts: int) -> str:
+    """無音とみなされた 1 Chunk の会議の、手動 STT のジョブ（行に model_name が無く、会議のモデルも未記録）。"""
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    await JobRunner(ctx, HANDLERS).run_until_idle()
+    job_id = (await client.post("/v1/meetings/m-1/chunks/mic/0/transcribe")).json()["jobId"]
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = ? WHERE id = ?", (max_attempts, job_id))
+        assert repo.get_job(conn, job_id).model_name is None and repo.get_meeting(conn, "m-1").stt_model_used is None
+    return str(job_id)
+
+
+async def _lose_worker(ctx: AppContext, handlers: dict) -> None:  # type: ignore[type-arg]
+    """ワーカーごと落ちた試行を作る。取り消しは Runner も記録しない（行は processing のまま残る）ので、落ちたときと同じく lease 切れで回収する。"""
+    with pytest.raises(asyncio.CancelledError):
+        await JobRunner(ctx, handlers).run_once()
+    async with ctx.db.write() as conn:
+        assert conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE status = 'processing'").rowcount == 1
+
+
+async def _lose_worker_during_inference(ctx: AppContext) -> list[str]:
+    """推論の途中で落ちた試行を作る。戻り値は使っていたモデル。"""
+    used: list[str] = []
+
+    async def lost(req: STTRequest, timeout_s: float) -> STTResult:
+        used.append(req.model_name)
+        raise asyncio.CancelledError
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ctx.stt, "transcribe", lost)
+        await _lose_worker(ctx, HANDLERS)
+    return used
+
+
+async def test_manual_job_lost_with_its_worker_tries_the_smaller_model(client: httpx.AsyncClient, ctx: AppContext, stt_provider: FakeSTTProvider) -> None:
+    """手動 STT の最後の試行がワーカーごと落ちたときも、その間に会議のモデルが落とされていれば、落とした後のモデルで続ける。失敗は報告されないので、
+    使ったモデルを試行が控えておかないと、Sweeper は小さいモデルがあるかを決められず、Chunk を failed にして transcript の更新を止める。"""
+    # Arrange: small の最後の試行の間に、並行したジョブの OOM で会議のモデルが base に落とされ、ワーカーが落ちる
+    job_id = await _manual_job(client, ctx, max_attempts=1)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="base")
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        waiting = repo.get_job(conn, job_id)
+        assert (waiting.status, waiting.model_name) == ("retrying", "base")
+        assert repo.get_chunk(conn, waiting.chunk_id).stt_status != "failed"
+    # Act / Assert: base で終わり、transcript の版が上がる
+    await JobRunner(ctx, HANDLERS).run_until_idle()
+    assert [c.model_name for c in stt_provider.calls] == ["base"]
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, job_id).status == "completed" and repo.get_meeting(conn, "m-1").transcript_version == 2
+
+
+async def test_manual_job_lost_before_choosing_a_model_is_not_judged_by_the_previous_attempt(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """控えたモデルは、その試行だけのもの。モデルを決める前に落ちた試行を前の試行のモデルで比べると、試していない段を試したことにする。"""
+    # Arrange: 1 回目は small の推論中に落ちる。2 回目（最後）は lease した直後に落ちる
+    job_id = await _manual_job(client, ctx, max_attempts=2)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    async with ctx.db.write() as conn:
+        repo.update_meeting(conn, "m-1", stt_model_used="base")
+
+    async def lost_at_once(_ctx: AppContext, _job: Job) -> str | None:
+        raise asyncio.CancelledError
+    await _lose_worker(ctx, {"transcribe_chunk": lost_at_once})
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_job(conn, job_id).status == "failed"
+
+
+async def test_manual_job_uses_the_newly_selected_model_after_its_worker_was_lost(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  stt_provider: FakeSTTProvider) -> None:
+    """試行が控えたモデルは、次の試行の指定にはならない。落ちた後に利用者が設定のモデルを変えれば、手動 STT は変えた後のモデルで走る。"""
+    # Arrange
+    await _manual_job(client, ctx, max_attempts=5)
+    assert await _lose_worker_during_inference(ctx) == ["small"]
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    ctx.models.stt = tiers.stt_candidate(ctx.models.tier, "tiny", None)
+    # Act
+    assert await JobRunner(ctx, HANDLERS).run_once()
+    # Assert
+    assert [c.model_name for c in stt_provider.calls] == ["tiny"]
+
+
 async def test_exhausted_job_fails_once_there_is_no_smaller_model_left(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
     """回数切れの後に続けるのは、使ったモデルより小さいモデルがある間だけ。どのモデルでも OOM になるジョブを、いつまでも実行しない。"""
     # Arrange
@@ -1070,6 +1160,34 @@ async def test_download_result_is_visible_and_reselects_the_model(client: httpx.
     assert body["downloads"] == [{"name": "base", "status": "completed", "error": None}]
     assert [m["name"] for m in body["stt"] if m["installed"] and m["selected"]] == ["base"]   # 再起動なしで使える
     assert ctx.models.stt is not None and ctx.models.stt.name == "base"
+
+
+async def test_download_finishes_even_if_the_reselection_fails(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                               caplog: pytest.LogCaptureFixture) -> None:
+    """モデルを置いた後の選び直し（refresh_stt）が失敗しても、取得は終わったと記録し、置いたモデルを残す。記録しないと、画面はいつまでも取得中のまま。"""
+    # Arrange
+    ctx.models.stt, ctx.models.installed_stt = None, set()
+
+    def fake_download(url: str, dest: Path, **_: object) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"new")
+        return dest
+
+    def failing_refresh(_ctx: AppContext) -> None:
+        raise PermissionError("models directory is not readable")
+    monkeypatch.setattr("minutes_local.api.routes_models.download_file", fake_download)
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr("minutes_local.api.routes_models.refresh_stt", failing_refresh)
+        assert (await client.post("/v1/models/download", json={"kind": "stt", "name": "base"})).status_code == 202
+        await ctx.downloads.wait()
+    # Assert: 失敗は隠さずログに残す
+    assert ctx.downloads.view() == [{"name": "base", "status": "completed", "error": None}]
+    assert set(_contents(models_dir.whisper_model_dir(ctx.settings.models_dir, "base")).values()) == {b"new"}
+    assert "models directory is not readable" in caplog.text
+    # Assert: 次に設定画面を開けば選ばれる
+    body = (await client.get("/v1/models")).json()
+    assert [m["name"] for m in body["stt"] if m["installed"] and m["selected"]] == ["base"]
 
 
 async def test_download_failure_is_reported_not_lost(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:

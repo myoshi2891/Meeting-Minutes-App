@@ -32,8 +32,8 @@ async def test_drift_samples_are_stored_and_aggregated(client: httpx.AsyncClient
         await put_chunk(client, "m-1", seq, sine_pcm(30), source="system", meta=_meta(seq, "system", -float(seq)))
 
     detail = (await client.get("/v1/meetings/m-1")).json()
-    assert detail["syncDriftMs"] is not None
-    assert detail["syncDriftMs"]["p99"] >= detail["syncDriftMs"]["p95"] >= 0
+    # mic と system の差の絶対値は 0・1・2・3。nearest-rank なので、4 件の p95・p99 はどちらも最大の値
+    assert detail["syncDriftMs"] == {"p95": 3.0, "p99": 3.0}
 
     # サーバー再起動後も SQLite から同じ値が出る（メモリ上のキャッシュを持たない）
     with ctx.db.read() as conn:

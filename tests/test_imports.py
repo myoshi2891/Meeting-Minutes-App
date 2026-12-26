@@ -70,6 +70,9 @@ NETWORK_CALLS = {"open_connection", "open_unix_connection", "create_connection",
                  "create_subprocess_exec", "create_subprocess_shell", "urlopen",
                  "connect_ex", "sock_connect", "sock_sendto", "sendto", "sendmsg",
                  "getaddrinfo", "getnameinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getfqdn"}
+# 「from X import *」を許さないモジュール（下のモジュールも含む。asyncio.subprocess など）。NETWORK_CALLS・os の関数・socket の connect を
+# 名前だけで呼べるようにするので、呼び出しを見ても拾えない。パッケージの中のモジュールからの「import *」は、元のモジュールを検査するので見ない
+WILDCARD_FORBIDDEN = {"asyncio", "os", "socket", "_socket"}
 # subprocess で起動してよいコマンド（モジュール → argv[0] の式）。import の許可だけでは「subprocess.run(["curl", ...])」で外へ通信できる。
 # argv[0] は式の形で照合し、式に出る変数の束縛もこの値に固定する（別の値を代入した「icacls」を通さない）
 _SYSTEM32 = "Path(os.environ.get('SystemRoot', 'C:\\\\Windows')) / 'System32'"
@@ -131,6 +134,7 @@ def _network_calls(path: Path) -> set[str]:
     """接続・子プロセスの起動。属性の呼び出し（「asyncio.open_connection」「os.system」）と、名前で import したもの
     （「from asyncio import open_connection as oc」「from os import system」。別名を問わず元の名前で数える）の両方を拾う。
     os を別名で import したもの（「import os as o」→「o.system」）も os として数える。
+    これらを持つモジュールの「import *」（WILDCARD_FORBIDDEN）は、呼び出しを名前から読めなくなるので、import そのものを数える。
     socket・_socket を import したモジュールの「.connect」も数える（受け手が socket 以外の import した名前なら数えない。
     ただし、その名前を import 以外でも束縛している・socket の別名としても import しているなら数える）。"""
     found: set[str] = set()
@@ -165,7 +169,9 @@ def _network_calls(path: Path) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0:
             for a in node.names:
-                if a.name in NETWORK_CALLS:
+                if a.name == "*" and (node.module or "").split(".")[0] in WILDCARD_FORBIDDEN:
+                    found.add(f"{node.module}.*")
+                elif a.name in NETWORK_CALLS:
                     found.add(a.name)
                 elif node.module == "os" and OS_PROCESS_CALLS.fullmatch(a.name):
                     found.add(f"os.{a.name}")
@@ -342,6 +348,24 @@ def test_network_calls_detects_from_imports(tmp_path: Path) -> None:
     found = _network_calls(src)
     # Assert: 関係の無い名前（os.path）は拾わない
     assert found == {"open_connection", "os.system", "os.spawnv", "os.popen", "os.execv"}
+
+
+@pytest.mark.parametrize(("rel", "body", "expected"), [
+    ("jobs/m.py", "from asyncio import *\nasync def f():\n    await open_connection('h', 1)\n", ["asyncio.*"]),
+    ("jobs/m.py", "from asyncio.subprocess import *\nasync def f():\n    await create_subprocess_exec('curl')\n", ["asyncio.subprocess.*"]),
+    ("jobs/m.py", "from os import *\nsystem('curl https://example.com')\n", ["os.*"]),
+    # socket の import を許した bootstrap.py でも、名前だけの呼び出し（create_connection・getaddrinfo）が読めなくなる
+    ("bootstrap.py", "from socket import *\ncreate_connection(('h', 1))\ngetaddrinfo('data.example', 80)\n", ["socket.*"]),
+    # 接続・子プロセスの関数を持たないモジュールと、パッケージの中のモジュール（それ自体を検査する）は違反にしない
+    ("jobs/m.py", "from math import *\nfrom .events import *\nx = sqrt(2)\n", []),
+])
+def test_wildcard_import_of_a_connecting_module_is_rejected(tmp_path: Path, rel: str, body: str, expected: list[str]) -> None:
+    """「from asyncio import *」は、禁止した関数を名前だけで呼べるようにする。呼び出しは属性でも名前での import でもないので、import そのものを違反にする。"""
+    # Arrange
+    src = tmp_path / "m.py"
+    src.write_text(body, encoding="utf-8")
+    # Act / Assert
+    assert _network_offenders(rel, src) == [f"{rel}: {name}" for name in expected]
 
 
 def test_network_calls_detects_socket_connect(tmp_path: Path) -> None:
