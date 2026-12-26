@@ -285,7 +285,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             if latest is None or latest.generation != meeting.generation or current is None or current.id != existing.id:
                 return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
             # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
-            # ブラウザが再送して回復する経路）。照合の後に削除が途中で失敗すると行は残って録音だけが欠けるので、有無はロックの中で見直す
+            # ブラウザが再送して回復する経路）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、有無はロックの中で見直す
             if not intact or await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]):
                 failed = _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
@@ -390,7 +390,7 @@ async def list_chunks(meeting_id: str, request: Request) -> Any:
         if repo.get_meeting(conn, meeting_id) is None:
             return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         chunks = repo.list_chunks(conn, meeting_id)
-    # 録音が無い Chunk（途中で失敗した削除は行を残す。§21.3）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
+    # 録音が無い Chunk（手で消した・記憶装置の故障など。行は残る）と、欠損・破損と記録した Chunk は registered: false で返す。ブラウザの確定処理は
     # この一覧で送り直す Chunk を決める。行があるだけで true にすると、送り直さないまま手元の録音を消し、直せなくなる
     gone = {c.id for c in await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, chunks)}
     return {"meetingId": meeting_id, "chunks": [
@@ -442,7 +442,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
         stored = repo.list_chunks(conn, meeting_id)
         if current.status in OPEN_STATUSES and {(c.id, c.sha256) for c in stored} != {(c.id, c.sha256) for c in chunks}:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
-        # 照合の後に会議の削除が途中で失敗すると、行はそのままで録音だけが欠ける（§21.3 は行を残す）。削除も書き戻しも同じロックの中なので、
+        # 照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。書き戻しは同じロックの中なので、
         # ここではファイルが残っているかだけを見る（内容は照合済み。sha256 はロックの中で計算し直さない）
         gone = await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, stored)
         if gone:

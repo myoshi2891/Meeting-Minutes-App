@@ -53,6 +53,10 @@ def get_meeting(conn: sqlite3.Connection, meeting_id: str) -> Meeting | None:
     return _row(Meeting, conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone())
 
 
+def get_meeting_by_generation(conn: sqlite3.Connection, generation: str) -> Meeting | None:
+    return _row(Meeting, conn.execute("SELECT * FROM meetings WHERE generation = ?", (generation,)).fetchone())
+
+
 def list_meetings(conn: sqlite3.Connection) -> list[Meeting]:
     rows = conn.execute("SELECT * FROM meetings ORDER BY created_at DESC").fetchall()
     return [_row(Meeting, r) for r in rows]

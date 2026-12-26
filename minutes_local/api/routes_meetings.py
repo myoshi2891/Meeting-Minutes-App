@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -16,6 +14,7 @@ from pydantic import BaseModel
 from ..db import repo
 from ..jobs import pipeline
 from ..jobs.selection import refresh_llm, refresh_stt
+from ..storage import deletion
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
 from .routes_jobs import job_events, jobs_event
 
@@ -71,36 +70,39 @@ async def meeting_detail(meeting_id: str, request: Request) -> Any:
     }
 
 
-def _remove_recordings(path: Path) -> None:
-    """録音のディレクトリを丸ごと消す。既に無ければ何もしない。消せないものがあれば OSError を送出する（残っているのに消せたことにしない）。"""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return
-    shutil.rmtree(path)
-
-
 @router.delete("/meetings/{meeting_id}", status_code=204)
 async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[str | None, Header()] = None) -> Response:
     ctx = get_ctx(request)
     # If-Match（会議の世代。GET が返す）は必須。会議 ID だけだと、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す
     if if_match is None:
         return JSONResponse(error_body("VALIDATION", "If-Match header is required"), status_code=428)
-    async with ctx.db.write() as conn:
-        m = repo.get_meeting(conn, meeting_id)
-        if m is None or m.generation != if_match:
-            # 世代が違えば、指した会議はもう無い（削除は済んでいる）。途中で失敗した削除は行と世代が残るので、同じ要求でやり直せる
-            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
-        recordings = ctx.settings.recordings_dir / meeting_id
-        if any(same_directory(recordings, ctx.settings.recordings_dir / v.id) for v in repo.list_case_variants(conn, meeting_id)):
-            # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
-            # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
-            return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
-        # 録音を消せたことを確かめてから、会議の行を消す。録音を消せなければ例外のまま上げて 500 にし、行を残す（もう一度削除できる）。
-        # 行を先に消すと、失敗・中断したときに録音だけが残り、次の削除は 404 になって掃除に届かない（確認項目書 DL-01）。
-        # 書き込みロックの中で行い、Chunk の PUT（登録・修復の書き込み）と重ねない
-        _remove_recordings(recordings)
-        repo.delete_meeting(conn, meeting_id)
+    recordings_dir = ctx.settings.recordings_dir
+    moved: Path | None = None      # 退けた録音の元の場所
+    try:
+        async with ctx.db.write() as conn:
+            m = repo.get_meeting(conn, meeting_id)
+            if m is not None and m.generation == if_match:
+                recordings = recordings_dir / meeting_id
+                if any(same_directory(recordings, recordings_dir / v.id) for v in repo.list_case_variants(conn, meeting_id)):
+                    # 大文字小文字だけが違う ID の会議と、録音のディレクトリを共有している（区別しないファイルシステム）。消すと、残る会議の録音も消える。
+                    # 作成時に断る（routes_phase1 create_meeting）ので、ここに来るのはその検査より前からある行だけ
+                    return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
+                # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
+                # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                repo.delete_meeting(conn, meeting_id)
+                deletion.set_aside(recordings_dir, recordings, m.generation)
+                moved = recordings
+            elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
+                # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
+                return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
+    except BaseException:
+        # 失敗（COMMIT の失敗を含む）で会議の行は残った。ロックは外れているが、ここまで await を挟まないので、ほかの要求・ジョブは割り込まない
+        if moved is not None:
+            deletion.put_back(recordings_dir, moved, if_match)
+        raise
+    # ここから先に失敗しても会議は残らない。500 を返し、録音は退けたまま残る（同じ要求の送り直しか、次の起動で消す）
+    await ctx.db.flush()
+    deletion.discard(recordings_dir, if_match)
     return Response(status_code=204)
 
 

@@ -93,6 +93,16 @@ class Database:
                 _rollback(conn)
                 raise
 
+    async def flush(self) -> None:
+        """コミット済みの書き込みを、電源断でも失われないところまで書き出す。取り消せない操作（録音の削除）の前に呼ぶ。
+
+        synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する
+        """
+        async with self._lock:
+            busy = self._write_conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]
+        if busy:
+            raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
+
     def write_sync(self) -> "SyncWrite":
         """テストとマイグレーション用の同期版。asyncio ループ外でのみ使う。"""
         return SyncWrite(self._write_conn)
