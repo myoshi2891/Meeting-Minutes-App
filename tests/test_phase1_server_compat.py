@@ -850,6 +850,36 @@ async def test_put_of_a_chunk_registered_while_waiting_syncs_before_success(clie
     assert r.status_code == 500
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+async def test_finalize_does_not_verify_audio_until_its_directories_are_synced(client: httpx.AsyncClient, ctx: AppContext,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き戻しが rename の後の同期に失敗した録音は、見えていても電源断で失われうる。同期できるまで、verified にも確定にもせず、
+    ジョブも作らない（一覧は registered: true なので、ブラウザは送り直さずに確定へ進み、成功を見て手元の録音を消しうる）。"""
+    # Arrange: 書き戻し（rename まで）の後、ディレクトリの同期だけが失敗した
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    path.unlink()
+
+    def state() -> tuple[str, str, int]:
+        with ctx.db.read() as conn:
+            return (repo.get_meeting(conn, "m-1").status, repo.get_chunk_by_key(conn, "m-1", "mic", 0).save_status,
+                    len(repo.list_jobs(conn, "m-1")))
+    for code, status in ((errno.EIO, 500), (errno.ENOSPC, 507)):
+        with monkeypatch.context() as m:
+            _directory_sync(m, code)
+            assert (await _raw_put(client)).status_code == status and path.exists()
+            # Act / Assert: 同期できない間は確定しない
+            assert (await finalize(client, "m-1", mic=1)).status_code == status
+        assert state() == ("recording", "registered", 0)
+    # Act / Assert: 同期できれば確定する。録音のディレクトリからデータディレクトリまで同期している
+    with monkeypatch.context() as m:
+        synced = _directory_sync(m, None)
+        assert (await finalize(client, "m-1", mic=1)).status_code == 200
+    assert {path.parent.stat().st_ino, ctx.settings.data_dir.stat().st_ino} <= set(synced)
+    assert state() == ("transcribing", "verified", 1)
+
+
 async def test_chunk_list_does_not_report_removed_audio_as_registered(client: httpx.AsyncClient, ctx: AppContext,
                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """途中で失敗した削除の後（行は残り、録音の一部が無い）、一覧は無い録音を registered: false で返す。true のままだと、ブラウザの確定処理は

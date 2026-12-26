@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import sqlite3
 import threading
@@ -186,6 +188,26 @@ async def test_resume_finalized_stops_starting_reads_when_its_slots_are_stalled(
     with ctx.db.read() as conn:
         skipped = conn.execute("SELECT amount FROM usage_metrics WHERE metric = 'resume_finalized_skipped'").fetchall()
         assert [r[0] for r in skipped] == [3]
+
+
+async def test_recreated_job_gets_a_larger_creation_seq(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """作り直したジョブの番号（creation_seq）は、消した前のジョブより必ず大きい。一番新しい行を消しても番号を使い回さない。
+    画面は、これで作り直したジョブと入れ替える（時刻では、時計が戻ると前のジョブを新しいとみなす）。"""
+    # Arrange
+    await create_meeting(client)
+    seqs: list[int] = []
+    # Act: 会議で唯一の（一番新しい）merge を消して作り直す
+    for _ in range(3):
+        async with ctx.db.write() as conn:
+            conn.execute("UPDATE processing_jobs SET status = 'completed'")
+            repo.delete_finished_job(conn, "m-1", "merge_transcript")
+            job = repo.get_job(conn, repo.insert_job(conn, "m-1", "merge_transcript") or "")
+        assert job is not None
+        seqs.append(job.creation_seq)
+    # Assert: 一覧（GET /jobs）とイベント（model_dump）のどちらにも載る
+    assert seqs == sorted(set(seqs))
+    assert (await client.get("/v1/meetings/m-1/jobs")).json()["jobs"][0]["creationSeq"] == seqs[-1]
+    assert job.model_dump()["creation_seq"] == seqs[-1]
 
 
 def test_retry_decisions() -> None:
@@ -678,6 +700,26 @@ async def test_committed_summary_publishes_completion_even_when_finish_job_raise
     assert events[-3:] == [("summary_version", None), ("job", "completed"), ("meeting_status", "completed")]
 
 
+async def test_committed_transcribe_publishes_completion_even_when_finish_job_raises(
+        client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """STT の結果のコミット後に Runner の完了の記録が失敗しても、job（completed）を流す（要約と同じ。Sweeper も拾わない行）。"""
+    # Arrange
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "transcribe_chunk")
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+
+    def locked(*_args: Any, **_kwargs: Any) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(repo, "finish_job", locked)
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await runner.run_once()
+    # Assert
+    events = [(e["job"]["job_type"], e["job"]["status"]) for e in published if e["type"] == "job"]
+    assert events[-1] == ("transcribe_chunk", "completed")
+
+
 async def test_publish_created_job_logs_instead_of_raising_after_commit(
         client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """コミット後の配信で例外が出ても Runner へ伝えない。伝えると、書き込みを終えた試行が失敗として記録・再試行される（§13）。"""
@@ -818,9 +860,43 @@ async def test_runner_publishes_job_events_without_reading_after_commit(client: 
         ("job", "processing"), ("meeting_status", meeting.status), ("job", outcome), ("meeting_status", meeting.status)]
 
 
+async def test_committed_transcribe_is_not_recovered_and_does_not_block_the_merge(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  runner: JobRunner) -> None:
+    """結果をコミットした後・finish_job の前にワーカーが落ち、最後の試行の lease が切れても、Sweeper はジョブを failed にしない。
+    failed にすると、Chunk は completed なのに、利用者が再試行か除外をするまで merge が作られない（§14 repo.mark_job_committed）。"""
+    # Arrange: 2 件のうち 1 件目の STT が、結果のコミットの直後に落ちた（最後の試行）。もう 1 件はまだ終わっていない
+    await _seed(client, 2)
+    for _ in range(2):
+        assert await runner.run_once() is True       # vad
+    async with ctx.db.write() as conn:
+        job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
+        assert job is not None
+    await handlers.handle_transcribe(ctx, job)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 0
+    await runner.run_until_idle()
+    # Assert: 利用者の操作なしに、残りの STT の後で merge と要約まで進む
+    with ctx.db.read() as conn:
+        after = repo.get_job(conn, job.id)
+        meeting = repo.get_meeting(conn, "m-1")
+        chunk_ids = {s.chunk_id for s in repo.list_segments(conn, "m-1")}
+    assert after is not None and after.status == "completed"
+    assert meeting is not None and meeting.status == "completed"
+    assert len(chunk_ids) == 2
+
+
+async def _expire_as_uncommitted(ctx: AppContext, job: Job) -> None:
+    """結果をコミットした試行を、最後の試行の lease 切れにする。handle_transcribe は結果と同じトランザクションでジョブも completed にする
+    （repo.mark_job_committed）ので、その印を外して、「Chunk は completed、ジョブは failed」の組（完了済みの Chunk の再試行）を作る。"""
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'processing', lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+
+
 async def test_sweeper_keeps_chunk_completed_by_worker_before_lease_expired(client: httpx.AsyncClient, ctx: AppContext,
                                                                             runner: JobRunner) -> None:
-    """ハンドラが Chunk を completed にした後、finish_job の前に lease が切れて回数切れで回収されても、Chunk を failed に戻さない。"""
+    """結果をコミットした transcribe のジョブが failed で確定しても、Chunk を failed に戻さない（今は mark_job_committed で起きない。念のため）。"""
     # Arrange: transcribe の結果は書けたが、完了報告の前に lease が切れて回数も使い切った
     await _seed(client, 1)
     await _run_until_job(ctx, runner, "transcribe_chunk")
@@ -828,8 +904,7 @@ async def test_sweeper_keeps_chunk_completed_by_worker_before_lease_expired(clie
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     # Act
     assert await sweep_once(ctx.db, ctx.events) == 1
     # Assert: ジョブは failed だが、書き込み済みの結果は残る（再試行・除外のどちらでも gap にならない。§14）
@@ -850,8 +925,7 @@ async def test_transcribe_retry_after_committed_result_keeps_chunk_completed(cli
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     assert await sweep_once(ctx.db, ctx.events) == 1
     # Act: 再試行し、その再試行もワーカーが落ちて回数切れで回収される（ハンドラの実装に依らず失敗させる）
     assert (await client.post(f"/v1/jobs/{job.id}/retry")).status_code == 200
@@ -887,8 +961,7 @@ async def test_transcribe_retry_replaces_segments_and_remerges(client: httpx.Asy
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     assert await sweep_once(ctx.db, ctx.events) == 1
     await runner.run_until_idle()
     with ctx.db.read() as conn:
@@ -930,8 +1003,7 @@ async def test_transcribe_retry_keeps_published_transcript_until_remerge_commits
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     assert await sweep_once(ctx.db, ctx.events) == 1
     await runner.run_until_idle()
     stt_provider.script = second
@@ -1003,8 +1075,7 @@ async def test_transcribe_retry_during_merge_schedules_followup_merge(client: ht
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     assert await sweep_once(ctx.db, ctx.events) == 1
     # merge のハンドラが入れ替えと版 1 をコミットした後（ジョブはまだ processing）に、撮り直しをコミットする
     real_merge = runner.handlers["merge_transcript"]
@@ -1065,8 +1136,7 @@ async def _stage_retry_while_merge_runs(client: httpx.AsyncClient, ctx: AppConte
         job = repo.lease_job(conn, "w-slow", ["transcribe_chunk"], now_ms())
         assert job is not None
     await handlers.handle_transcribe(ctx, job)
-    async with ctx.db.write() as conn:
-        conn.execute("UPDATE processing_jobs SET lease_until = 0, max_attempts = attempts WHERE id = ?", (job.id,))
+    await _expire_as_uncommitted(ctx, job)
     assert await sweep_once(ctx.db, ctx.events) == 1
     async with ctx.db.write() as conn:
         merge = repo.lease_job(conn, "w-merge", ["merge_transcript"], now_ms())
@@ -1222,6 +1292,90 @@ async def test_vad_does_not_mark_chunk_missing_after_repair(client: httpx.AsyncC
         after = repo.get_chunk(conn, chunk.id)
     assert after is not None and after.save_status != "missing"
     assert after.stt_status != "pending"
+
+
+async def _fail_on_missing_audio(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, job_type: str) -> Job:
+    """1 Chunk の会議を job_type の直前まで進め、録音を消して INVALID_AUDIO で失敗させる。戻り値は failed のジョブ。"""
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, job_type)
+    with ctx.db.read() as conn:
+        chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+    assert chunk is not None
+    (ctx.settings.data_dir / chunk.local_path).unlink()
+    await runner.run_until_idle()
+    with ctx.db.read() as conn:
+        job = next(j for j in repo.list_jobs(conn, "m-1") if j.job_type == job_type)
+        missing = repo.get_chunk(conn, chunk.id)
+    assert (job.status, job.error_class) == ("failed", "INVALID_AUDIO")
+    assert missing is not None and missing.save_status == "missing"
+    return job
+
+
+@pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
+async def test_repair_restarts_the_job_that_failed_on_missing_audio(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                    monkeypatch: pytest.MonkeyPatch, job_type: str) -> None:
+    """録音が無くて failed になった VAD・STT は、同じ内容の再 PUT が録音を書き戻したら待機に戻る。戻さないと、録音は直ったのに、
+    利用者がジョブを再試行するまで会議が止まる（確定の再送は、確定済みの会議にジョブを作らない）。"""
+    # Arrange
+    job = await _fail_on_missing_audio(client, ctx, runner, job_type)
+    published: list[dict[str, Any]] = []
+    real_publish = ctx.events.publish
+    monkeypatch.setattr(ctx.events, "publish", lambda meeting_id, event: (published.append(event), real_publish(meeting_id, event)))
+    # Act
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(30))).status_code == 200
+    # Assert: 待機に戻ったことを流し、完了まで進む
+    assert [(e["job"]["id"], e["job"]["status"]) for e in published if e["type"] == "job"] == [(job.id, "pending")]
+    await runner.run_until_idle()
+    with ctx.db.read() as conn:
+        meeting = repo.get_meeting(conn, "m-1")
+        chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+    assert meeting is not None and meeting.status == "completed"
+    assert chunk is not None and chunk.stt_status == "completed"
+
+
+async def test_repair_does_not_restart_an_excluded_job(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """利用者が除外した STT は、録音を書き戻しても再開しない（除外は利用者の判断。gap のまま merge が進んでいる）。"""
+    # Arrange
+    job = await _fail_on_missing_audio(client, ctx, runner, "transcribe_chunk")
+    assert (await client.post("/v1/meetings/m-1/jobs/exclude-failed")).json()["excluded"] == 1
+    # Act
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(30))).status_code == 200
+    # Assert
+    with ctx.db.read() as conn:
+        after = repo.get_job(conn, job.id)
+    assert after is not None and after.status == "cancelled"
+
+
+@pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
+async def test_repair_between_the_missing_mark_and_the_failure_record_restarts_the_job(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                       runner: JobRunner, job_type: str) -> None:
+    """missing の記録（ハンドラ）と failed の記録（Runner）は別のトランザクション。間に修復の再 PUT が入ると、その PUT は戻すジョブを
+    見つけられない。failed を記録する側が、録音が戻っていることを見て待機に戻す（確かめ直しの間ロックを待った PUT は、必ずこの間に入る）。"""
+    # Arrange: ハンドラが missing を書いて失敗した直後に、修復の PUT が終わる
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, job_type)
+    with ctx.db.read() as conn:
+        chunk = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+    assert chunk is not None
+    (ctx.settings.data_dir / chunk.local_path).unlink()
+    repairs = 0
+
+    async def fail_then_repair(c: AppContext, job: Job) -> str | None:
+        nonlocal repairs
+        try:
+            return await handlers.HANDLERS[job_type](c, job)
+        except InvalidAudioError:
+            repairs += 1
+            assert (await put_chunk(client, "m-1", 0, sine_pcm(30))).status_code == 200
+            raise
+    racing = JobRunner(ctx, {**handlers.HANDLERS, job_type: fail_then_repair})
+    # Act
+    await racing.run_until_idle()
+    # Assert
+    with ctx.db.read() as conn:
+        meeting = repo.get_meeting(conn, "m-1")
+    assert repairs == 1
+    assert meeting is not None and meeting.status == "completed"
 
 
 async def test_vad_repair_recheck_is_bounded_and_does_not_mark_missing_on_timeout(client: httpx.AsyncClient, ctx: AppContext,
@@ -1404,6 +1558,30 @@ async def test_transcribe_with_unreadable_previous_chunk_runs_without_overlap(cl
     assert after is not None and after.save_status != "missing" and after.stt_status == "completed"
     assert prev_after is not None and prev_after.save_status == first.save_status
     assert len(stt_provider.calls[-1].pcm) == len(sine_pcm(30))
+
+
+@pytest.mark.parametrize(("start_ms", "prefix_ms"), [(30_000, 3_000), (45_000, 0), (29_000, 0)], ids=["contiguous", "gap", "overlapping"])
+async def test_transcribe_overlaps_only_with_audio_that_ends_where_the_chunk_starts(
+        client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider, start_ms: int, prefix_ms: int) -> None:
+    """前の Chunk の末尾を付けるのは、その終わりが今の Chunk の始まりと一致するときだけ。離れた音声をつなぐと、またいだセグメントの
+    時刻が録音の無い区間に入り、離れた発話が 1 つの文になる。"""
+    # Arrange: seq 1 の開始だけを変える（seq 0 は 0〜30 秒）
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    meta = {"meetingId": "m-1", "source": "mic", "sequenceNo": 1, "sampleCount": 480_000, "startOffsetMs": start_ms,
+            "endOffsetMs": start_ms + 30_000, "vadScore": 0.5, "hasVoice": True}
+    encoded = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+    assert (await put_chunk(client, "m-1", 1, sine_pcm(30), meta=encoded)).status_code == 201
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+    stt_provider.script = lambda _req: [STTSegment(0.0, 5.0, "冒頭", -0.2, 0.05)]
+    # Act
+    await runner.run_until_idle()
+    # Assert: 入力の長さと、セグメントの時刻のずらしがそろう
+    with ctx.db.read() as conn:
+        second = repo.get_chunk_by_key(conn, "m-1", "mic", 1)
+        starts = [s.start_ms for s in repo.list_segments(conn, "m-1") if second is not None and s.chunk_id == second.id]
+    assert sorted(len(c.pcm) for c in stt_provider.calls) == sorted([30_000 * 32, (30_000 + prefix_ms) * 32])
+    assert starts == [start_ms - prefix_ms]
 
 
 async def test_transcribe_runs_without_overlap_when_no_read_slot_for_previous_chunk(client: httpx.AsyncClient, ctx: AppContext,
