@@ -158,7 +158,8 @@ def test_detected_gpu_is_the_one_cuda_runs_on(monkeypatch: pytest.MonkeyPatch, e
     gpu = detect._detect_cuda()
     # Assert
     name, mib = expected
-    assert gpu is not None and (gpu.name, gpu.vram_bytes) == (name, None if mib is None else mib * 1024 * 1024)
+    assert gpu is not None
+    assert (gpu.name, gpu.vram_bytes) == (name, None if mib is None else mib * 1024 * 1024)
 
 
 def _cuda(vram_gib: int) -> Hardware:
@@ -449,7 +450,8 @@ async def test_ollama_inventory_has_a_total_deadline(monkeypatch: pytest.MonkeyP
         # Act
         models = await asyncio.wait_for(provider.list_models(), 3)
     # Assert: 送り終わり（5 秒）を待っていない
-    assert models is None and 0 < sent < 50
+    assert models is None
+    assert 0 < sent < 50
 
 
 # ---- faster-whisper の呼び出し（スタブ） ----
@@ -529,7 +531,8 @@ async def test_only_memory_errors_lower_the_model(whisper_dir: Path, message: st
 def test_python_memory_error_is_oom_whatever_it_says(message: str) -> None:
     """MemoryError は文言が空のことが多い（PCM の変換の確保の失敗など）。文言ではなく型で OOM にする。ほかの例外は従来どおり。"""
     err = normalize_exception(MemoryError(message))
-    assert err.error_class == "OOM" and err.message                    # 空の last_error を残さない
+    assert err.error_class == "OOM"
+    assert err.message                    # 空の last_error を残さない
     assert normalize_exception(ValueError("")).error_class == "INTERNAL"
 
 
@@ -598,7 +601,8 @@ async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -
             while not pool._broken:                                   # プールの管理スレッドが気づくまで
                 await asyncio.sleep(0.01)
         # Act / Assert
-        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok" and ex.recycle_count == 1
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+        assert ex.recycle_count == 1
     finally:
         ex.shutdown()
 
@@ -616,7 +620,8 @@ async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         # Act / Assert: 空いている方のワーカーで走る（固まった方に渡すと、60 秒待つ）
-        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok" and ex.recycle_count == 0
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+        assert ex.recycle_count == 0
         assert [w.busy for w in ex._workers].count(True) == 1
     finally:
         ex.shutdown()
@@ -633,6 +638,46 @@ async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
         ex.release_models()
         assert (set(ex.resident_models()), ex.recycle_count) == (set(), 1)
         assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_replaced_model_is_counted_until_the_worker_finishes_with_the_next_one() -> None:
+    """別のモデルの要求を渡しただけでは、ワーカーは前のモデルを手放していない（手放すのは、次のモデルを読み始めるとき）。次のモデルでの推論が
+    成功するまで両方を数える。渡した時点で前のモデルを忘れると、小さいモデルだけを見て、大きいモデルが残るメモリに LLM を重ねる。"""
+    # Arrange: 前のモデルを抱えたワーカー
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        # Act: 別のモデルの要求を渡す
+        switching = asyncio.create_task(ex.transcribe(_probe("slow"), 30.0))
+        async with asyncio.timeout(10):
+            while not ex._workers[0].busy:
+                await asyncio.sleep(0.01)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "slow"}
+        await switching
+        assert set(ex.resident_models()) == {"slow"}
+    finally:
+        ex.shutdown()
+
+
+async def test_failed_request_does_not_confirm_that_the_previous_model_was_released() -> None:
+    """失敗した要求からは、前のモデルを手放したかが分からない。次の成功か、ワーカーの作り直しまで数え続ける。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        failing = _probe("fail")
+        # Act
+        with pytest.raises(RuntimeError):
+            await ex.transcribe(failing, 30.0)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "fail"}
+        ex.release_models()
+        assert set(ex.resident_models()) == set()
+        await ex.transcribe(_probe("ok"), 30.0)
+        assert set(ex.resident_models()) == {"ok"}
     finally:
         ex.shutdown()
 
@@ -770,7 +815,8 @@ async def test_summary_waits_when_the_llm_chosen_at_its_start_does_not_fit_besid
     assert await runner.run_once()
     # Assert: LLM を呼ばず、試行回数も使わない。会議は transcript を読める状態に戻る
     job = await _summary_job(ctx)
-    assert llm_provider.requests == [] and (job.status, job.attempts) == ("pending", 0)
+    assert llm_provider.requests == []
+    assert (job.status, job.attempts) == ("pending", 0)
     assert (await client.get("/v1/meetings/m-1")).json()["status"] == "transcribed"
     # Assert: STT が走っている間は、取り直しを繰り返さない。終われば要約する
     assert await runner.run_once() is False
@@ -794,7 +840,8 @@ async def test_summary_releases_idle_stt_models_for_the_llm_chosen_at_its_start(
     # Act
     assert await runner.run_once()
     # Assert
-    assert calls_at_release == [0] and len(llm_provider.requests) == 1
+    assert calls_at_release == [0]
+    assert len(llm_provider.requests) == 1
 
 
 async def test_summary_that_lost_its_job_while_choosing_the_llm_does_not_send_a_transcript(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -822,7 +869,8 @@ async def test_summary_that_lost_its_job_while_choosing_the_llm_does_not_send_a_
     # Act
     assert await runner.run_once()
     # Assert
-    assert llm_provider.requests == [] and ctx.llm_in_flight == []
+    assert llm_provider.requests == []
+    assert ctx.llm_in_flight == []
 
 
 @pytest.mark.parametrize("changed_by", ["settings", "models-screen"])
@@ -852,7 +900,8 @@ async def test_overlap_counts_the_llm_that_is_still_running(client: httpx.AsyncC
             ctx.settings = ctx.settings.with_overrides({"llm_model": "llama3.2:3b"})
             assert (await client.get("/v1/models")).status_code == 200
         # Assert
-        assert ctx.models.llm == "llama3.2:3b" and ctx.models.allow_concurrent_stt_and_llm
+        assert ctx.models.llm == "llama3.2:3b"
+        assert ctx.models.allow_concurrent_stt_and_llm
         assert "transcribe_chunk" not in other.allowed_types()
     finally:
         release.set()
@@ -869,7 +918,8 @@ async def test_stt_waits_when_the_model_chosen_at_its_start_does_not_fit_beside_
     model = models_dir.whisper_model_dir(ctx.settings.models_dir, "large-v3")
     model.rename(model.with_name("elsewhere"))
     refresh_stt(ctx)
-    assert ctx.models.stt is None and ctx.models.allow_concurrent_stt_and_llm
+    assert ctx.models.stt is None
+    assert ctx.models.allow_concurrent_stt_and_llm
     await create_meeting(client)
     await put_chunk(client, "m-1", 0, sine_pcm(1))
     await finalize(client, "m-1", mic=1)
@@ -881,7 +931,8 @@ async def test_stt_waits_when_the_model_chosen_at_its_start_does_not_fit_beside_
     # Assert: 要約が走っている間は取り直しを繰り返さない。終われば large-v3 で走る
     with ctx.db.read() as conn:
         [job] = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"]
-    assert stt_provider.calls == [] and (job.status, job.attempts) == ("pending", 0)
+    assert stt_provider.calls == []
+    assert (job.status, job.attempts) == ("pending", 0)
     assert await runner.run_once() is False
     async with ctx.db.write() as conn:
         conn.execute("DELETE FROM meetings WHERE id = 'm-other'")

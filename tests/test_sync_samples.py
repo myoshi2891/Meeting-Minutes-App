@@ -51,7 +51,8 @@ async def test_drift_difference_beyond_float_does_not_break_the_meeting(client: 
     # Act
     detail = await client.get("/v1/meetings/m-1")
     # Assert
-    assert detail.status_code == 200 and detail.json()["syncDriftMs"] == {"p95": 2.0, "p99": 2.0}
+    assert detail.status_code == 200
+    assert detail.json()["syncDriftMs"] == {"p95": 2.0, "p99": 2.0}
 
 
 async def test_missing_drift_field_is_ignored_not_rejected(client: httpx.AsyncClient, ctx: AppContext) -> None:

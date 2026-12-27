@@ -2195,8 +2195,9 @@ async def test_expired_summary_returns_the_meeting_to_a_readable_status(client: 
     async def lost(_ctx: AppContext, _job: Job) -> str | None:
         raise asyncio.CancelledError
     if started:
+        losing = JobRunner(ctx, {"synthesize_minutes": lost})
         with pytest.raises(asyncio.CancelledError):
-            await JobRunner(ctx, {"synthesize_minutes": lost}).run_once()
+            await losing.run_once()
     async with ctx.db.write() as conn:
         if not started:
             assert repo.lease_job(conn, "w-dead", ["synthesize_minutes"], now_ms()) is not None
@@ -2248,7 +2249,8 @@ async def test_waiting_merge_does_not_start_while_a_chunk_is_unfinished(client: 
     ran = await runner.run_until_idle(max_jobs=20)
     # Assert
     with ctx.db.read() as conn:
-        assert ran == 1 and repo.get_job(conn, second).status == stt_ends
+        assert ran == 1
+        assert repo.get_job(conn, second).status == stt_ends
         assert repo.get_meeting(conn, "m-1").transcript_version == 1
     # Act / Assert: STT が終われば、両方の Chunk を載せて 1 回だけ版を上げる
     if stt_ends == "failed":
@@ -2257,7 +2259,8 @@ async def test_waiting_merge_does_not_start_while_a_chunk_is_unfinished(client: 
         conn.execute("UPDATE processing_jobs SET next_run_at = 0")
     await runner.run_until_idle()
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
 
 
 async def test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -2279,7 +2282,8 @@ async def test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start(clien
     await runner.run_until_idle()
     # Assert
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0}
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0}
 
 
 async def test_leased_merge_waits_for_a_chunk_requested_before_it_writes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
@@ -2301,7 +2305,9 @@ async def test_leased_merge_waits_for_a_chunk_requested_before_it_writes(client:
     await racing.run_until_idle()
     # Assert: 版は 1 回だけ上がり、両方の Chunk が載る。試行回数も使わない
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert requested and transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+    assert requested
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
     assert [(j.status, j.attempts) for j in _merges(ctx)] == [("completed", 1)]
 
 
@@ -2325,7 +2331,9 @@ async def test_removing_the_merge_without_a_replacement_publishes_the_whole_list
     # Assert
     assert _merges(ctx) == []
     lists = [[j["id"] for j in e["jobs"]] for e in published if e["type"] == "jobs"]
-    assert len(lists) == 1 and merge.id not in lists[0] and len(lists[0]) == 5          # vad 2 件・STT 2 件・要約
+    assert len(lists) == 1
+    assert merge.id not in lists[0]
+    assert len(lists[0]) == 5          # vad 2 件・STT 2 件・要約
 
 
 @pytest.mark.parametrize("ended_by", ["failure", "lease-expired"])
@@ -2373,4 +2381,5 @@ async def test_downgrade_advances_updated_at_of_the_waiting_jobs_it_changes(clie
     # Assert
     with ctx.db.read() as conn:
         after = repo.get_job(conn, before.id)
-    assert (before.model_name, after.model_name) == ("small", "base") and after.updated_at == before.updated_at + 1
+    assert (before.model_name, after.model_name) == ("small", "base")
+    assert after.updated_at == before.updated_at + 1

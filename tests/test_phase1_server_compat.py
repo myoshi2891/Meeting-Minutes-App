@@ -79,8 +79,10 @@ async def test_non_ascii_credentials_are_rejected_not_an_error(ctx: AppContext, 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(ctx, TOKEN)), base_url=BASE) as c:
         denied = await c.get("/v1/meetings", headers=headers)
         health = await c.get("/v1/health", headers=headers)
-    assert denied.status_code == 401 and denied.json()["code"] == "UNAUTHORIZED"
-    assert health.status_code == 200 and "capabilities" not in health.json()
+    assert denied.status_code == 401
+    assert denied.json()["code"] == "UNAUTHORIZED"
+    assert health.status_code == 200
+    assert "capabilities" not in health.json()
 
 
 async def test_preflight_is_answered_without_token_for_dev_origin_only(ctx: AppContext) -> None:
@@ -900,11 +902,14 @@ async def test_stalled_write_does_not_block_the_server(client: httpx.AsyncClient
         # Act: 書き込みの途中で、別の要求に答えられる
         listed = await asyncio.wait_for(client.get("/v1/meetings"), timeout=1)
         # Assert: 書き終わるまで、書き込みロックは手放さない（会議の削除と入れ替わらない）
-        assert listed.status_code == 200 and not written.is_set() and ctx.db._lock.locked()
+        assert listed.status_code == 200
+        assert not written.is_set()
+        assert ctx.db._lock.locked()
     finally:
         resume.set()
         response = await asyncio.wait_for(task, 5)
-    assert response.status_code in (200, 201) and written.is_set()
+    assert response.status_code in (200, 201)
+    assert written.is_set()
 
 
 async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -932,7 +937,8 @@ async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: h
     # Assert
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(putting, 5)
-    assert still_locked and (await asyncio.wait_for(deleting, 5)).status_code == 204
+    assert still_locked
+    assert (await asyncio.wait_for(deleting, 5)).status_code == 204
     assert not recording_dir(ctx, "m-1").exists()
 
 
@@ -1071,7 +1077,8 @@ def test_mac_flush_failure_is_not_reported_as_saved(tmp_path: Path, monkeypatch:
     monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=broken))
     with pytest.raises(OSError):
         write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
-    assert list(tmp_path.rglob("*.wav")) == [] and list(tmp_path.rglob("*.part")) == []
+    assert list(tmp_path.rglob("*.wav")) == []
+    assert list(tmp_path.rglob("*.part")) == []
 
 
 def test_checkpoints_are_flushed_past_the_drive_cache(ctx: AppContext) -> None:
@@ -1432,7 +1439,8 @@ def test_unreadable_ancestors_do_not_stop_the_start(tmp_path: Path, monkeypatch:
     # Act
     fd = acquire_data_dir_lock(tmp_path / "data")
     # Assert
-    assert fd is not None and tmp_path.stat().st_ino in synced
+    assert fd is not None
+    assert tmp_path.stat().st_ino in synced
     os.close(fd)
 
 
