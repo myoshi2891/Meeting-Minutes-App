@@ -136,7 +136,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * バックアップは `.part` に書いてから名前を付け替える。書きかけ・失敗したファイルは正規の名前では残らず、復元元にも世代管理の対象にもならない
 * 起動時 `PRAGMA integrity_check`。`ok` 以外なら、壊れたファイルを `minutes.sqlite.corrupt-{epoch}` に退避し、**検査に通る最も新しいバックアップ**を復元して開く（最新が壊れている・このアプリのスキーマ（`schema_version`）を持たなければ 1 つ古いものへ下がる）。使えるバックアップが 1 つもなければ**空の DB で起動する**（起動を止めない。サーバーが動いていなければブラウザは Chunk を送れない）
 * 復元の直後に、録音ファイルから DB にない会議と Chunk を作り直す（下の rebuild と同じ処理を `build_context` が自動で行う）。バックアップより後に録音した会議は DB にないが、ファイルは残っているためである。作り直した会議は transcript から処理し直す。バックアップより後の要約とノートは失われる。バックアップより後に行った手動の文字起こし（無音と判定した Chunk の手動 STT。`POST .../chunks/{source}/{sequenceNo}/transcribe`）も失われ、その Chunk は `skipped` のまま残る（バックアップの時点で STT の前なら、処理し直しで再び `skipped` になる）。手動の STT はもう一度実行する。起動時に、復元元と作り直した件数を標準エラーに警告として出す（黙って古い状態に戻さない）
-* `doctor --rebuild`：`recordings/` を走査し、`meeting.json`（finalize 時に書く。Phase 1 §13 の規約を Phase 3 で実装）と WAV/FLAC ヘッダから `meetings` / `audio_chunks` の欠損行を再構築する。既存行は上書きしない。会議の削除の途中で退けた録音（`recordings/.deleted/`。Phase 2 §10.4）は、走査の前に、会議の行が残っていれば元へ戻し、無ければ消す（会議として復元しない）。**serve が動いているデータディレクトリには実行しない**（ロックが取れなければ終了コード 1。同じ Chunk の行を 2 つのプロセスが作り合う）
+* `doctor --rebuild`：`recordings/` を走査し、`meeting.json`（finalize 時に書く。Phase 1 §13 の規約を Phase 3 で実装）と WAV/FLAC ヘッダから `meetings` / `audio_chunks` の欠損行を再構築する。既存行は上書きしない。会議の削除の途中で退けた録音（`recordings/.deleted/`。Phase 2 §10.4）は、走査の前に、会議の行が残っていれば元へ戻す。行が無ければ会議として復元せず、録音はそのまま残す（消すのは次の `serve`。`rebuild` は書き込みトランザクションの中で動くので、行の削除がディスクに残ったことを確かめられない）。**serve が動いているデータディレクトリには実行しない**（ロックが取れなければ終了コード 1。同じ Chunk の行を 2 つのプロセスが作り合う）
 * 再構築した会議の状態：`meeting.json` に有効な終了時刻（`endedAtEpochMs`。SQLite INTEGER に収まる 0 以上の整数）があれば `finalized`（確定済み。serve の起動時にジョブを作る）、作成時の控えのまま（終了時刻なし）なら **`recording`** に戻す。確定前の会議を `finalized` にすると、ブラウザが持っている未送信の Chunk の PUT を 409 で断ってしまう（Recording-First）。`recording` に戻せば、Phase 1 の Recovery が残りを送って確定する。`meeting.json` が読めない（無い・壊れている）会議と、終了時刻が不正な値（範囲外・整数でない。控えが壊れた印）の会議も `recording` にする。確定したかが分からず、`finalized` にすると、まだ送信中のブラウザの Chunk を断る（録音を失う側に倒さない）。ブラウザが確定を終えていた会議は `recording` のまま止まり、文字起こしされない（既知の制限。サーバー側に確定を進める経路は無く、利用者の判断を待つ。PROGRESS「次の作業」）。確定前に取ったバックアップから戻した会議は、行が `recording` などの確定前の状態で残る。確定時の控えがあれば、既存の行も `finalized` に進め、欠けている終了時刻などを控えから補う（ブラウザは確定を終えて再送しないので、そのままでは `resume_finalized` が拾わない）
 * 逆同期：`GET /chunks` は `save_status='missing'` の Chunk を `registered=false` で返す（Phase 1 契約の `registered` フィールドの意味の範囲内）。ブラウザ側が IndexedDB の Blob から再 PUT する（client 文書 §6）
 
@@ -1390,9 +1390,17 @@ def on_summary_failed(conn: sqlite3.Connection, meeting_id: str) -> None:
     repo.set_meeting_status(conn, meeting_id, "failed")
 
 
-def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> None:
+def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> bool:
+    """要約ジョブを待機に戻す（無ければ作る）。要約が実行中なら何もせず False。
+
+    実行中の行を待機に戻しても、LLM の推論は止まらない。行だけを見る排他（Runner.allowed_types）が外れ、推論の途中で STT が始まり、
+    同じ会議の要約も二重に走る
+    """
+    if repo.count_jobs(conn, meeting_id, "synthesize_minutes", ["leased", "processing"]) > 0:
+        return False
     repo.reset_job_for_rerun(conn, meeting_id, "synthesize_minutes")
     repo.insert_job(conn, meeting_id, "synthesize_minutes")
+    return True
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:
@@ -3127,7 +3135,7 @@ from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from .codec import AudioCodec
-from .deletion import DELETED_DIR, settle_deletions
+from .deletion import DELETED_DIR, put_back_kept
 from .files import WAV_HEADER_BYTES, build_wav, parse_wav_header, sha256_hex, write_atomic
 from .files import meeting_dir as meeting_rel_dir
 
@@ -3403,8 +3411,9 @@ def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) 
     recordings = data_dir / "recordings"
     if not recordings.exists():
         return report
-    # 途中で落ちた会議の削除を先に決着させる。退けたままだと、行の残っている会議の録音が見つからず、下で missing にしてしまう
-    settle_deletions(conn, recordings, lambda m: data_dir / meeting_rel_dir(m.id, m.local_user_id))
+    # 途中で落ちた会議の削除の録音を先に戻す。退けたままだと、行の残っている会議の録音が見つからず、下で missing にしてしまう。
+    # 行の無い会議の録音はここでは消さない（書き込みトランザクションの中では、行の削除がディスクに残ったことを確かめられない）。次の serve が消す
+    put_back_kept(conn, recordings, lambda m: data_dir / meeting_rel_dir(m.id, m.local_user_id))
     for meeting_dir in _meeting_dirs(recordings):
         # 利用者はディレクトリの階層で決める（ファイルの置き場所と local_user_id を食い違わせない）
         user_id, meeting_id = meeting_dir.parent.name, meeting_dir.name
@@ -4472,7 +4481,8 @@ async def regenerate(meeting_id: str, request: Request) -> Any:
         m = repo.get_meeting(conn, meeting_id)
         if m is None or m.transcript_version == 0:
             return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
-        pipeline.request_regenerate_summary(conn, meeting_id)
+        if not pipeline.request_regenerate_summary(conn, meeting_id):
+            return JSONResponse(error_body("VALIDATION", "summary is already running"), status_code=422)
         jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
         events = job_events(conn, [j.id for j in jobs])
     # コミットの後に流す（retry と同じ。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま）
@@ -8952,11 +8962,10 @@ async def test_rebuild_from_recordings(client3: httpx.AsyncClient, ctx3: AppCont
     assert report.owners_without_user == []          # 単一利用者の local は users に行が無くても見える
 
 
-@pytest.mark.parametrize(("row_kept", "purge_fails"), [(True, False), (False, False), (False, True)])
-async def test_rebuild_settles_an_interrupted_delete_first(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
-                                                           monkeypatch: pytest.MonkeyPatch, row_kept: bool, purge_fails: bool) -> None:
-    """削除の途中で落ちたデータディレクトリの rebuild は、退けた録音を先に決着させる（Phase 2 §10.4）。行の残っている会議の Chunk を missing にせず、
-    削除した会議は、録音を消せずに残っていても復元しない。"""
+@pytest.mark.parametrize("row_kept", [True, False])
+async def test_rebuild_puts_back_an_interrupted_delete_first(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner, row_kept: bool) -> None:
+    """削除の途中で落ちたデータディレクトリの rebuild は、行の残っている会議の録音を先に戻し（Phase 2 §10.4）、Chunk を missing にしない。
+    削除した会議は復元せず、録音は次の serve の後始末まで残す（トランザクションの中では、行の削除がディスクに残ったことを確かめられない）。"""
     # Arrange: 録音を退けた後に落ちた（row_kept：行の削除のコミットの前、それ以外：後）
     await _completed_meeting(client3, runner3, ctx3)
     recordings = ctx3.settings.recordings_dir
@@ -8964,11 +8973,6 @@ async def test_rebuild_settles_an_interrupted_delete_first(client3: httpx.AsyncC
         deletion.set_aside(recordings, recordings / "local" / "m-1", repo.get_meeting(conn, "m-1").generation)
         if not row_kept:
             repo.delete_meeting(conn, "m-1")
-
-    def in_use(path: Path) -> None:
-        raise PermissionError(13, "in use", str(path))
-    if purge_fails:
-        monkeypatch.setattr(shutil, "rmtree", in_use)
     # Act
     with ctx3.db.write_sync() as conn:
         report = rebuild(conn, ctx3.settings.data_dir, ctx3.codec)
@@ -8978,7 +8982,11 @@ async def test_rebuild_settles_an_interrupted_delete_first(client3: httpx.AsyncC
     assert (report.meetings_created, report.chunks_marked_missing, report.owners_without_user) == (0, 0, [])
     assert [tuple(m) for m in meetings] == ([("m-1", "local")] if row_kept else [])
     assert [(ctx3.settings.data_dir / c.local_path).is_file() for c in chunks] == ([True, True] if row_kept else [])
-    assert bool(list(recordings.rglob("*.wav"))) is (row_kept or purge_fails)
+    assert len(list(recordings.rglob("*.wav"))) == 2
+    # serve の起動時の後始末が、行の無い会議の録音だけを消す
+    with ctx3.db.read() as conn:
+        deletion.settle_deletions(conn, recordings, lambda m: recordings / m.local_user_id / m.id)
+    assert len(list(recordings.rglob("*.wav"))) == (2 if row_kept else 0)
 
 
 async def test_rebuild_reports_owners_without_user(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner) -> None:
