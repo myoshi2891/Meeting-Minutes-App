@@ -293,6 +293,8 @@ def settings_from_env(base: Settings | None = None) -> Settings:
 
 トランザクションの失敗（中の例外と `COMMIT` の失敗）は、まだ開いているときだけ `ROLLBACK` し、元の例外をそのまま上げる（`_rollback`）。ディスク満杯では SQLite が自分で巻き戻すので、続けて `ROLLBACK` を出すと「no transaction is active」になり、元の `SQLITE_FULL` が消えて `507` を返せない（§21.1）。`ROLLBACK` そのものの失敗は記録だけする。
 
+取り消せない操作（録音の削除）の前には、`flush_commits` でコミット済みの書き込みをディスクに残す。`synchronous = NORMAL` の WAL では、コミットが見えることと電源断でも残ることは別である。要求の処理は `Database.flush`（書き込みと重ねない）、起動時の後始末は `settle_deletions` が使う（§10.4）。
+
 ```python
 # minutes_local/db/connection.py
 """SQLite 接続。書き込みは write() のみ、読み取りは read() を使う。"""
@@ -329,6 +331,17 @@ def now_ms() -> int:
 def is_storage_full(exc: BaseException) -> bool:
     """SQLite の書き込みがディスク満杯（SQLITE_FULL）で失敗した例外か。sqlite_errorcode は SQLite が起こした例外にだけ付く。"""
     return isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+
+
+def flush_commits(conn: sqlite3.Connection) -> None:
+    """この DB にコミット済みの書き込み（ほかの接続・前のプロセスの分を含む）を、電源断でも失われないところまで書き出す。
+    取り消せない操作（録音の削除）の前に呼ぶ。書き出せなければ sqlite3.OperationalError を送出する。
+
+    synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する。
+    トランザクションの中では呼べない（SQLite が断る）
+    """
+    if conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+        raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
 
 
 def _rollback(conn: sqlite3.Connection) -> None:
@@ -390,14 +403,9 @@ class Database:
                 raise
 
     async def flush(self) -> None:
-        """コミット済みの書き込みを、電源断でも失われないところまで書き出す。取り消せない操作（録音の削除）の前に呼ぶ。
-
-        synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する
-        """
+        """flush_commits を、ほかの書き込みと重ねずに行う。"""
         async with self._lock:
-            busy = self._write_conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]
-        if busy:
-            raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
+            flush_commits(self._write_conn)
 
     def write_sync(self) -> "SyncWrite":
         """テストとマイグレーション用の同期版。asyncio ループ外でのみ使う。"""
@@ -2349,10 +2357,10 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
 | 段 | すること | 失敗・中断したとき |
 | --- | --- | --- |
 | 1 | 書き込みトランザクションの中で会議の行を消し、録音のディレクトリを `recordings/.deleted/{世代}/` へ移して（`set_aside`。rename 1 回）、移動を同期する | 行の削除を巻き戻し、録音を元へ戻す（`put_back`）。会議も録音も元のまま |
-| 2 | コミットし、ディスクに残す（`Database.flush`。§6）。`synchronous = NORMAL` の WAL はコミットのたびには同期しないので、そのまま消すと、電源断で行だけが戻りうる | コミットに失敗したら 1 と同じ。落ちたら、次の起動が行の有無で決める（下の `settle_deletions`） |
+| 2 | コミットし、ディスクに残す（`Database.flush`。§6）。`synchronous = NORMAL` の WAL はコミットのたびには同期しないので、そのまま消すと、電源断で行だけが戻りうる | コミットに失敗したら 1 と同じ。落ちたら、次の起動が行の有無で決め、行の削除をディスクに残してから消す（下の `settle_deletions`） |
 | 3 | 退けた録音を消す（`discard`） | 会議は残らない。録音は退けたまま残り、同じ `DELETE` の送り直しか、次の起動で消す |
 
-`settle_deletions` は、`serve` がロックを取って `build_context` を終えた後、要求を受け付ける前に呼ぶ（§22）。退けた録音の世代の会議の行が残っていれば元へ戻し、無ければ消す。片付けられないものは記録して残し、起動は止めない。退ける場所を `recordings/` の中に置くのは、`recordings/` を別のボリュームへのリンクにしていても rename できるようにするため（外に置くと、削除が必ず失敗する）。「.」で始まる名前は会議 ID になりえない（§21.2）。空き容量が無く行の削除を書けなければ、何も消えない（`507`。§21.1）。
+`settle_deletions` は、`serve` がロックを取って `build_context` を終えた後、要求を受け付ける前に呼ぶ（§22）。退けた録音の世代の会議の行が残っていれば元へ戻し、無ければ消す。消す前に、段 2 と同じ同期（`db.connection.flush_commits`。§6）をここでも行う：前のプロセスがコミットの直後・同期の前に落ちていると、行の削除は次のプロセスから見えるのに、まだディスクに残っていない。見えたことだけを根拠に消すと、その後の電源断で行だけが戻り、録音の無い会議が残る。同期できなければ（DB が使用中・ディスク満杯など）録音を消さず、次の起動に回す。SQLite はトランザクションの中では同期できないので、`settle_deletions` はトランザクションの外で呼ぶ。中で呼ぶ処理（Phase 3 の `rebuild`）は、録音を戻すだけの `put_back_kept` を使う。片付けられないものは記録して残し、起動は止めない。退ける場所を `recordings/` の中に置くのは、`recordings/` を別のボリュームへのリンクにしていても rename できるようにするため（外に置くと、削除が必ず失敗する）。「.」で始まる名前は会議 ID になりえない（§21.2）。空き容量が無く行の削除を書けなければ、何も消えない（`507`。§21.1）。
 
 ```python
 # minutes_local/storage/deletion.py
@@ -2373,6 +2381,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..db import repo
+from ..db.connection import flush_commits
 from ..db.models import Meeting
 from .files import sync_directories
 
@@ -2441,16 +2450,34 @@ def discard(recordings_dir: Path, generation: str) -> None:
         shutil.rmtree(entry)
 
 
+def put_back_kept(conn: sqlite3.Connection, recordings_dir: Path, directory_of: Callable[[Meeting], Path]) -> list[Path]:
+    """途中で落ちた削除のうち、会議の行が残っているものの録音を directory_of の場所へ戻す。戻り値は、会議の行が無い残りの録音（消してはいない）。"""
+    gone: list[Path] = []
+    for entry in _set_aside_entries(recordings_dir):
+        meeting = repo.get_meeting_by_generation(conn, entry.name)
+        if meeting is None:
+            gone.append(entry)
+        else:
+            put_back(recordings_dir, directory_of(meeting), entry.name)
+    return gone
+
+
 def settle_deletions(conn: sqlite3.Connection, recordings_dir: Path, directory_of: Callable[[Meeting], Path]) -> None:
     """途中で落ちた・消し終えていない削除の後始末。会議の行が残っていれば録音を directory_of の場所へ戻し、無ければ消す。
 
-    データディレクトリのロックを取った後、要求を受け付ける前に呼ぶ（動いているサーバーの削除と重ねない）。片付けられないものは記録して残す
+    データディレクトリのロックを取った後、要求を受け付ける前に、トランザクションの外で呼ぶ（動いているサーバーの削除と重ねない）。
+    片付けられないものは記録して残す
     """
-    for entry in _set_aside_entries(recordings_dir):
-        meeting = repo.get_meeting_by_generation(conn, entry.name)
-        if meeting is not None:
-            put_back(recordings_dir, directory_of(meeting), entry.name)
-            continue
+    gone = put_back_kept(conn, recordings_dir, directory_of)
+    if not gone:
+        return
+    try:
+        # 行が見えないだけでは消さない。前のプロセスがコミットの直後に落ちていれば、行の削除はまだディスクに無く、録音を消した後の電源断で行だけが戻る
+        flush_commits(conn)
+    except sqlite3.Error:
+        log.exception("could not flush the deletion of meetings; keeping their recordings until the next start")
+        return
+    for entry in gone:
         try:
             shutil.rmtree(entry)
         except OSError:
@@ -2858,9 +2885,17 @@ def on_summary_failed(conn: sqlite3.Connection, meeting_id: str) -> None:
     repo.set_meeting_status(conn, meeting_id, "failed")
 
 
-def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> None:
+def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> bool:
+    """要約ジョブを待機に戻す（無ければ作る）。要約が実行中なら何もせず False。
+
+    実行中の行を待機に戻しても、LLM の推論は止まらない。行だけを見る排他（Runner.allowed_types）が外れ、推論の途中で STT が始まり、
+    同じ会議の要約も二重に走る
+    """
+    if repo.count_jobs(conn, meeting_id, "synthesize_minutes", ["leased", "processing"]) > 0:
+        return False
     repo.reset_job_for_rerun(conn, meeting_id, "synthesize_minutes")
     repo.insert_job(conn, meeting_id, "synthesize_minutes")
+    return True
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:
@@ -4936,10 +4971,11 @@ _EN_DAY = (
     rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this|last) ?(?:{_WEEKDAYS_EN})|"
     rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow|day ?before ?yesterday|yesterday|today"
 )
-# 英語の日の後ろの時刻は、12 時間制（_TIME_EN）と 24 時間制（「17:00」）の両方を 1 つの表現にする（_TIME_EN を先に試す）。
-# 24 時間制を外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の「friday 9:00 … monday 17:00」の別の句の曜日と時刻を
-# 寄せ集めて deadline の「friday 17:00」を裏付けてしまう
-_EN_DAY_TIME = rf"(?:{_EN_DAY})(?: ?(?:at ?)?(?:{_TIME_EN}|\d{{1,2}}:\d{{2}}))?"
+# 英語の日の後ろの時刻は、12 時間制（_TIME_EN）・24 時間制（「17:00」）・日本語の時刻と時間帯（「friday 午後5時」「fridayの17時」「friday午後」）を
+# どれも 1 つの表現にする（_TIME_EN を先に試す）。外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の
+# 「friday 9:00 … monday 17:00」「friday 午前9時に確認し、monday 午後5時に提出」の別の句の曜日と時刻を寄せ集めて裏付けてしまう
+_EN_DAY_TIME_JOINER = r" ?(?:の ?)?(?:at ?)?"
+_EN_DAY_TIME = rf"(?:{_EN_DAY})(?:{_EN_DAY_TIME_JOINER}(?:{_TIME_EN}|{_TIME}|{_TIME_OF_DAY_JA}))?"
 _EN_DEADLINE_ALTS = rf"{_EN_DAY_TIME}|next week|this week|end of|eod|eow"
 # 3 つ組のスラッシュの日付の終わり。後ろに数字が続くなら、それが時刻の始まり（区切りを書かずに続けた「26/11/205pm」）の
 # ときだけ止まる。数字だけで止めると「11/20/2026」が「11/20/20」に縮んで「11/20/2027」と同じ表現になる。
@@ -5025,10 +5061,16 @@ _DEADLINE_HINTS = re.compile(
 # 正規化した文字列では「Simon day」が「simonday」になって「monday」に、「meow」が「eow」に、「deodorant」が「eod」に当たる。
 # 「next week」「this week」「end of」はここでは除く（deadline 側の正規化した文字列には当たらず、quote 側だけに出ても使われないが、
 # 部品として扱わないことをはっきりさせる）
-# 時刻だけの表現（「5pm」）も、時刻の付いた曜日（「next friday 5pm」）もここで切り出す
+# 時刻だけの表現（「5pm」）も、時刻の付いた曜日（「next friday 5pm」「friday午後5時」）もここで切り出す。
+# 終わりの境目は、英数字どうしが続くときだけ境目でないとみなす（日本語の時刻の後ろの英数字は別の語。「friday午後5時next week」）
 _EN_DEADLINE_HINTS = re.compile(
-    rf"(?<![a-z0-9])(?:{_EN_DAY_TIME}|{_TIME_EN}|eod|eow)(?![a-z0-9])",
+    rf"(?<![a-z0-9])(?:{_EN_DAY_TIME}|{_TIME_EN}|eod|eow)(?:(?<![a-z0-9])|(?![a-z0-9]))",
 )
+# 切り出した表現の先頭の英語の日と、時刻との間（「monday午後5時」の「monday」）。_quote_hints が、語の途中に当たった日を外すのに使う
+_EN_DAY_PREFIX = re.compile(rf"^(?:{_EN_DAY}){_EN_DAY_TIME_JOINER}")
+# 日本語の文字の隣の空白。_quote_hints が、英語の表現を切り出す文字列から落とす（日本語の時刻の書き方「午後 5 時」を問わない）。
+# 英数字どうしの間の空白は語の境目なので残す
+_SPACE_BESIDE_JA = re.compile(r"(?<=[^\x00-\x7f]) | (?=[^\x00-\x7f])")
 # 日付の後ろの英語の時刻（「11月20日5pm」の「5pm」）。_quote_hints が、日本語・数字の表現から英字を含むものを捨てるときに、
 # これだけは英字として数えない（日付と 1 つの表現なので、捨てると同じ日付・時刻の quote でも通らない）
 _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
@@ -5068,7 +5110,7 @@ def _hint_key(hint: str) -> str:
     """切り出した期限の表現を比べる形にする。大文字小文字・空白・「の」（「来週の金曜」）・時刻の前の「at」を落とし、「曜日」を「曜」に、「本日」を「今日」に、英語の曜日と週の順序をそろえる。
     数字と数字の間の区切り（「2026/12/1 7pm」「2026/12/1の7pm」）だけは空白 1 つにそろえて残す（落とすと「2026/12/17pm」と同じ形になる）"""
     joined = _DIGIT_JOINER.sub(" ", hint.lower())
-    key = re.sub(r"at(?=\d)", "", re.sub(r"(?<![0-9])\s+|\s+(?![0-9])|の", "", joined)).replace("曜日", "曜").replace("本日", "今日")
+    key = re.sub(r"at(?=\d|午)", "", re.sub(r"(?<![0-9])\s+|\s+(?![0-9])|の", "", joined)).replace("曜日", "曜").replace("本日", "今日")
     m = _EN_DAY_THEN_WEEK.fullmatch(key)
     return f"{m.group(2)}week{m.group(1)}{m.group(3)}" if m else key
 
@@ -5151,7 +5193,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・月の時期と曜日（「11月末金曜」）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
-    「friday 9:00 … monday 17:00」の寄せ集めは通らない。
+    「friday 9:00 … monday 17:00」の寄せ集めは通らない。英語の曜日・日と日本語の時刻・時間帯（「friday 午後5時」「friday午後」）も同じ。
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
     月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
@@ -5223,10 +5265,11 @@ def _quote_hints(quote: str) -> set[str]:
     （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）と、
     別の文の時刻（「11/20。5pm」の「5pm」）は残す
     """
-    japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
     english = {_hint_key(m) for sentence in _sentences(quote)
-               for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(sentence)))}
-    return japanese | english
+               for m in _EN_DEADLINE_HINTS.findall(_SPACE_BESIDE_JA.sub("", _ATTACHED_TIME_EN.sub(r"\1", _spaced(sentence))))}
+    # 語の途中に当たった英語の日（「Simon day 午後5時」の「monday午後5時」）は外し、後ろの時刻を時刻だけの表現として数える
+    hints = (m if _hint_key(m) in english else _EN_DAY_PREFIX.sub("", m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)))
+    return english | {_hint_key(m) for m in hints if _is_japanese_hint(m)}
 
 
 def _is_japanese_hint(hint: str) -> bool:
@@ -6792,6 +6835,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
 | --- | --- | --- | --- |
 | `POST …/transcript/rerun` | 会議が確定後（`transcribing`〜`failed`）。`sttModel` は `null` か配置済みのモデル | 422 `VALIDATION` | 確定前に通すと会議が `transcribing` に進み、以後の Chunk の PUT が 409 になる（録音の保存が止まる）。未配置のモデルは、全 Chunk が `MODEL_MISSING` の待機に入り、前の版のまま transcript が進まない。受け付けたら、作り直したジョブの全件（`jobs`。§21.4）と、戻した状態（`transcribing`。`meeting_status`）を、この順でコミットの後に流す |
 | `POST …/chunks/{source}/{seq}/transcribe` | 会議が merge 済み（`transcribed`〜`failed`）。Chunk の `stt_status` が `skipped` | 422 `VALIDATION`（Chunk がなければ 404） | `skipped` 以外には transcribe ジョブが既にあり（一意制約）、ジョブなしで `queued` にすると merge が永久に止まる。受け付けたら完了済みの merge ジョブを消し、STT の完了後に transcript の版が上がる。実行中の merge は消せないので、STT の完了時に `handle_transcribe` が結果を `staged_segments` に置くか（merge が実行中）、先に終わった merge を消して作り直させる（§14）。要約は自動では作り直さず、会議は `transcribed` に戻る。今のジョブの全件（作った transcribe を含み、消した merge を含まない）を、コミットの後に `jobs` で流す（§21.4） |
+| `POST …/summary/regenerate` | transcript がある（会議が存在し、版が 1 以上）。要約が実行中（`leased` / `processing`）でない | 422 `VALIDATION`。何も変えず、イベントも流さない | 実行中の行を待機に戻しても LLM の推論は止まらない。行だけを見る排他（§13 `allowed_types`）が外れ、推論の途中で STT が始まり、同じ会議の要約も二重に走る。待機中（`pending`・`retrying`）と終わった要約は、すぐに始める待機に戻す。ワーカーが落ちて残った実行中の行は、Sweeper が lease 切れで回収する（§14）まで断る |
 | `PUT /v1/settings` | `language` は `ja` / `en` / `auto`、`sttModel` は Whisper のモデル名、`vadSamplingRatio` は 0〜1（`common.clean_settings`） | 422 `VALIDATION`。1 つも保存しない | `sttModel` / `llmModel` の空文字は「指定を外して自動選定に戻す」。変更したら `refresh_stt` / `refresh_llm` で選定をやり直す（§13.1）。`vadSamplingRatio` は、以後に VAD が無音と判定した Chunk のうち STT にも回す割合（基本設計 §13.2。既定 0。`handlers._sampled_for_stt` が Chunk の ID で決めるので、やり直しても同じ Chunk が選ばれる） |
 | `POST …/jobs/exclude-failed`（§21.4） | 会議が存在し、確定後（`transcribing`〜`failed`） | 404 `NOT_FOUND`。確定前は 422 `VALIDATION` | 会議を確かめないと外部キー違反で 500 になる。確定前に通すと、Chunk がまだ 1 件も無い録音中の会議に merge が作られて `transcribed` に進み、以後の Chunk の PUT が 409 になる。0 件で確定した会議の merge は `on_finalized` が作る（§12） |
 | `DELETE /v1/meetings/{id}` | `If-Match` に会議の世代（`GET /meetings`・`GET /meetings/{id}` の `generation`）。会議が存在し、世代が同じ（または、その世代の会議の録音だけを消し終えていない）。録音（`recordings/{id}/`）を、大文字小文字だけが違う ID の別の会議と共有していない。録音のディレクトリがリンクでない | `If-Match` が無ければ 428 `VALIDATION`。会議が無い・世代が違えば 404 `NOT_FOUND`。共有していれば 422 `VALIDATION`。失敗したら 500 `INTERNAL`（空き容量が無ければ 507）で、**会議が残っていれば録音は 1 つも欠けておらず、会議が無ければ録音を消し終えていない** | 会議 ID だけで受けると、応答が失われて送り直した削除が、その間に同じ ID で作り直した会議の録音を消す。世代が違えば指した会議はもう無い（削除は済んでいる）ので 404 を返す。録音は取り消せないので、行の削除が確定してから消し始める（§10.4）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠け、ブラウザに控えの無い Chunk は二度と直せない。行を消した後に録音を消せなければ、消せたとは返さない（確認項目書 DL-01）。どちらの 500 も、同じ要求の送り直しでやり直せる（行が残っていれば最初から、無ければ録音の続きから）。録音だけが残ったものは、次の起動でも消す。`If-Match` は外部の値なので、退けた録音を探すときにパスへつながず、ある名前と比べる。録音が既に無いときは消せたものとして扱う。消せなかった理由はサーバーのログに残る（§21.1）。ディレクトリの共有は、作成時に断る（§21.2）ので、その検査より前からある行だけに起こる。実体が同じか（`samefile`）で見るので、大文字小文字を区別するファイルシステムでは断らない。作成の応答（Phase 1 §12 の契約）には世代を足さない |
@@ -6961,7 +7005,8 @@ async def regenerate(meeting_id: str, request: Request) -> Any:
         m = repo.get_meeting(conn, meeting_id)
         if m is None or m.transcript_version == 0:
             return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
-        pipeline.request_regenerate_summary(conn, meeting_id)
+        if not pipeline.request_regenerate_summary(conn, meeting_id):
+            return JSONResponse(error_body("VALIDATION", "summary is already running"), status_code=422)
         jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
         events = job_events(conn, [j.id for j in jobs])
     # コミットの後に流す（retry と同じ。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま）
@@ -13112,6 +13157,40 @@ def test_dotted_am_pm_is_the_same_time_expression(deadline: str, quote: str, sup
     assert _deadline_supported(deadline, quote) is supported
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の曜日と時刻を寄せ集めない
+    ("Friday 午後5時", "鈴木さんがFriday 午前9時に確認し、Monday 午後5時に提出します", False),
+    ("Friday 17時", "鈴木さんがFriday 9時に確認し、Monday 17時に提出します", False),
+    ("Friday 午後5:30", "鈴木さんがFriday 午前5:30に確認し、Monday 午後5:30に提出します", False),
+    ("Friday午後", "鈴木さんがFriday午前に確認し、Monday午後に提出します", False),
+    ("tomorrow 午後5時", "鈴木さんがtomorrow 午前9時に確認し、Monday 午後5時に提出します", False),
+    ("Friday 午後5時", "鈴木さんはFriday。午後5時は別の会議です", False),
+    ("Friday 5時", "鈴木さんがFriday 5時半に提出します", False),
+    # 時刻の付いた曜日は、曜日だけ・時刻だけの deadline を裏付けない（「金曜17時」「Friday 5pm」と同じ）
+    ("17時", "鈴木さんがFriday 17時に提出します", False),
+    ("Friday", "鈴木さんがFriday 17時に提出します", False),
+    # 一緒に現れれば、書き方の違い（空白・「の」・読点・「at」・週の位置）を問わない
+    ("Friday 午後5時", "鈴木さんがFriday 午後5時に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday 午後 5 時に提出します", True),
+    ("Friday午後5時", "鈴木さんがFridayの午後5時に提出します", True),
+    ("Fridayの17時", "鈴木さんがFriday、17時に提出します", True),
+    ("Friday 17時まで", "鈴木さんがFriday at 17時に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday at 午後5時に提出します", True),
+    ("next Friday 17時半", "鈴木さんがnext Friday 17時半に提出します", True),
+    ("Friday next week 17時", "鈴木さんがnext week Friday 17時に提出します", True),
+    ("Friday午後", "鈴木さんがFriday の午後に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday 午後5時 next to the lobby で渡します", True),      # 後ろに英語の語が続く
+    ("Friday", "鈴木さんがFridayに確認し、17時に提出します", True),
+    ("Friday", "鈴木さんがFridayに2時間で終えます", True),
+    # 語の途中に当たった曜日（「Simon day」の「monday」）は曜日とみなさず、後ろの時刻は時刻として数える
+    ("Monday 午後5時", "Simon day 午後5時に提出します", False),
+    ("午後5時", "Simon day 午後5時に提出します", True),
+])
+def test_english_day_and_japanese_time_are_one_expression(deadline: str, quote: str, supported: bool) -> None:
+    """英語の曜日・日の後ろの日本語の時刻・時間帯も、英語の時刻（「Friday 5pm」）と同じく 1 つの期限の表現にする（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
     """同じ文の中なら、読点・「の」を挟んでも 1 つの表現のまま通る（区切りの違いを問わない。文の終わりだけを境目にする）。"""
     # Arrange
@@ -15919,6 +15998,31 @@ from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 
+def _link_directory(link: Path, target: Path) -> None:
+    """ディレクトリへのシンボリックリンクを作る。作る権限の無い Windows（開発者モードでも管理者でもない。エラー 1314）でだけ skip し、ほかの失敗は隠さない。"""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:      # ERROR_PRIVILEGE_NOT_HELD
+            pytest.skip("creating symbolic links needs a privilege on this Windows account")
+        raise
+
+
+@pytest.mark.parametrize(("winerror", "skipped"), [(1314, True), (5, False), (None, False)], ids=["privilege", "access-denied", "posix"])
+def test_link_helper_skips_only_without_the_windows_privilege(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, winerror: int | None, skipped: bool) -> None:
+    # Arrange
+    error = OSError(22, "cannot create a link")
+    if winerror is not None:
+        error.winerror = winerror  # type: ignore[attr-defined]
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+    monkeypatch.setattr(Path, "symlink_to", refuse)
+    # Act / Assert
+    with pytest.raises(pytest.skip.Exception if skipped else OSError):
+        _link_directory(tmp_path / "link", tmp_path)
+
+
 async def _detail(client: httpx.AsyncClient) -> dict:  # type: ignore[type-arg]
     return (await client.get("/v1/meetings/m-1")).json()
 
@@ -15998,6 +16102,53 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     [(event, committed)] = published
     assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
+
+
+@pytest.mark.parametrize("status", ["leased", "processing"])
+async def test_regenerate_is_refused_while_the_summary_is_running(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                  monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    """実行中の要約を待機に戻すと、LLM は動いたままなのに STT の排他（Runner.allowed_types）が外れ、同じ会議の要約も二重に走る。"""
+    # Arrange: STT と要約を重ねない設定で、要約が動いている
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    await runner.run_until_idle()
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    ctx.models.allow_concurrent_stt_and_llm = False
+    async with ctx.db.write() as conn:
+        job = repo.lease_job(conn, "w-active", ["synthesize_minutes"], now_ms())
+        assert job is not None and (status == "leased" or repo.mark_processing(conn, job.id, "w-active", None))
+    # Act
+    with monkeypatch.context() as m:
+        published = _record_events(ctx, m)
+        r = await client.post("/v1/meetings/m-1/summary/regenerate")
+    # Assert: 断り、何も変えない
+    assert r.status_code == 422 and r.json()["code"] == "VALIDATION" and published == []
+    with ctx.db.read() as conn:
+        assert repo.lease_is_current(conn, job.id, "w-active", job.attempts)
+    assert "transcribe_chunk" not in runner.allowed_types()
+    # 動いていた要約は保存でき、終わればまた受け付ける
+    await handlers.handle_summary(ctx, job)
+    async with ctx.db.write() as conn:
+        assert repo.finish_job(conn, job.id, "w-active", job.attempts, "completed")
+    assert (await _detail(client))["latestSummaryVersion"] == 2
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+
+
+async def test_regenerate_restarts_a_summary_that_waits_for_its_retry(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """失敗して次の試行を待っている要約（Ollama の未起動など）は動いていないので、再生成ですぐに始める。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'retrying', next_run_at = ? WHERE job_type = 'synthesize_minutes'", (now_ms() + 3_600_000,))
+    # Act
+    r = await client.post("/v1/meetings/m-1/summary/regenerate")
+    await runner.run_until_idle()
+    # Assert
+    assert r.status_code == 202 and (await _detail(client))["latestSummaryVersion"] == 2
 
 
 async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -16247,6 +16398,15 @@ async def test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_
     assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 404
 
 
+def _meetings_after_power_loss(ctx: AppContext, copy_path: Path) -> int:
+    """DB の本体だけ（電源断で WAL を失った状態）に残る会議の数。"""
+    copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, copy_path))
+    try:
+        return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
+    finally:
+        copy.close()
+
+
 async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """録音は、会議の行の削除がディスクに残ってから消す。コミットしただけ（WAL。synchronous = NORMAL）だと、電源断で行だけが戻り、録音の無い会議が残る。"""
@@ -16254,18 +16414,11 @@ async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(cli
     generation = await _two_chunk_meeting(client)
     await ctx.db.flush()
     real_rmtree = shutil.rmtree
-
-    def meetings_after_power_loss() -> int:
-        copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, tmp_path / "copy.sqlite"))
-        try:
-            return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
-        finally:
-            copy.close()
-    assert meetings_after_power_loss() == 1
+    assert _meetings_after_power_loss(ctx, tmp_path / "copy.sqlite") == 1
     seen: list[int] = []
 
     def snapshot_then_remove(path: Path) -> None:
-        seen.append(meetings_after_power_loss())
+        seen.append(_meetings_after_power_loss(ctx, tmp_path / "copy.sqlite"))
         real_rmtree(path)
     # Act
     with monkeypatch.context() as m:
@@ -16319,13 +16472,67 @@ async def test_interrupted_delete_is_settled_at_startup(client: httpx.AsyncClien
         assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
 
 
+async def _crashed_after_committing_the_delete(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """会議の削除をコミットした後、ディスクに残す（Database.flush）前にプロセスが落ちた状態。行の削除は WAL にだけある。"""
+    generation = await _two_chunk_meeting(client)
+    await ctx.db.flush()
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+        repo.delete_meeting(conn, "m-1")
+
+
+async def test_startup_removes_recordings_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """起動時の後始末も、会議の行の削除がディスクに残ってから録音を消す。前のプロセスのコミットは、見えていてもディスクに残っているとは限らない。"""
+    # Arrange
+    await _crashed_after_committing_the_delete(client, ctx)
+    assert _meetings_after_power_loss(ctx, tmp_path / "copy.sqlite") == 1
+    real_rmtree = shutil.rmtree
+    seen: list[int] = []
+
+    def snapshot_then_remove(path: Path) -> None:
+        seen.append(_meetings_after_power_loss(ctx, tmp_path / "copy.sqlite"))
+        real_rmtree(path)
+    monkeypatch.setattr(shutil, "rmtree", snapshot_then_remove)
+    # Act
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Assert
+    assert seen == [0] and _stored_audio(ctx) == []
+
+
+async def test_startup_keeps_recordings_while_the_row_deletion_cannot_be_flushed(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """行の削除をディスクに残せなければ、録音を消さずに残す（起動は止めない）。次の起動で消す。"""
+    # Arrange: 別の接続が前の状態を読んだままで、チェックポイントが終わらない
+    await _two_chunk_meeting(client)
+    reader = sqlite3.connect(ctx.settings.db_path, isolation_level=None)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT COUNT(*) FROM meetings").fetchone()[0] == 1
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), repo.get_meeting(conn, "m-1").generation)
+        repo.delete_meeting(conn, "m-1")
+
+    def settle() -> None:
+        with ctx.db.read() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Act / Assert
+    try:
+        settle()
+        assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    finally:
+        reader.close()
+    settle()
+    assert _stored_audio(ctx) == []
+
+
 async def test_delete_refuses_a_linked_recordings_directory(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path) -> None:
     """会議の録音のディレクトリがリンクなら、会議を残して断る。rmtree はリンクを消さないので、行だけを消すと録音が残り続ける。"""
     # Arrange
     generation = await _two_chunk_meeting(client)
     rec, elsewhere = recording_dir(ctx, "m-1"), tmp_path / "elsewhere"
     rec.rename(elsewhere)
-    rec.symlink_to(elsewhere, target_is_directory=True)
+    _link_directory(rec, elsewhere)
     # Act
     r = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
     # Assert
@@ -16385,7 +16592,7 @@ async def test_create_rejects_an_id_that_differs_only_in_case(client: httpx.Asyn
     await create_meeting(client, "m-1")
     rec, shared = recording_dir(ctx, "m-1"), recording_dir(ctx, "M-1")
     if not shared.exists():
-        shared.symlink_to(rec, target_is_directory=True)
+        _link_directory(shared, rec)
     if directory == "missing":
         shutil.rmtree(rec)
     body = {"title": "t", "sessionStartEpochMs": 0, "nativeSampleRate": 48000, "consentConfirmedAt": 1}
@@ -16421,7 +16628,7 @@ async def test_delete_does_not_remove_recordings_shared_with_another_meeting(cli
         assert repo.insert_meeting(conn, repo.get_meeting(conn, "m-1").model_copy(update={"id": "M-1"}))
     rec, shared = recording_dir(ctx, "m-1"), recording_dir(ctx, "M-1")
     if not shared.exists():
-        shared.symlink_to(rec, target_is_directory=True)
+        _link_directory(shared, rec)
     # Act
     r = await delete_meeting(client, "M-1")
     # Assert: 断り、どちらの会議も録音も残す
@@ -16542,10 +16749,11 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 作り直したジョブの番号（`creation_seq`）は、消した前のジョブより必ず大きい（§21.4） | `test_recreated_job_gets_a_larger_creation_seq` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
 | 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | 反映した要約の版は、`null` で消し、省略で残す（§21.3） | `test_notes_put_distinguishes_null_from_an_omitted_summary_version` |
 | STT の再実行の途中で受け付けた要約の再生成は、再実行の merge の後に 1 回だけ走る（会議は `transcribing` のまま。前の版は読める。§14） | `test_summary_regeneration_waits_for_an_unfinished_rerun` |
+| 要約の実行中は再生成を断り、STT との排他を保つ。再試行を待っている要約は、すぐに始める（§21.3） | `test_regenerate_is_refused_while_the_summary_is_running`、`test_regenerate_restarts_a_summary_that_waits_for_its_retry` |
 | AI 再生成 / Manual Notes 保護（revision の無い保存・削除した会議の revision で上書きしない） | `test_regenerate_creates_new_version_and_keeps_notes`、`test_notes_put_requires_a_revision`、`test_notes_of_a_recreated_meeting_do_not_accept_a_revision_of_the_deleted_one`、`test_first_save_of_a_deleted_meeting_does_not_enter_its_replacement`（前の会議の保存が先でも後でも） |
 | Reduce の要求も指示文を含めて予算に収め、段階を分けても、LLM を通さずにつないでも、根拠を失わない（§19.5） | `test_reduce_requests_stay_within_the_context_budget`、`test_reduce_prompt_asks_to_keep_every_piece_of_evidence` |
 | スキーマ不一致の再生成は 1 回だけ（ジョブの再試行を重ねない。基本設計 §9.4） | `test_schema_failure_is_regenerated_only_once`、`test_synthesize_schema_failure_twice_raises` |
@@ -16571,7 +16779,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 手動 STT（再実行）は公開中の segments を merge まで残し、新しい結果だけに入れ替える。STT に失敗して除外した Chunk は前の行を残して gap にせず、VAD が無音にした Chunk の前の行は消す（§12 `request_rerun_stt`・`on_vad_completed`、§18 `render_lines`） | `test_rerun_keeps_published_transcript_until_its_merge_replaces_it`、`test_rerun_keeps_previous_rows_of_chunk_whose_stt_failed_and_was_excluded`、`test_rerun_drops_previous_rows_of_chunk_that_vad_now_finds_silent`、`test_rerun_before_merge_drops_unmerged_rows_of_chunk_that_vad_now_finds_silent` |
 | transcript は今の版だけを返し、残っていない版は 404 にする（§21.3） | `test_transcript_of_a_version_that_is_not_kept_is_rejected` |
 | 録音中の操作が保存を止めない | `test_rerun_is_refused_while_recording_and_upload_continues`、`test_rerun_rejects_a_model_that_is_not_installed`、`test_exclude_failed_is_refused_while_recording_and_upload_continues` |
-| 会議の削除は、行の削除がディスクに残ってから録音を消す。途中で失敗しても、残った会議の録音は 1 つも欠けない。録音を消し終えなければ 500 で、送り直しか次の起動で続きを消す（§10.4・§21.3、確認項目書 DL-01）。送り直した削除は、作り直した会議を消さず、`If-Match` の値をパスに使わない | `test_failed_delete_keeps_every_recording_of_the_remaining_meeting`、`test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_it`、`test_recordings_are_removed_only_after_the_row_deletion_is_on_disk`、`test_interrupted_delete_is_settled_at_startup`、`test_delete_never_uses_the_generation_header_as_a_path`、`test_delete_refuses_a_linked_recordings_directory`、`test_delete_of_a_meeting_without_recordings_succeeds`、`test_delete_resent_after_recreation_keeps_the_new_recording`、`test_delete_requires_the_generation` |
+| 会議の削除は、行の削除がディスクに残ってから録音を消す。途中で失敗しても、残った会議の録音は 1 つも欠けない。録音を消し終えなければ 500 で、送り直しか次の起動で続きを消す（§10.4・§21.3、確認項目書 DL-01）。起動時も、行の削除をディスクに残してから消し、残せなければ消さない。送り直した削除は、作り直した会議を消さず、`If-Match` の値をパスに使わない | `test_failed_delete_keeps_every_recording_of_the_remaining_meeting`、`test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_it`、`test_recordings_are_removed_only_after_the_row_deletion_is_on_disk`、`test_interrupted_delete_is_settled_at_startup`、`test_startup_removes_recordings_only_after_the_row_deletion_is_on_disk`、`test_startup_keeps_recordings_while_the_row_deletion_cannot_be_flushed`、`test_delete_never_uses_the_generation_header_as_a_path`、`test_delete_refuses_a_linked_recordings_directory`、`test_delete_of_a_meeting_without_recordings_succeeds`、`test_delete_resent_after_recreation_keeps_the_new_recording`、`test_delete_requires_the_generation` |
 | 録音だけが失われた Chunk は、一覧で `registered: false` になり、送り直しで直せる（§21.2） | `test_chunk_list_does_not_report_removed_audio_as_registered`、`test_chunk_list_reports_audio_marked_missing_as_unregistered` |
 | 大文字小文字だけが違う ID は、録音のディレクトリが同じになるときだけ断り、録音のディレクトリを共有する会議を消さない | `test_create_rejects_an_id_that_differs_only_in_case`、`test_create_accepts_a_case_variant_that_has_its_own_directory`、`test_delete_does_not_remove_recordings_shared_with_another_meeting` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
