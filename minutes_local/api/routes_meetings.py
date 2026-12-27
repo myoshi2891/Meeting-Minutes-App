@@ -159,7 +159,8 @@ async def regenerate(meeting_id: str, request: Request) -> Any:
         m = repo.get_meeting(conn, meeting_id)
         if m is None or m.transcript_version == 0:
             return JSONResponse(error_body("VALIDATION", "transcript not ready"), status_code=422)
-        pipeline.request_regenerate_summary(conn, meeting_id)
+        if not pipeline.request_regenerate_summary(conn, meeting_id):
+            return JSONResponse(error_body("VALIDATION", "summary is already running"), status_code=422)
         jobs = [j for j in repo.list_jobs(conn, meeting_id) if j.job_type == "synthesize_minutes"]
         events = job_events(conn, [j.id for j in jobs])
     # コミットの後に流す（retry と同じ。流さないと、ほかのジョブが走っている間、開いている画面は completed のまま）

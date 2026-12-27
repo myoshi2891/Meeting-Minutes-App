@@ -35,6 +35,17 @@ def is_storage_full(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
 
 
+def flush_commits(conn: sqlite3.Connection) -> None:
+    """この DB にコミット済みの書き込み（ほかの接続・前のプロセスの分を含む）を、電源断でも失われないところまで書き出す。
+    取り消せない操作（録音の削除）の前に呼ぶ。書き出せなければ sqlite3.OperationalError を送出する。
+
+    synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する。
+    トランザクションの中では呼べない（SQLite が断る）
+    """
+    if conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+        raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
+
+
 def _rollback(conn: sqlite3.Connection) -> None:
     """失敗したトランザクションを巻き戻す。呼び出し側は、この後で元の例外を上げ直す。
 
@@ -94,14 +105,9 @@ class Database:
                 raise
 
     async def flush(self) -> None:
-        """コミット済みの書き込みを、電源断でも失われないところまで書き出す。取り消せない操作（録音の削除）の前に呼ぶ。
-
-        synchronous = NORMAL の WAL は、コミットのたびには同期しない（電源断で最後のコミットが消えうる）。チェックポイントは WAL と本体を同期する
-        """
+        """flush_commits を、ほかの書き込みと重ねずに行う。"""
         async with self._lock:
-            busy = self._write_conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]
-        if busy:
-            raise sqlite3.OperationalError("database is busy; committed writes are not flushed yet")
+            flush_commits(self._write_conn)
 
     def write_sync(self) -> "SyncWrite":
         """テストとマイグレーション用の同期版。asyncio ループ外でのみ使う。"""

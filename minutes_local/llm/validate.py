@@ -82,10 +82,11 @@ _EN_DAY = (
     rf"(?:next|this) ?week ?(?:{_WEEKDAYS_EN})|(?:{_WEEKDAYS_EN}) ?(?:of ?)?(?:next|this) ?week|(?:next|this|last) ?(?:{_WEEKDAYS_EN})|"
     rf"{_WEEKDAYS_EN}|day ?after ?tomorrow|tomorrow|day ?before ?yesterday|yesterday|today"
 )
-# 英語の日の後ろの時刻は、12 時間制（_TIME_EN）と 24 時間制（「17:00」）の両方を 1 つの表現にする（_TIME_EN を先に試す）。
-# 24 時間制を外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の「friday 9:00 … monday 17:00」の別の句の曜日と時刻を
-# 寄せ集めて deadline の「friday 17:00」を裏付けてしまう
-_EN_DAY_TIME = rf"(?:{_EN_DAY})(?: ?(?:at ?)?(?:{_TIME_EN}|\d{{1,2}}:\d{{2}}))?"
+# 英語の日の後ろの時刻は、12 時間制（_TIME_EN）・24 時間制（「17:00」）・日本語の時刻と時間帯（「friday 午後5時」「fridayの17時」「friday午後」）を
+# どれも 1 つの表現にする（_TIME_EN を先に試す）。外すと「friday 17:00」が「friday」と「17:00」に分かれ、quote の
+# 「friday 9:00 … monday 17:00」「friday 午前9時に確認し、monday 午後5時に提出」の別の句の曜日と時刻を寄せ集めて裏付けてしまう
+_EN_DAY_TIME_JOINER = r" ?(?:の ?)?(?:at ?)?"
+_EN_DAY_TIME = rf"(?:{_EN_DAY})(?:{_EN_DAY_TIME_JOINER}(?:{_TIME_EN}|{_TIME}|{_TIME_OF_DAY_JA}))?"
 _EN_DEADLINE_ALTS = rf"{_EN_DAY_TIME}|next week|this week|end of|eod|eow"
 # 3 つ組のスラッシュの日付の終わり。後ろに数字が続くなら、それが時刻の始まり（区切りを書かずに続けた「26/11/205pm」）の
 # ときだけ止まる。数字だけで止めると「11/20/2026」が「11/20/20」に縮んで「11/20/2027」と同じ表現になる。
@@ -171,10 +172,16 @@ _DEADLINE_HINTS = re.compile(
 # 正規化した文字列では「Simon day」が「simonday」になって「monday」に、「meow」が「eow」に、「deodorant」が「eod」に当たる。
 # 「next week」「this week」「end of」はここでは除く（deadline 側の正規化した文字列には当たらず、quote 側だけに出ても使われないが、
 # 部品として扱わないことをはっきりさせる）
-# 時刻だけの表現（「5pm」）も、時刻の付いた曜日（「next friday 5pm」）もここで切り出す
+# 時刻だけの表現（「5pm」）も、時刻の付いた曜日（「next friday 5pm」「friday午後5時」）もここで切り出す。
+# 終わりの境目は、英数字どうしが続くときだけ境目でないとみなす（日本語の時刻の後ろの英数字は別の語。「friday午後5時next week」）
 _EN_DEADLINE_HINTS = re.compile(
-    rf"(?<![a-z0-9])(?:{_EN_DAY_TIME}|{_TIME_EN}|eod|eow)(?![a-z0-9])",
+    rf"(?<![a-z0-9])(?:{_EN_DAY_TIME}|{_TIME_EN}|eod|eow)(?:(?<![a-z0-9])|(?![a-z0-9]))",
 )
+# 切り出した表現の先頭の英語の日と、時刻との間（「monday午後5時」の「monday」）。_quote_hints が、語の途中に当たった日を外すのに使う
+_EN_DAY_PREFIX = re.compile(rf"^(?:{_EN_DAY}){_EN_DAY_TIME_JOINER}")
+# 日本語の文字の隣の空白。_quote_hints が、英語の表現を切り出す文字列から落とす（日本語の時刻の書き方「午後 5 時」を問わない）。
+# 英数字どうしの間の空白は語の境目なので残す
+_SPACE_BESIDE_JA = re.compile(r"(?<=[^\x00-\x7f]) | (?=[^\x00-\x7f])")
 # 日付の後ろの英語の時刻（「11月20日5pm」の「5pm」）。_quote_hints が、日本語・数字の表現から英字を含むものを捨てるときに、
 # これだけは英字として数えない（日付と 1 つの表現なので、捨てると同じ日付・時刻の quote でも通らない）
 _TRAILING_TIME_EN = re.compile(rf"{_TIME_EN}$")
@@ -214,7 +221,7 @@ def _hint_key(hint: str) -> str:
     """切り出した期限の表現を比べる形にする。大文字小文字・空白・「の」（「来週の金曜」）・時刻の前の「at」を落とし、「曜日」を「曜」に、「本日」を「今日」に、英語の曜日と週の順序をそろえる。
     数字と数字の間の区切り（「2026/12/1 7pm」「2026/12/1の7pm」）だけは空白 1 つにそろえて残す（落とすと「2026/12/17pm」と同じ形になる）"""
     joined = _DIGIT_JOINER.sub(" ", hint.lower())
-    key = re.sub(r"at(?=\d)", "", re.sub(r"(?<![0-9])\s+|\s+(?![0-9])|の", "", joined)).replace("曜日", "曜").replace("本日", "今日")
+    key = re.sub(r"at(?=\d|午)", "", re.sub(r"(?<![0-9])\s+|\s+(?![0-9])|の", "", joined)).replace("曜日", "曜").replace("本日", "今日")
     m = _EN_DAY_THEN_WEEK.fullmatch(key)
     return f"{m.group(2)}week{m.group(1)}{m.group(3)}" if m else key
 
@@ -297,7 +304,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     相対の月と日（「来月20日」。後ろの曜日「来月20日金曜」も含む）・番号の付いた週と曜日（「来月第2週金曜」。絶対の年・月の「2027年11月第2週金曜」「11月第2週金曜」、月の無い「来年第2週金曜」も含む）・月の時期と曜日（「11月末金曜」）・「翌週金曜」「翌週末」も同じで、quote の別の句の曜日と時刻や、「来月21日」の「来月」では通らない。
     英語の「last friday」も 1 つの表現で、quote の「friday」では通らない。英語の時刻も同じで、
     曜日・日付と時刻（「next friday 5pm」「friday 17:00」「11/20 5pm」。「at」の有無は問わない）を 1 つの表現として比べ、quote の「next Friday 9am」や
-    「friday 9:00 … monday 17:00」の寄せ集めは通らない。
+    「friday 9:00 … monday 17:00」の寄せ集めは通らない。英語の曜日・日と日本語の時刻・時間帯（「friday 午後5時」「friday午後」）も同じ。
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
     月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
@@ -369,10 +376,11 @@ def _quote_hints(quote: str) -> set[str]:
     （_ATTACHED_TIME_EN。除かないと時刻だけの deadline「5pm」を裏付ける）。別の句の時刻だけの表現（「11/20 9am、確認は5pm」の「5pm」）と、
     別の文の時刻（「11/20。5pm」の「5pm」）は残す
     """
-    japanese = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)) if _is_japanese_hint(m)}
     english = {_hint_key(m) for sentence in _sentences(quote)
-               for m in _EN_DEADLINE_HINTS.findall(_ATTACHED_TIME_EN.sub(r"\1", _spaced(sentence)))}
-    return japanese | english
+               for m in _EN_DEADLINE_HINTS.findall(_SPACE_BESIDE_JA.sub("", _ATTACHED_TIME_EN.sub(r"\1", _spaced(sentence))))}
+    # 語の途中に当たった英語の日（「Simon day 午後5時」の「monday午後5時」）は外し、後ろの時刻を時刻だけの表現として数える
+    hints = (m if _hint_key(m) in english else _EN_DAY_PREFIX.sub("", m) for m in _DEADLINE_HINTS.findall(_hint_text(quote)))
+    return english | {_hint_key(m) for m in hints if _is_japanese_hint(m)}
 
 
 def _is_japanese_hint(hint: str) -> bool:

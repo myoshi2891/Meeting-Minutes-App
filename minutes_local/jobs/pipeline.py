@@ -258,9 +258,17 @@ def on_summary_failed(conn: sqlite3.Connection, meeting_id: str) -> None:
     repo.set_meeting_status(conn, meeting_id, "failed")
 
 
-def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> None:
+def request_regenerate_summary(conn: sqlite3.Connection, meeting_id: str) -> bool:
+    """要約ジョブを待機に戻す（無ければ作る）。要約が実行中なら何もせず False。
+
+    実行中の行を待機に戻しても、LLM の推論は止まらない。行だけを見る排他（Runner.allowed_types）が外れ、推論の途中で STT が始まり、
+    同じ会議の要約も二重に走る
+    """
+    if repo.count_jobs(conn, meeting_id, "synthesize_minutes", ["leased", "processing"]) > 0:
+        return False
     repo.reset_job_for_rerun(conn, meeting_id, "synthesize_minutes")
     repo.insert_job(conn, meeting_id, "synthesize_minutes")
+    return True
 
 
 def request_rerun_stt(conn: sqlite3.Connection, meeting_id: str, stt_model: str | None) -> int:

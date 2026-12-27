@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..db import repo
+from ..db.connection import flush_commits
 from ..db.models import Meeting
 from .files import sync_directories
 
@@ -84,16 +85,34 @@ def discard(recordings_dir: Path, generation: str) -> None:
         shutil.rmtree(entry)
 
 
+def put_back_kept(conn: sqlite3.Connection, recordings_dir: Path, directory_of: Callable[[Meeting], Path]) -> list[Path]:
+    """途中で落ちた削除のうち、会議の行が残っているものの録音を directory_of の場所へ戻す。戻り値は、会議の行が無い残りの録音（消してはいない）。"""
+    gone: list[Path] = []
+    for entry in _set_aside_entries(recordings_dir):
+        meeting = repo.get_meeting_by_generation(conn, entry.name)
+        if meeting is None:
+            gone.append(entry)
+        else:
+            put_back(recordings_dir, directory_of(meeting), entry.name)
+    return gone
+
+
 def settle_deletions(conn: sqlite3.Connection, recordings_dir: Path, directory_of: Callable[[Meeting], Path]) -> None:
     """途中で落ちた・消し終えていない削除の後始末。会議の行が残っていれば録音を directory_of の場所へ戻し、無ければ消す。
 
-    データディレクトリのロックを取った後、要求を受け付ける前に呼ぶ（動いているサーバーの削除と重ねない）。片付けられないものは記録して残す
+    データディレクトリのロックを取った後、要求を受け付ける前に、トランザクションの外で呼ぶ（動いているサーバーの削除と重ねない）。
+    片付けられないものは記録して残す
     """
-    for entry in _set_aside_entries(recordings_dir):
-        meeting = repo.get_meeting_by_generation(conn, entry.name)
-        if meeting is not None:
-            put_back(recordings_dir, directory_of(meeting), entry.name)
-            continue
+    gone = put_back_kept(conn, recordings_dir, directory_of)
+    if not gone:
+        return
+    try:
+        # 行が見えないだけでは消さない。前のプロセスがコミットの直後に落ちていれば、行の削除はまだディスクに無く、録音を消した後の電源断で行だけが戻る
+        flush_commits(conn)
+    except sqlite3.Error:
+        log.exception("could not flush the deletion of meetings; keeping their recordings until the next start")
+        return
+    for entry in gone:
         try:
             shutil.rmtree(entry)
         except OSError:
