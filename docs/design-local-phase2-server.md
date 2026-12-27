@@ -3489,7 +3489,7 @@ class JobRunner:
 
 回数切れの判定（`retry.decide`・`repo.fail_exhausted_expired`）は会議のモデルを見ないので、最後の試行の間に会議のモデルが落とされると、落とした後のモデルを一度も試さないまま `failed` になり、次の lease が無いので `_follow_downgrade` にも届かない。そこで、再試行できる失敗の回数切れ（Runner の `_settle_failed`）と lease 切れの回数切れ（§14）は、後続処理の前に `pipeline.retry_on_smaller_model` を通す。会議のモデルが、その試行のモデルより小さければ、そのモデルの `retrying` に戻す。続けるたびにモデルは必ず小さくなるので、モデルの段数を超えては続かない。試行回数は戻さない（`attempts` は旧ワーカーを見分ける番号でもある）。行に `model_name` の無い手動 STT のジョブは、失敗なら `JobError.stt_model`、lease 切れなら試行が控えたモデル（`processing_jobs.attempt_stt_model`）で比べる。ワーカーごと落ちた試行は失敗を報告しないので、`handle_transcribe` がモデルを決めた直後に控え（`repo.record_attempt_stt_model`）、`lease_job` が消す。`model_name` に書かないのは、書くと次の試行の指定になり、試行の間に利用者が設定のモデルを変えても前のモデルのまま走る（消したモデルなら `MODEL_MISSING` で待ち続ける）ため。使ったモデルが分からないとき（手動 STT のジョブの、推論の前の失敗と、モデルを控える前の lease 切れ）は戻さず、`failed` にして利用者の再試行を待つ。
 
-Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は STT・merge・要約の結果のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
+Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は STT・merge・要約の結果のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブのイベントも、同じトランザクションの中で確定する（§20 `_created_job_events`）。ハンドラがコミットの後に流すイベントは、配信に失敗しても記録だけして続ける（§20 `_publish_committed`）。Runner へ伝えると、`completed` にした行が `retrying` に戻り（lease は `finish_job` が外すまで残っている）、コミット済みの merge・要約をもう一度行う。
 
 ---
 
@@ -5118,6 +5118,22 @@ _WEEKDAY_ABBREVIATIONS_EN = ("mon", "tue", "tues", "wed", "weds", "thu", "thur",
 _WEEKDAY_ABBR_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_WEEKDAY_ABBREVIATIONS_EN)})(?![a-z])")
 _ORDINAL_EN = re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])")
 _AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
+# 曜日・相対の日と、月日の日付が並んだ組（「Friday 11/20」「Friday, 11/20」「金曜11/20」「11/20 (Friday)」。間の時刻は飛ばす）。_day_dates が使う。
+# 期限の表現としては別々に切り出すので（「Friday 11/20」は「Friday」だけ・「11/20」だけの deadline も裏付ける）、並びはここで別に確かめる。
+# 確かめないと、quote の「Friday に確認し、11/20 に提出」の別の句の曜日と日付を寄せ集めて deadline の「Friday 11/20」を裏付けてしまう。
+# 左から重ねずに切り出す（「Monday 11/20, Friday 11/27」の「11/20, Friday」を組にしない）。読点（_day_dates が改行で残す）を挟む並びは、後ろの方が
+# 読点を挟まずに自分の相手を持つなら組にしない（「11/19, Friday 11/20」の Friday は 11/20 の、「Friday, 11/23 (Monday)」の 11/23 は Monday の相手）。
+# 日付が先のときの曜日は、途中まで縮めて当て直さない（(?>…)）
+_DAY = rf"(?:(?<![a-z0-9])(?:{_EN_DAY})(?![a-z])|{_DAY_JA}|{_REL_DAY_JA})"
+_DAY_DATE_JOINER = r" ?[-–—:の]? ?"
+_DAY_TO_DATE = (
+    rf"(?:{_EN_DAY_TIME_JOINER}(?:{_TIME_EN}|{_TIME}|{_TIME_OF_DAY_JA}))? ?"
+    rf"(?:\n(?!{_DAY_DATE_JOINER}{_DATE}{_TIME_SUFFIX}{_DAY_DATE_JOINER}{_DAY}))?{_DAY_DATE_JOINER}"
+)
+_DAY_DATE = re.compile(
+    rf"({_DAY}){_DAY_TO_DATE}({_DATE})(?![0-9/])|"
+    rf"(?<![0-9/])({_DATE}){_TIME_SUFFIX}(?:{_DAY_DATE_JOINER}({_DAY})|\n((?>{_DAY}))(?!{_DAY_TO_DATE}{_DATE}))"
+)
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -5225,6 +5241,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
+    曜日・相対の日と月日の日付を並べた deadline（「Friday 11/20」「金曜11/20」）は、表現のすべてに加えて、その 2 つが quote でも並んでいることを求める
+    （_day_dates。語順・区切りは問わない）。quote の「Friday に確認し、11/20 に提出」や「Monday 11/20, Friday 11/27」の寄せ集めは通らない。
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
     （会議の日付・タイムゾーン）をこの検証は持たず、換算の正しさを確かめられない。
     期限の表現を含まない deadline（「次回の定例まで」）は、正規化した文字列がそのまま quote に現れることを求める。
@@ -5260,7 +5278,17 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
     if _has_unmatched_date(deadline):
         return wanted <= _quote_hints(quote) and _phrase_in(_plain_dates(deadline), _plain_dates(quote))
-    return wanted <= _quote_hints(quote)
+    return wanted <= _quote_hints(quote) and _day_dates(deadline) <= _day_dates(quote)
+
+
+def _day_dates(text: str) -> set[tuple[str, str]]:
+    """並んで現れる（曜日・相対の日, 月日の日付）の組（_DAY_DATE）。どちらも _hint_key でそろえ、語順は問わない。文の終わりはまたがない。"""
+    pairs: set[tuple[str, str]] = set()
+    for sentence in _sentences(text):
+        joined = "\n".join(_spaced(part).strip() for part in re.split("[,、]", sentence))
+        for day, date, date_first, day_last, day_after_comma in _DAY_DATE.findall(_SPACE_BESIDE_JA.sub("", joined)):
+            pairs.add((_hint_key(day or day_last or day_after_comma), _hint_key(date or date_first)))
+    return pairs
 
 
 def _has_unmatched_date(deadline: str) -> bool:
@@ -5700,7 +5728,7 @@ def caveats_for(stt_model: str | None, llm_model: str | None) -> list[str]:
 
 VAD・STT の音声の読み取りは、欠損・破損（`InvalidWavError`）だけでなく `OSError`（権限・I/O エラー・ディレクトリになっている等）も `_recover_unreadable_chunk` に渡し、確かめ直しても読めなければ `missing` にする。そのまま上げると `INTERNAL` として回数切れまで再試行し、Chunk は無事と記録されたままになる（ブラウザの再送で直せることが分からない）。打ち切り（`JobTimeoutError`）と枠が無いとき（`ReadSlotBusyError`）は `OSError` ではないので、従来どおり `missing` にせず再試行する。
 
-ハンドラが作った後続のジョブ（VAD の transcribe、STT の merge、merge の要約）は、コミットの後に `pending` で流す（`_publish_created_job`）。
+ハンドラが作った後続のジョブ（VAD の transcribe、STT の merge、merge の要約）は、作ったトランザクションの中でイベントを確定し（`_created_job_events`）、コミットの後に `pending` で流す（`_publish_committed`）。コミットの後に DB を読み直さず、配信の失敗は記録だけして Runner へ伝えない（§13）。
 
 ```python
 # minutes_local/jobs/handlers.py
@@ -5709,6 +5737,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -5731,6 +5760,7 @@ from ..storage.files import InvalidWavError, read_pcm, sha256_hex
 from . import pipeline
 from .context import AppContext
 from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
+from .runner import JobEvent, JobRunner
 from .selection import refresh_llm, refresh_stt
 
 log = logging.getLogger(__name__)
@@ -5779,8 +5809,8 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 return None
             to_stt = chunk.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
             _, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn))
-        if created is not None:
-            _publish_created_job(ctx, created)
+            events = _created_job_events(conn, created)
+        _publish_committed(ctx, events)
         return None
     try:
         pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
@@ -5799,9 +5829,9 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         if applied:
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio,
                               vad_source="server_silero")
+        events = _created_job_events(conn, created)
     # 作った transcribe はコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
-    if created is not None:
-        _publish_created_job(ctx, created)
+    _publish_committed(ctx, events)
     return None
 
 
@@ -5883,7 +5913,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     timeout_s（省略すれば CHUNK_READ_TIMEOUT_S）で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT の確かめ直しは routes_phase1._put_recheck_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT・確定の確かめ直しと同期は routes_phase1._put_recheck_slots ほか）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
@@ -5945,21 +5975,23 @@ def _stt_model_for(ctx: AppContext, meeting_id: str, conn) -> str | None:  # typ
     return ctx.models.stt.name if ctx.models.stt else None
 
 
-def _publish_created_job(ctx: AppContext, job_id: str) -> None:
-    """ハンドラのトランザクションで作ったジョブを、コミットの後に Runner._publish_job と同じ形で流す（§13）。"""
-    # 書き込みはコミット済み。読み直し・配信の失敗を Runner へ伝えると、終わった試行が失敗として記録され再試行される。
-    # 記録だけして戻る（購読側は再接続時の補完で追いつく。§13）。Exception だけを捕まえ、CancelledError は止めない
-    try:
-        with ctx.db.read() as conn:
-            job = repo.get_job(conn, job_id)
-            meeting = repo.get_meeting(conn, job.meeting_id) if job else None
-        if job is None:
-            return
-        ctx.events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
-        if meeting is not None:
-            ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
-    except Exception:
-        log.exception("failed to publish created job %s after commit", job_id)
+def _created_job_events(conn: sqlite3.Connection, job_id: str | None) -> list[JobEvent]:
+    """ハンドラのトランザクションで作ったジョブのイベント（作っていなければ空）。Runner と同じく、書き込みトランザクションの中で読んで確定し、
+    コミットの後に _publish_committed で流す（§13）。コミットの後に読み直すと、その失敗で pending のイベントが流れない"""
+    return [] if job_id is None else JobRunner._job_events(conn, job_id)
+
+
+def _publish_committed(ctx: AppContext, events: list[JobEvent]) -> None:
+    """ハンドラが書き込みをコミットした後のイベントを流す。DB は読まない。
+
+    配信の失敗を Runner へ伝えると、終わった試行が失敗として記録され再試行される（completed にした行も、lease が残っている間は retrying に戻る）。
+    記録だけして続ける（購読側は再接続時の補完で追いつく。§13）。Exception だけを捕まえ、CancelledError は止めない
+    """
+    for meeting_id, event in events:
+        try:
+            ctx.events.publish(meeting_id, event)
+        except Exception:
+            log.exception("failed to publish a %s event after commit", event["type"])
 
 
 async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
@@ -6075,10 +6107,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # ジョブも同じトランザクションで completed にする（要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
         # 最後の試行の lease が切れると、Sweeper がコミット済みのジョブを failed にし、利用者が再試行か除外をするまで merge が作られない
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        events = _created_job_events(conn, created)
     # 作った merge はコミットの後に流す。Runner の完了処理の ensure_merge_job は既存（一意制約）で None を返すので、
     # ここで流さないと lease されるまで pending の行がイベントに出ない
-    if created is not None:
-        _publish_created_job(ctx, created)
+    _publish_committed(ctx, events)
     return model_name
 
 
@@ -6093,15 +6125,15 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         # ジョブも同じトランザクションで completed にする（STT・要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
         # Sweeper が merge を戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        events: list[JobEvent] = [(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})]
+        # 完了にした行もここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
+        # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
         committed = repo.get_job(conn, job.id)
-    ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
-    # コミットした行をここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
-    # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
-    if committed is not None:
-        ctx.events.publish(job.meeting_id, {"type": "job", "job": committed.model_dump()})
-    # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
-    if created is not None:
-        _publish_created_job(ctx, created)
+        if committed is not None:
+            events.append((job.meeting_id, {"type": "job", "job": committed.model_dump()}))
+        # 作った要約も流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
+        events += _created_job_events(conn, created)
+    _publish_committed(ctx, events)
     return None
 
 
@@ -6178,7 +6210,7 @@ async def handle_summary(ctx: AppContext, job: Job) -> str | None:
         # Sweeper はコミット済みの試行を回収しない。回収すると要約を作り直し（版が進んでいれば §12.7 の自動の再生成になる）、
         # 回数切れなら failed にする
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
-    ctx.events.publish(job.meeting_id, {"type": "summary_version", "version": version})
+    _publish_committed(ctx, [(job.meeting_id, {"type": "summary_version", "version": version})])
     return llm_model
 
 
@@ -6395,15 +6427,15 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | WAV 本体 | PCM16 / mono / 16 kHz、データ長が 0 でなく偶数 | `422 VALIDATION` |
 | `X-Chunk-Meta` | `meetingId` / `source` / `sequenceNo` が URL と、`sampleCount` が WAV と一致。`startOffsetMs` / `endOffsetMs` は整数で 0 ≤ start ≤ end。`vadScore` は有限の数、`hasVoice` は真偽値（どちらも必須。欠落を既定値で補うと、無音の Chunk まで文字起こしに回る）。`sha256` / `sizeBytes` / `sampleRate` / `channels` は載っていれば実体と一致 | `422 VALIDATION`。既定値で補わない（時刻がずれた transcript になる） |
 | PUT の宛先の会議 | 本文を受け取る前に見た会議の行（世代 `generation`。§8）のまま。受け取った後と、書き込みロックを取った後に確かめ直す | 会議が無い・本文を受け取る間に削除されて同じ ID で作り直されたなら `404 NOT_FOUND`。登録すると、作り直した会議の本来の音声が後から `409` で断られる。作り直した後に**始まった**前の録音の PUT と確定は見分けられない（要求が持つのは会議 ID と、source・連番か件数だけ。§26 R8） |
-| 登録済み Chunk の再送 | sha256 が同じでファイルも無事なら `200`。**ファイルが失われた・壊れていれば書き戻して `200`**（確定後の会議でも受け付ける）。照合（ロックの外）の後、書き込みロックの中で会議の世代・Chunk の行・ファイルの有無を確かめ直してから返す。ファイルが無事なら、ディレクトリを同期してから返す（`_sync_stored`。前の書き戻しが rename の後の同期に失敗していると、見えているファイルも電源断で失われうる。同期できなければ `500`、満杯なら `507`）。ファイルが無事なのに `save_status` が `missing` なら（VAD・STT が読めなかったのが一時的だった）、`registered` に戻す。どちらでも、録音を読めずに `failed` になっていた VAD・STT を同じトランザクションで待機に戻し、コミットの後に `job` イベントを流す（§14） | sha256 が違えば `409 CONFLICT_HASH_MISMATCH`。照合の間に会議が削除された・作り直されたなら `404 NOT_FOUND`（`200` を返すと、ブラウザが手元の録音を消しうる） |
-| 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ。登録された行のファイルが無い・壊れていれば書き戻してから返す）。このときのファイルの照合はロックの中で全体を読むので、`PUT_RECHECK_TIMEOUT_S`（10 秒）で打ち切り、専用の枠（2 つ。止まった読み取りが終わるまで返さない）で行う（`_recheck_under_lock`）。止まった記憶装置（取り外し中など）の読み取りがロックを持ち続けると、ほかの PUT・ジョブの記録・lease の延長がすべて止まる | 打ち切ったとき・枠が無いときは `500`（ブラウザは再送する。無事か分からないので、成功も返さず、書き戻しもしない）。内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
+| 登録済み Chunk の再送 | sha256 が同じでファイルも無事なら `200`。**ファイルが失われた・壊れていれば書き戻して `200`**（確定後の会議でも受け付ける）。照合（ロックの外）の後、書き込みロックの中で会議の世代・Chunk の行・ファイルの有無を確かめ直してから返す。ファイルが無事なら、ディレクトリを同期してから返す（`_sync_stored`。前の書き戻しが rename の後の同期に失敗していると、見えているファイルも電源断で失われうる。同期できなければ `500`、満杯なら `507`）。ロックの中の有無の確かめ直しと同期も、下の行の照合と同じ上限・枠で打ち切り、`500` を返す（行も `missing` の印も変えない）。ファイルが無事なのに `save_status` が `missing` なら（VAD・STT が読めなかったのが一時的だった）、`registered` に戻す。どちらでも、録音を読めずに `failed` になっていた VAD・STT を同じトランザクションで待機に戻し、コミットの後に `job` イベントを流す（§14） | sha256 が違えば `409 CONFLICT_HASH_MISMATCH`。照合の間に会議が削除された・作り直されたなら `404 NOT_FOUND`（`200` を返すと、ブラウザが手元の録音を消しうる） |
+| 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ。登録された行のファイルが無い・壊れていれば書き戻してから返す）。このときのファイルの照合はロックの中で全体を読むので、`PUT_RECHECK_TIMEOUT_S`（10 秒）で打ち切り、専用の枠（2 つ。止まった読み取りが終わるまで返さない）で行う（`_recheck_under_lock`）。止まった記憶装置（取り外し中など）の読み取りがロックを持ち続けると、ほかの PUT・ジョブの記録・lease の延長がすべて止まる。ロックの中の有無の確かめ直し（`pipeline.missing_chunk_files`）とディレクトリの同期（`_sync_stored`）も、PUT・確定のどちらでも同じ上限と枠で行う。1 つの要求で確かめ直しと同期が 1 回ずつなので、合わせても 20 秒で、ブラウザの期限（30 秒）に収まる。打ち切ったスレッドは止められず、ロックを手放した後も続くので、上限を付けるのは、読むだけの処理と、内容を変えず何度行っても同じ同期に限る。書き込み（`write_atomic`）には付けない（後から rename が起きると、削除された会議の録音を作り直し、後の修復を上書きする） | 打ち切ったとき・枠が無いときは `500`（ブラウザは再送する。無事か分からないので、成功も返さず、書き戻しもしない）。内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
 | 一覧（`GET …/chunks`） | 登録済みの行をすべて返す。`registered` は、録音のファイルがあり（`pipeline.missing_chunk_files`。有無だけを見る）、`save_status` が `missing` でないときだけ `true` | 録音だけが失われることがある（手で消した・記憶装置の故障など。削除の失敗では欠けない。§10.4）。行があるだけで `true` にすると、ブラウザの確定処理（Phase 1 §22）は送り直さずに登録済みとみなし、手元の録音が消えた後は直せない。`false` なら送り直しで直る。形は Phase 1 §12 のまま（`registered: false` は同 §12 の定義の範囲） |
 | 確定の本文 | `expectedChunkCounts` のキーはちょうど `mic` と `system`、値は 0 以上 | `422 VALIDATION` |
 | 確定の照合 | 件数一致に加え、source ごとの連番が `0..n-1` で連続し、登録済み Chunk に欠損・破損（ファイルなし・sha256 不一致）が 1 件もない | `409 CONFLICT_CHUNKS_MISSING` |
 | 確定の対象 | 照合した会議の行（世代 `generation`）と Chunk の行（`id` と `sha256` の集合）のまま。照合は書き込みロックの外で行うので、確定のトランザクションの中で確かめ直す | 会議が削除された・同じ ID で作り直されたなら `404 NOT_FOUND`、Chunk の行が増えた・入れ替わったなら `409 CONFLICT_CHUNKS_MISSING` |
-| 確定の録音 | 照合の後も全 Chunk のファイルが残っている（`pipeline.missing_chunk_files`。確定のトランザクションの中で、有無だけを見る） | `409 CONFLICT_CHUNKS_MISSING`。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける |
-| 確定の前の同期 | 録音を載せているディレクトリ（source ごとに 1 つ）を、同じトランザクションの中で、`verified` にする前に同期する（`_sync_chunk_directories`） | 同期できなければ `500`、満杯なら `507`。`verified` にも確定にもせず、ジョブも作らない。書き戻しが rename の後の同期に失敗した Chunk（PUT は `500`）も、ファイルは見えていて一覧では `registered: true` になるので、ブラウザは送り直さずに確定へ進む。確定の成功を見て手元の録音を消すと、電源断で両方を失う |
-| `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直し、あればディレクトリを同期してから返す（Chunk の再送と同じ）。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く | ディスク不足は `507 INSUFFICIENT_STORAGE` |
+| 確定の録音 | 照合の後も全 Chunk のファイルが残っている（`pipeline.missing_chunk_files`。確定のトランザクションの中で、有無だけを見る。`PUT_RECHECK_TIMEOUT_S` で打ち切る） | `409 CONFLICT_CHUNKS_MISSING`（打ち切ったら `500`。確定しない）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける |
+| 確定の前の同期 | 録音を載せているディレクトリ（source ごとに 1 つ）を、同じトランザクションの中で、`verified` にする前に同期する（`_sync_chunk_directories`。上限は、ディレクトリごとではなく全体で `PUT_RECHECK_TIMEOUT_S`） | 同期できない・打ち切ったなら `500`、満杯なら `507`。`verified` にも確定にもせず、ジョブも作らない。書き戻しが rename の後の同期に失敗した Chunk（PUT は `500`）も、ファイルは見えていて一覧では `registered: true` になるので、ブラウザは送り直さずに確定へ進む。確定の成功を見て手元の録音を消すと、電源断で両方を失う |
+| `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直し、あればディレクトリを同期してから返す（Chunk の再送と同じ上限で打ち切り、`500` を返す。書き込みロックの外で重なるので、枠は分ける：`_reregister_sync_slots`）。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く | ディスク不足は `507 INSUFFICIENT_STORAGE` |
 
 Phase 2 で加えた挙動：`frameClockDriftMs` の保存（基本設計 §16.3.1。欠落・非数値・float にできない値は無視。`wallClockStartEpochMs` が無い・SQLite の INTEGER に収まらないときは、受け取った時刻（Chunk の `created_at` と同じ値）で記録し、Chunk の長さは足さない（足すと未来の時刻になる）。計測値のために録音の保存を止めない。`_sync_sample`）、`GET /v1/health` の `freeDiskBytes`（要求のたびに読む。読めなければ 0）、確定時のジョブ生成（§12）、`meeting_status` の通知。通知は**この要求が状態を進めたときだけ**流す（確定済み会議への再送で `transcribing` を流すと、`completed` の会議の画面が処理中へ戻る）。通知は `meeting.json` の書き出しより先に行う（書き出しが `507` で終わっても遷移はコミット済みで、再送では状態を進めないため通知の機会がなくなる）。Chunk が 0 件の会議も確定でき、vad ジョブがないので `on_finalized` がその場で merge を判定する（§12）。
 
@@ -6423,8 +6455,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from functools import partial
-from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
@@ -6447,10 +6478,14 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 # finalize 前の状態。これ以外の会議には新しい Chunk を足さず、確定値も書き換えない
 OPEN_STATUSES = ("created", "recording", "finalizing")
-# PUT が登録済みの録音を書き込みロックの中で確かめ直す読み取りの上限（秒）と枠（_recheck_under_lock）。上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と
-# 同じで、ブラウザの PUT の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠は読み取りのスレッドが終わるまで返らず、ジョブの枠とは分ける
+# PUT と確定が、登録済みの録音を書き込みロックの中で確かめ直す読み取り（_recheck_under_lock）と、ディレクトリの同期（_sync_stored）の、1 回ごとの上限（秒）と枠。
+# 上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と同じ。1 つの要求がロックの中で行うのは確かめ直しと同期の 1 回ずつなので、合わせても
+# ブラウザの PUT・確定の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠はスレッドが終わるまで返らず、ジョブの枠とは分ける
 PUT_RECHECK_TIMEOUT_S = 10.0
 _put_recheck_slots = threading.BoundedSemaphore(2)
+# 会議の登録の再送が行う同期の枠。ロックの外で重なるので、上の枠とは分け、ブラウザが同時に開く接続の数（6 本）より多くする
+_reregister_sync_slots = threading.BoundedSemaphore(8)
+_T = TypeVar("_T")
 
 
 class CreateMeetingRequest(BaseModel):
@@ -6564,7 +6599,7 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
                 return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             raise
     else:
-        failed = await _sync_stored(ctx, rel)
+        failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
         if failed is not None:
             return failed
     # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
@@ -6574,16 +6609,22 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     return JSONResponse(body, status_code=201 if created else 200)
 
 
-async def _sync_stored(ctx: AppContext, relative_path: str) -> JSONResponse | None:
-    """既にあるファイルを書き直さずに成功を返す前に、そのファイルのディレクトリを data_dir まで同期する。
+async def _sync_stored(ctx: AppContext, relative_paths: list[str], slots: threading.BoundedSemaphore | None = None) -> JSONResponse | None:
+    """既にあるファイルを書き直さずに成功を返す前に、それらのファイルのディレクトリを data_dir まで同期する。
 
     前の書き込みが rename の後の同期に失敗していると（write_atomic が例外を上げ、500 を返した）、ファイルは見えていても電源断で失われうる。
     あることだけを見て成功を返すと、ブラウザは保存できたものとして手元の録音を消しうる。内容は rename の前に同期してある。
-    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None
+    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None。止まった同期は _recheck_under_lock と同じく打ち切って JobTimeoutError を上げる
+    （同期できたか分からないので、成功を返さない）。上限はディレクトリごとではなく全体で 1 回。slots を省略すれば書き込みロックの中の枠を使う
     """
     data_dir = ctx.settings.data_dir
+    directories = dict.fromkeys((data_dir / p).parent for p in relative_paths)
+
+    def sync() -> None:
+        for directory in directories:
+            sync_directories(directory, data_dir)
     try:
-        await asyncio.to_thread(sync_directories, (data_dir / relative_path).parent, data_dir)
+        await _read_off_loop(sync, "directory sync", _put_recheck_slots if slots is None else slots, PUT_RECHECK_TIMEOUT_S)
     except OSError as e:
         if e.errno == errno.ENOSPC:
             return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
@@ -6597,11 +6638,7 @@ async def _sync_chunk_directories(ctx: AppContext, chunks: list[AudioChunk]) -> 
     書き戻しの rename の後の同期に失敗した Chunk（PUT は 500）も、ファイルは見えていて、一覧では registered: true になる。ブラウザは
     送り直さずに確定へ進み、確定の成功を見て手元の録音を消しうるので、確定の側でも同期する
     """
-    for relative_path in {Path(c.local_path).parent: c.local_path for c in chunks}.values():
-        failed = await _sync_stored(ctx, relative_path)
-        if failed is not None:
-            return failed
-    return None
+    return await _sync_stored(ctx, [c.local_path for c in chunks])
 
 
 def _is_int(value: Any) -> bool:
@@ -6704,12 +6741,12 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
             # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
             # ブラウザが再送して回復する経路）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、有無はロックの中で見直す
-            if not intact or await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]):
+            if not intact or await _recheck_under_lock(partial(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]), current.id):
                 failed = _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
                     return failed
             else:
-                failed = await _sync_stored(ctx, current.local_path)
+                failed = await _sync_stored(ctx, [current.local_path])
                 if failed is not None:
                     return failed
                 if current.save_status == "missing":
@@ -6758,7 +6795,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 return failed
         else:
             # 上の再送と同じく、無事なら同期してから、印だけ直す
-            failed = await _sync_stored(ctx, registered.local_path)
+            failed = await _sync_stored(ctx, [registered.local_path])
             if failed is not None:
                 return failed
             if registered.save_status == "missing":
@@ -6779,13 +6816,15 @@ def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
         ctx.events.publish(target, event)
 
 
-async def _recheck_under_lock(check: Callable[[], bool], what: str) -> bool:
-    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は全体を読む照合）。
+async def _recheck_under_lock(check: Callable[[], _T], what: str) -> _T:
+    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は、全体を読む照合か、ファイルの有無の確かめ）。
 
     ロックの中で読むのは、確かめてから応答・書き戻しをするまでに、削除や別の修復を割り込ませないため。読み取りが止まる（取り外し中の記憶装置など）と、
     ロックを待つ書き込み（ほかの PUT・ジョブの記録・lease の延長）がすべて止まるので、PUT_RECHECK_TIMEOUT_S で打ち切る。
     打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
-    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）
+    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）。
+    打ち切ってもスレッドは止まらず、ロックを手放した後も続く。渡してよいのは読むだけの処理（と _sync_stored の同期）で、書き込み（write_atomic）は
+    渡さない：後から rename が起きると、削除された会議の録音を作り直し、後の修復を上書きする
     """
     return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
 
@@ -6873,7 +6912,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
         # 照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。書き戻しは同じロックの中なので、
         # ここではファイルが残っているかだけを見る（内容は照合済み。sha256 はロックの中で計算し直さない）
-        gone = await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, stored)
+        gone = await _recheck_under_lock(partial(pipeline.missing_chunk_files, ctx.settings.data_dir, stored), meeting_id)
         if gone:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "missing or corrupted chunks",
                                            ", ".join(f"{c.source}/{c.sequence_no}" for c in gone)), status_code=409)
@@ -8906,16 +8945,16 @@ async def test_create_meeting_rejects_negative_or_zero_numbers(client: httpx.Asy
 async def test_create_meeting_writes_meeting_json_and_resend_does_not_overwrite_finalized_snapshot(client: httpx.AsyncClient, ctx: AppContext) -> None:
     path = recording_dir(ctx, "m-1") / "meeting.json"
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
-    created = json.loads(path.read_text())
+    created = json.loads(path.read_text(encoding="utf-8"))
     assert {k: created[k] for k in MEETING} == MEETING
     assert created["endedAtEpochMs"] is None and created["stopReason"] is None      # 確定時と同じ形（確定値は null）
     await finalize(client, "m-1", mic=0)
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 200     # 確定後の再送
-    finalized = json.loads(path.read_text())
+    finalized = json.loads(path.read_text(encoding="utf-8"))
     assert finalized["endedAtEpochMs"] == 1                                          # 確定値を持つ控えのまま
     path.unlink()
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 200     # 失われていれば書き直す
-    assert json.loads(path.read_text()) == finalized                                 # 作成時の内容ではなく、DB の確定値から書く
+    assert json.loads(path.read_text(encoding="utf-8")) == finalized                                 # 作成時の内容ではなく、DB の確定値から書く
 
 
 async def test_put_chunk_rejects_bad_key_and_headers(client: httpx.AsyncClient) -> None:
@@ -9029,7 +9068,7 @@ async def test_finalize_publishes_status_even_when_snapshot_write_fails(client: 
 
     assert (await client.post("/v1/meetings/m-1/finalize", json=body)).status_code == 200   # 再送で控えを書き直す
     assert [e["type"] for e in published] == ["meeting_status"]                              # 同じ遷移を 2 度流さない
-    assert json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())["endedAtEpochMs"] == 2000
+    assert json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))["endedAtEpochMs"] == 2000
 
 
 async def test_corrupt_file_blocks_finalize_until_resend_repairs_it(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -9520,6 +9559,83 @@ async def test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_
     assert (await _raw_put(client)).status_code == 200
 
 
+@pytest.mark.parametrize(("operation", "stalled"), [
+    ("resend", "presence-check"), ("resend", "directory-sync"), ("registered-while-waiting", "directory-sync"),
+    ("finalize", "presence-check"), ("finalize", "directory-sync"), ("reregister", "directory-sync"),
+])
+async def test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge(client: httpx.AsyncClient, ctx: AppContext,
+                                                                           monkeypatch: pytest.MonkeyPatch, operation: str, stalled: str) -> None:
+    """登録済みの録音の有無の確かめ直しとディレクトリの同期も、止まったら上限で打ち切ってロックを手放す。同期できたか分からないので、
+    成功を返さず、行も会議も変えず、ジョブも作らない。動くようになれば、再送は成功する。"""
+    # Arrange: 登録済みの録音（ファイルは無事だが、欠損の印が付いている）。確かめ直しか同期が止まる（取り外し中の記憶装置など）
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    async with ctx.db.write() as conn:
+        [row] = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, row.id, save_status="missing")
+        row = repo.get_chunk(conn, row.id)
+        if operation == "registered-while-waiting":
+            conn.execute("DELETE FROM audio_chunks WHERE id = ?", (row.id,))
+
+    async def send() -> httpx.Response:
+        if operation == "finalize":
+            return await finalize(client, "m-1", mic=1)
+        if operation == "reregister":
+            return await client.post("/v1/meetings", json=MEETING)
+        if operation == "resend":
+            return await _raw_put(client)
+        with monkeypatch.context() as counting:
+            reads = _count_calls(counting, repo, "get_chunk_by_key")
+            async with ctx.db.write() as conn:
+                putting = asyncio.create_task(_raw_put(client))
+                await _wait_until(lambda: reads[0] >= 1)
+                repo.upsert_chunk(conn, row)
+            return await putting
+
+    def state() -> tuple[str, str, int]:
+        with ctx.db.read() as conn:
+            return (repo.get_meeting(conn, "m-1").status, repo.get_chunk_by_key(conn, "m-1", "mic", 0).save_status,
+                    len(repo.list_jobs(conn, "m-1")))
+    resume = threading.Event()
+
+    def stall(*_args: object) -> list[AudioChunk]:
+        resume.wait(timeout=10)
+        return []
+    owner, name = (pipeline, "missing_chunk_files") if stalled == "presence-check" else (routes_phase1, "sync_directories")
+    with monkeypatch.context() as m:
+        m.setattr(routes_phase1, "PUT_RECHECK_TIMEOUT_S", 0.05)
+        m.setattr(owner, name, stall)
+        try:
+            # Act
+            r = await asyncio.wait_for(send(), timeout=3)
+            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている
+                repo.set_meeting_status(conn, "m-1", "recording")
+        finally:
+            resume.set()
+    # Assert
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+    assert state() == ("recording", "missing", 0)
+    again = await (client.post("/v1/meetings", json=MEETING) if operation == "reregister"
+                   else finalize(client, "m-1", mic=1) if operation == "finalize" else _raw_put(client))
+    assert again.status_code == 200
+
+
+async def test_parallel_reregistrations_do_not_run_out_of_sync_workers(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """登録の再送の同期はロックの外なので重なる。ブラウザが同時に開く接続の数（6 本）までは、枠が足りずに失敗させない。"""
+    # Arrange: 6 件の同期が同時に走るまで、どれも終わらない
+    from minutes_local.api import routes_phase1
+    meetings = [{**MEETING, "meetingId": f"m-{i}"} for i in range(6)]
+    for meeting in meetings:
+        assert (await client.post("/v1/meetings", json=meeting)).status_code == 201
+    together = threading.Barrier(len(meetings), timeout=5)
+    monkeypatch.setattr(routes_phase1, "sync_directories", lambda *_args: together.wait())
+    # Act
+    results = await asyncio.gather(*(client.post("/v1/meetings", json=meeting) for meeting in meetings))
+    # Assert
+    assert [r.status_code for r in results] == [200] * len(meetings)
+
+
 async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""
@@ -9752,7 +9868,7 @@ async def test_concurrent_finalize_keeps_first_result_in_db_and_snapshot(client:
     with ctx.db.read() as conn:
         m = repo.get_meeting(conn, "m-1")
     assert m.ended_at in (2000, 3000) and m.total_audio_frames == m.ended_at       # 片方の値だけがそろって残る
-    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())
+    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))
     assert (snapshot["endedAtEpochMs"], snapshot["totalAudioFrames"]) == (m.ended_at, m.total_audio_frames)
 
 
@@ -9770,7 +9886,7 @@ async def test_stop_metadata_is_stored_and_first_finalize_wins(client: httpx.Asy
     with ctx.db.read() as conn:
         m = repo.get_meeting(conn, "m-1")
     assert (m.stop_reason, m.stop_detected_at) == ("mic_ended", 1800)
-    snapshot = json.loads(path.read_text())
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
     assert (snapshot["stopReason"], snapshot["stopDetectedAtEpochMs"]) == ("mic_ended", 1800)
 
 
@@ -9787,7 +9903,7 @@ async def test_invalid_stop_metadata_is_rejected_and_legacy_request_stays_unknow
     # 旧クライアントで確定済みの理由を、後から届いた値で埋めない
     late = {**base, "stopReason": "manual", "stopDetectedAtEpochMs": 1800}
     assert (await client.post("/v1/meetings/m-1/finalize", json=late)).status_code == 200
-    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())
+    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))
     assert snapshot["stopReason"] is None and snapshot["stopDetectedAtEpochMs"] is None
 
 
@@ -10141,7 +10257,8 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -10900,23 +11017,60 @@ async def test_unreadable_job_publishes_its_failure_even_when_finish_job_raises(
     assert events[-1] == (job_type, "failed", "INVALID_AUDIO")
 
 
-async def test_publish_created_job_logs_instead_of_raising_after_commit(
-        client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """コミット後の配信で例外が出ても Runner へ伝えない。伝えると、書き込みを終えた試行が失敗として記録・再試行される（§13）。"""
+@pytest.mark.parametrize(("job_type", "created_type"), [
+    ("vad_chunk", "transcribe_chunk"), ("transcribe_chunk", "merge_transcript"), ("merge_transcript", "synthesize_minutes")])
+async def test_created_job_is_published_without_reading_after_the_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                         monkeypatch: pytest.MonkeyPatch, job_type: str, created_type: str) -> None:
+    """ハンドラが作ったジョブのイベントは、作ったトランザクションの中で確定する。コミットの後に読み直すと、その読み取りの失敗で
+    pending のイベントが流れず、画面は lease されるまで待ちのジョブを知らない（§13）。"""
+    # Arrange: 作ったジョブが見えるようになった（コミットした）後の読み取りは、すべて失敗する
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, job_type)
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    real_read = ctx.db.read
+
+    @contextmanager
+    def failing_after_commit() -> Iterator[sqlite3.Connection]:
+        with real_read() as conn:
+            if any(j.job_type == created_type for j in repo.list_jobs(conn, "m-1")):
+                raise sqlite3.OperationalError("database is locked")
+            yield conn
+    monkeypatch.setattr(ctx.db, "read", failing_after_commit)
+    # Act
+    assert await runner.run_once() is True
+    # Assert: 作ったジョブと、そのときの会議の状態が流れる
+    at = [i for i, e in enumerate(published) if e["type"] == "job" and (e["job"]["job_type"], e["job"]["status"]) == (created_type, "pending")]
+    assert len(at) == 1 and published[at[0] + 1]["type"] == "meeting_status"
+
+
+@pytest.mark.parametrize(("job_type", "failing"), [
+    ("vad_chunk", "transcribe_chunk"), ("transcribe_chunk", "merge_transcript"),       # 作ったジョブのイベント
+    ("merge_transcript", "transcript_version"), ("synthesize_minutes", "summary_version")])
+async def test_failed_notification_does_not_rerun_a_committed_job(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                  monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+                                                                  job_type: str, failing: str) -> None:
+    """コミットの後の配信の失敗を Runner へ伝えない。伝えると、completed にした行が retrying に戻り（lease は Runner が外すまで残っている）、
+    終わった merge・要約をもう一度行って版だけが進む。"""
     # Arrange
     await _seed(client, 1)
-    async with ctx.db.write() as conn:
-        job_id = repo.insert_job(conn, "m-1", "merge_transcript")
-    assert job_id is not None
+    await _run_until_job(ctx, runner, job_type)
+    published: list[str] = []
 
-    def boom(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("publish failed")
-    monkeypatch.setattr(ctx.events, "publish", boom)
+    def publish(_meeting_id: str, event: dict[str, Any]) -> None:
+        if failing in (event["type"], event.get("job", {}).get("job_type")):
+            raise RuntimeError("publish failed")
+        published.append(event["type"])
+    monkeypatch.setattr(ctx.events, "publish", publish)
     # Act
     with caplog.at_level(logging.ERROR):
-        handlers._publish_created_job(ctx, job_id)
-    # Assert: 例外は記録だけされる
+        assert await runner.run_once() is True
+    # Assert: ジョブは完了のまま。失敗は記録し、ほかのイベントは流す
+    with ctx.db.read() as conn:
+        [job] = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == job_type]
+    assert (job.status, job.error_class) == ("completed", None)
     assert any(r.exc_info is not None and "publish failed" in str(r.exc_info[1]) for r in caplog.records)
+    assert "job" in published
 
 
 @pytest.mark.parametrize("job_type", ["vad_chunk", "merge_transcript"])
@@ -14242,6 +14396,53 @@ def test_shared_weekday_does_not_hide_a_different_calendar_date(deadline: str, q
 
 
 @pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の曜日と日付を寄せ集めない
+    ("Friday 11/20", "Suzuki reviews it on Friday, and the draft is due 11/20", False),
+    ("Friday, 11/20", "Suzuki reviews it Friday and ships by 11/20", False),
+    ("Friday 11/20", "Suzuki ships it Monday 11/20 and reviews it Friday 11/27", False),
+    ("Friday 11/20", "Monday 11/20, Friday 11/27", False),
+    ("Friday 11/20 5pm", "Suzuki submits it 11/20 5pm and reviews it Friday", False),
+    ("Friday 5pm 11/20", "Suzuki reviews it Friday 5pm and ships it 11/20", False),
+    ("next Friday 2026-11-20", "Suzuki reviews it next Friday; 2026-11-20 is the deadline", False),
+    ("Friday - 11/20", "Suzuki reviews it Friday and ships it 11/20", False),
+    ("Friday 11/20", "Suzuki reviews it Friday. 11/20 is the ship date", False),
+    ("tomorrow 11/20", "Suzuki reviews it tomorrow and ships it 11/20", False),
+    ("11/20 Friday", "11/20に確認し、Fridayに提出", False),
+    ("Friday 11月20日", "Fridayに確認し、11月20日に提出", False),
+    ("金曜11/20", "金曜に確認し、11/20に提出", False),
+    ("明日(11/20)", "明日確認し、11/20に提出", False),
+    # 同じ組なら、区切り・括弧・語順・前置詞の違いを問わない
+    ("Friday 11/20", "Suzuki will submit it by Friday 11/20", True),
+    ("Friday 11/20", "Suzuki will submit it by Friday, 11/20.", True),
+    ("by Friday, 11/20", "Suzuki will submit it on Friday (11/20)", True),
+    ("Friday 11/20", "Suzuki will submit it by 11/20 Friday", True),
+    ("11/20 (Friday)", "Suzuki will submit it by Friday 11/20", True),
+    ("Friday 11/20 5pm", "Suzuki will submit it Friday 11/20 at 5pm", True),
+    ("next Friday 2026-11-20", "Suzuki will submit it next Friday, 2026-11-20", True),
+    ("Friday 11/27", "Monday 11/20, Friday 11/27", True),
+    ("Friday 11/20", "The review is 11/19, Friday 11/20 is the deadline", True),
+    ("Friday 11/27", "11/20 (Monday), 11/27 (Friday)", True),
+    ("Friday 11/20", "Suzuki will submit it by 11/20, Friday", True),
+    ("11/19 Friday", "The review is 11/19, Friday 11/20 is the deadline", False),
+    ("11/19 (金曜)", "11/19、金曜日11/20に提出", False),
+    ("11/20金曜", "鈴木さんが11/20、金曜までに提出", True),
+    # 読点の後ろの日付に自分の曜日が付いていれば、前の曜日とは組にしない
+    ("11/23 (Monday)", "Suzuki reviews it Friday, 11/23 (Monday) is the deadline", True),
+    ("Friday 11/23", "Suzuki reviews it Friday, 11/23 (Monday) is the deadline", False),
+    ("11/23月曜", "確認は金曜、11/23月曜が期限", True),
+    ("金曜11/23", "確認は金曜、11/23(月曜)が期限", False),
+    ("金曜(11/20)", "鈴木さんが金曜日、11/20までに提出", True),
+    ("金曜11/20", "鈴木さんが金曜の11/20までに提出", True),
+    # 組の片方だけの期限は、組の付いた quote で裏付けられる
+    ("Friday", "Suzuki will submit it by Friday 11/20", True),
+    ("11/20", "Suzuki will submit it by Friday 11/20", True),
+])
+def test_weekday_and_numeric_date_must_be_paired_in_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """曜日・相対の日と月日の日付を並べた deadline は、quote でもその 2 つが並んでいることを求める（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
     # 時刻・日付が同じでも、略記の曜日が違う・quote に無いなら通さない
     ("Fri. 5pm", "Suzuki will submit it Mon. 5pm", False),
     ("Fri 5pm", "Suzuki will submit it by 5pm", False),
@@ -17040,6 +17241,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | AI 再生成 / Manual Notes 保護（revision の無い保存・削除した会議の revision で上書きしない） | `test_regenerate_creates_new_version_and_keeps_notes`、`test_notes_put_requires_a_revision`、`test_notes_of_a_recreated_meeting_do_not_accept_a_revision_of_the_deleted_one`、`test_first_save_of_a_deleted_meeting_does_not_enter_its_replacement`（前の会議の保存が先でも後でも） |
 | Reduce の要求も指示文を含めて予算に収め、段階を分けても、LLM を通さずにつないでも、根拠を失わない（§19.5） | `test_reduce_requests_stay_within_the_context_budget`、`test_reduce_prompt_asks_to_keep_every_piece_of_evidence` |
 | スキーマ不一致の再生成は 1 回だけ（ジョブの再試行を重ねない。基本設計 §9.4） | `test_schema_failure_is_regenerated_only_once`、`test_synthesize_schema_failure_twice_raises` |
+| 曜日・相対の日と月日の日付を並べた期限（「Friday 11/20」「金曜11/20」）は、quote でもその 2 つが並んでいるときだけ通す（語順・区切りは問わない。基本設計 §12.5 段 5） | `test_weekday_and_numeric_date_must_be_paired_in_the_quote` |
 | 期限表現として切り出せない日付（月名・序数）が残る期限は、曜日が同じでも日付が違えば通さない（基本設計 §12.5 段 5） | `test_shared_weekday_does_not_hide_a_different_calendar_date`、略記の曜日は `test_abbreviated_weekday_must_match_the_quote` |
 | 数字・日本語の日付と時刻の間の「at」の有無を問わず 1 つの表現として比べる（基本設計 §12.5 段 5） | `test_numeric_date_and_time_joined_by_at_are_one_expression` |
 | Ollama 停止中に transcript まで完了 | `test_ollama_outage_leaves_transcribed_then_completes`、`test_summary_runs_once_ollama_is_started_after_the_server`、`test_ollama_without_models_is_model_missing`、予算に収まるモデルが無いときの待機の理由は `test_summary_waiting_for_a_model_that_fits_says_so`、形の違う応答も待つことは `test_ollama_malformed_response_is_unreachable`、形の違う一覧を「モデルが無い」にしないことは `test_ollama_malformed_inventory_is_not_an_empty_one` |
@@ -17053,6 +17255,8 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 取り直しに失敗しても配置済みのモデルを残し、そろったときだけディレクトリごと置き換える（§10.2） | `test_failed_download_keeps_the_installed_model_unchanged`、`test_completed_download_replaces_the_whole_model`、`test_model_whose_publication_cannot_be_synced_is_rolled_back`、`test_interrupted_publication_is_settled` |
 | 読み込みの間はモデルを置き換えず、置き換えの間は読み込みを待たせる（§10.3） | `test_model_is_not_replaced_while_it_is_being_loaded`、`test_model_load_started_during_the_replacement_waits_for_it` |
 | 登録済みの録音を書き込みロックの中で照合する読み取りが止まったら、上限で打ち切ってロックを手放し、`500` を返す（成功も書き戻しもしない。§21.2 `_recheck_under_lock`） | `test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_write_lock` |
+| 書き込みロックの中の録音の有無の確かめ直しとディレクトリの同期も、止まったら打ち切って `500` を返す（行・会議・ジョブを変えない。会議の登録の再送の同期も同じで、正常な再送が重なっても枠は足りる。§21.2 `_sync_stored`） | `test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge`、`test_parallel_reregistrations_do_not_run_out_of_sync_workers` |
+| ハンドラが作ったジョブのイベントは、コミットの後に DB を読まずに流す。配信に失敗しても、コミット済みのジョブを再試行しない（§13・§20） | `test_created_job_is_published_without_reading_after_the_commit`、`test_failed_notification_does_not_rerun_a_committed_job` |
 | 保存とモデルの取得は、内容とディレクトリを同期してから成功を返す（やり直しも同じ。§10・§21.2） | `test_atomic_write_syncs_the_directories_after_the_rename`、`test_atomic_write_propagates_directory_sync_failures`、`test_download_is_synced_before_and_after_it_is_published`、`test_failed_download_sync_leaves_nothing_published_and_can_be_retried`、`test_download_whose_directory_sync_fails_is_not_shown_as_installed`、`test_resend_does_not_succeed_until_the_directories_are_synced`、`test_put_of_a_chunk_registered_while_waiting_syncs_before_success`、確定は `test_finalize_does_not_verify_audio_until_its_directories_are_synced` |
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
 | 購読のキューがあふれたら接続を閉じ、つなぎ直しの補完に任せる（§13.1・§21.5） | `test_event_broker_ends_the_subscription_when_the_queue_overflows`、`test_event_broker_subscribe_delivers_and_stops_after_overflow`、`test_sse_stream_closes_when_the_subscriber_falls_behind` |
