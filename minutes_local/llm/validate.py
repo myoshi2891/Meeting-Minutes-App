@@ -207,6 +207,22 @@ _WEEKDAY_ABBREVIATIONS_EN = ("mon", "tue", "tues", "wed", "weds", "thu", "thur",
 _WEEKDAY_ABBR_EN = re.compile(rf"(?<![a-z])(?:{'|'.join(_WEEKDAY_ABBREVIATIONS_EN)})(?![a-z])")
 _ORDINAL_EN = re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])")
 _AT_BEFORE_TIME = re.compile(r"(?<![a-z0-9])at (?=\d)")
+# 曜日・相対の日と、月日の日付が並んだ組（「Friday 11/20」「Friday, 11/20」「金曜11/20」「11/20 (Friday)」。間の時刻は飛ばす）。_day_dates が使う。
+# 期限の表現としては別々に切り出すので（「Friday 11/20」は「Friday」だけ・「11/20」だけの deadline も裏付ける）、並びはここで別に確かめる。
+# 確かめないと、quote の「Friday に確認し、11/20 に提出」の別の句の曜日と日付を寄せ集めて deadline の「Friday 11/20」を裏付けてしまう。
+# 左から重ねずに切り出す（「Monday 11/20, Friday 11/27」の「11/20, Friday」を組にしない）。読点（_day_dates が改行で残す）を挟む並びは、後ろの方が
+# 読点を挟まずに自分の相手を持つなら組にしない（「11/19, Friday 11/20」の Friday は 11/20 の、「Friday, 11/23 (Monday)」の 11/23 は Monday の相手）。
+# 日付が先のときの曜日は、途中まで縮めて当て直さない（(?>…)）
+_DAY = rf"(?:(?<![a-z0-9])(?:{_EN_DAY})(?![a-z])|{_DAY_JA}|{_REL_DAY_JA})"
+_DAY_DATE_JOINER = r" ?[-–—:の]? ?"
+_DAY_TO_DATE = (
+    rf"(?:{_EN_DAY_TIME_JOINER}(?:{_TIME_EN}|{_TIME}|{_TIME_OF_DAY_JA}))? ?"
+    rf"(?:\n(?!{_DAY_DATE_JOINER}{_DATE}{_TIME_SUFFIX}{_DAY_DATE_JOINER}{_DAY}))?{_DAY_DATE_JOINER}"
+)
+_DAY_DATE = re.compile(
+    rf"({_DAY}){_DAY_TO_DATE}({_DATE})(?![0-9/])|"
+    rf"(?<![0-9/])({_DATE}){_TIME_SUFFIX}(?:{_DAY_DATE_JOINER}({_DAY})|\n((?>{_DAY}))(?!{_DAY_TO_DATE}{_DATE}))"
+)
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -314,6 +330,8 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     別の文の時期と曜日・日と時刻・日付と時刻なので、deadline の「来年11月末金曜」「明日午後5時」「11/20 17:00」を裏付けない（読点「来年11月末、金曜」は同じ文として問わない）。
     quote の英語の表現は、正規化前の quote で語として現れるものだけを数える（_quote_hints。正規化すると語の境目が消え、
     「Simon day」が「monday」に当たる）。
+    曜日・相対の日と月日の日付を並べた deadline（「Friday 11/20」「金曜11/20」）は、表現のすべてに加えて、その 2 つが quote でも並んでいることを求める
+    （_day_dates。語順・区切りは問わない）。quote の「Friday に確認し、11/20 に提出」や「Monday 11/20, Friday 11/27」の寄せ集めは通らない。
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
     （会議の日付・タイムゾーン）をこの検証は持たず、換算の正しさを確かめられない。
     期限の表現を含まない deadline（「次回の定例まで」）は、正規化した文字列がそのまま quote に現れることを求める。
@@ -349,7 +367,17 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
     if _has_unmatched_date(deadline):
         return wanted <= _quote_hints(quote) and _phrase_in(_plain_dates(deadline), _plain_dates(quote))
-    return wanted <= _quote_hints(quote)
+    return wanted <= _quote_hints(quote) and _day_dates(deadline) <= _day_dates(quote)
+
+
+def _day_dates(text: str) -> set[tuple[str, str]]:
+    """並んで現れる（曜日・相対の日, 月日の日付）の組（_DAY_DATE）。どちらも _hint_key でそろえ、語順は問わない。文の終わりはまたがない。"""
+    pairs: set[tuple[str, str]] = set()
+    for sentence in _sentences(text):
+        joined = "\n".join(_spaced(part).strip() for part in re.split("[,、]", sentence))
+        for day, date, date_first, day_last, day_after_comma in _DAY_DATE.findall(_SPACE_BESIDE_JA.sub("", joined)):
+            pairs.add((_hint_key(day or day_last or day_after_comma), _hint_key(date or date_first)))
+    return pairs
 
 
 def _has_unmatched_date(deadline: str) -> bool:

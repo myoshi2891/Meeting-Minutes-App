@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -26,6 +27,7 @@ from ..storage.files import InvalidWavError, read_pcm, sha256_hex
 from . import pipeline
 from .context import AppContext
 from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
+from .runner import JobEvent, JobRunner
 from .selection import refresh_llm, refresh_stt
 
 log = logging.getLogger(__name__)
@@ -74,8 +76,8 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
                 return None
             to_stt = chunk.has_voice or _sampled_for_stt(chunk, ctx.settings.vad_sampling_ratio)
             _, created = pipeline.on_vad_completed(conn, chunk, to_stt, _stt_model_for(ctx, job.meeting_id, conn))
-        if created is not None:
-            _publish_created_job(ctx, created)
+            events = _created_job_events(conn, created)
+        _publish_committed(ctx, events)
         return None
     try:
         pcm = await _read_off_loop(lambda: read_pcm(ctx.settings.data_dir, chunk.local_path, chunk.sha256), chunk.id)
@@ -94,9 +96,9 @@ async def handle_vad(ctx: AppContext, job: Job) -> str | None:
         if applied:
             repo.update_chunk(conn, chunk.id, has_voice=result.has_voice, server_vad_score=result.voiced_ratio,
                               vad_source="server_silero")
+        events = _created_job_events(conn, created)
     # 作った transcribe はコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
-    if created is not None:
-        _publish_created_job(ctx, created)
+    _publish_committed(ctx, events)
     return None
 
 
@@ -178,7 +180,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     timeout_s（省略すれば CHUNK_READ_TIMEOUT_S）で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT の確かめ直しは routes_phase1._put_recheck_slots）は読み取りのスレッドが実際に終わったときに返す。
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT・確定の確かめ直しと同期は routes_phase1._put_recheck_slots ほか）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
@@ -240,21 +242,23 @@ def _stt_model_for(ctx: AppContext, meeting_id: str, conn) -> str | None:  # typ
     return ctx.models.stt.name if ctx.models.stt else None
 
 
-def _publish_created_job(ctx: AppContext, job_id: str) -> None:
-    """ハンドラのトランザクションで作ったジョブを、コミットの後に Runner._publish_job と同じ形で流す（§13）。"""
-    # 書き込みはコミット済み。読み直し・配信の失敗を Runner へ伝えると、終わった試行が失敗として記録され再試行される。
-    # 記録だけして戻る（購読側は再接続時の補完で追いつく。§13）。Exception だけを捕まえ、CancelledError は止めない
-    try:
-        with ctx.db.read() as conn:
-            job = repo.get_job(conn, job_id)
-            meeting = repo.get_meeting(conn, job.meeting_id) if job else None
-        if job is None:
-            return
-        ctx.events.publish(job.meeting_id, {"type": "job", "job": job.model_dump()})
-        if meeting is not None:
-            ctx.events.publish(job.meeting_id, {"type": "meeting_status", "status": meeting.status})
-    except Exception:
-        log.exception("failed to publish created job %s after commit", job_id)
+def _created_job_events(conn: sqlite3.Connection, job_id: str | None) -> list[JobEvent]:
+    """ハンドラのトランザクションで作ったジョブのイベント（作っていなければ空）。Runner と同じく、書き込みトランザクションの中で読んで確定し、
+    コミットの後に _publish_committed で流す（§13）。コミットの後に読み直すと、その失敗で pending のイベントが流れない"""
+    return [] if job_id is None else JobRunner._job_events(conn, job_id)
+
+
+def _publish_committed(ctx: AppContext, events: list[JobEvent]) -> None:
+    """ハンドラが書き込みをコミットした後のイベントを流す。DB は読まない。
+
+    配信の失敗を Runner へ伝えると、終わった試行が失敗として記録され再試行される（completed にした行も、lease が残っている間は retrying に戻る）。
+    記録だけして続ける（購読側は再接続時の補完で追いつく。§13）。Exception だけを捕まえ、CancelledError は止めない
+    """
+    for meeting_id, event in events:
+        try:
+            ctx.events.publish(meeting_id, event)
+        except Exception:
+            log.exception("failed to publish a %s event after commit", event["type"])
 
 
 async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
@@ -370,10 +374,10 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # ジョブも同じトランザクションで completed にする（要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
         # 最後の試行の lease が切れると、Sweeper がコミット済みのジョブを failed にし、利用者が再試行か除外をするまで merge が作られない
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        events = _created_job_events(conn, created)
     # 作った merge はコミットの後に流す。Runner の完了処理の ensure_merge_job は既存（一意制約）で None を返すので、
     # ここで流さないと lease されるまで pending の行がイベントに出ない
-    if created is not None:
-        _publish_created_job(ctx, created)
+    _publish_committed(ctx, events)
     return model_name
 
 
@@ -388,15 +392,15 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         # ジョブも同じトランザクションで completed にする（STT・要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
         # Sweeper が merge を戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        events: list[JobEvent] = [(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})]
+        # 完了にした行もここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
+        # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
         committed = repo.get_job(conn, job.id)
-    ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
-    # コミットした行をここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
-    # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
-    if committed is not None:
-        ctx.events.publish(job.meeting_id, {"type": "job", "job": committed.model_dump()})
-    # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
-    if created is not None:
-        _publish_created_job(ctx, created)
+        if committed is not None:
+            events.append((job.meeting_id, {"type": "job", "job": committed.model_dump()}))
+        # 作った要約も流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
+        events += _created_job_events(conn, created)
+    _publish_committed(ctx, events)
     return None
 
 
@@ -473,7 +477,7 @@ async def handle_summary(ctx: AppContext, job: Job) -> str | None:
         # Sweeper はコミット済みの試行を回収しない。回収すると要約を作り直し（版が進んでいれば §12.7 の自動の再生成になる）、
         # 回数切れなら failed にする
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
-    ctx.events.publish(job.meeting_id, {"type": "summary_version", "version": version})
+    _publish_committed(ctx, [(job.meeting_id, {"type": "summary_version", "version": version})])
     return llm_model
 
 

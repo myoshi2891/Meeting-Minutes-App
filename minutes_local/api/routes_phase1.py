@@ -13,8 +13,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from functools import partial
-from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
@@ -37,10 +36,14 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 # finalize 前の状態。これ以外の会議には新しい Chunk を足さず、確定値も書き換えない
 OPEN_STATUSES = ("created", "recording", "finalizing")
-# PUT が登録済みの録音を書き込みロックの中で確かめ直す読み取りの上限（秒）と枠（_recheck_under_lock）。上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と
-# 同じで、ブラウザの PUT の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠は読み取りのスレッドが終わるまで返らず、ジョブの枠とは分ける
+# PUT と確定が、登録済みの録音を書き込みロックの中で確かめ直す読み取り（_recheck_under_lock）と、ディレクトリの同期（_sync_stored）の、1 回ごとの上限（秒）と枠。
+# 上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と同じ。1 つの要求がロックの中で行うのは確かめ直しと同期の 1 回ずつなので、合わせても
+# ブラウザの PUT・確定の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠はスレッドが終わるまで返らず、ジョブの枠とは分ける
 PUT_RECHECK_TIMEOUT_S = 10.0
 _put_recheck_slots = threading.BoundedSemaphore(2)
+# 会議の登録の再送が行う同期の枠。ロックの外で重なるので、上の枠とは分け、ブラウザが同時に開く接続の数（6 本）より多くする
+_reregister_sync_slots = threading.BoundedSemaphore(8)
+_T = TypeVar("_T")
 
 
 class CreateMeetingRequest(BaseModel):
@@ -154,7 +157,7 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
                 return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
             raise
     else:
-        failed = await _sync_stored(ctx, rel)
+        failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
         if failed is not None:
             return failed
     # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
@@ -164,16 +167,22 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     return JSONResponse(body, status_code=201 if created else 200)
 
 
-async def _sync_stored(ctx: AppContext, relative_path: str) -> JSONResponse | None:
-    """既にあるファイルを書き直さずに成功を返す前に、そのファイルのディレクトリを data_dir まで同期する。
+async def _sync_stored(ctx: AppContext, relative_paths: list[str], slots: threading.BoundedSemaphore | None = None) -> JSONResponse | None:
+    """既にあるファイルを書き直さずに成功を返す前に、それらのファイルのディレクトリを data_dir まで同期する。
 
     前の書き込みが rename の後の同期に失敗していると（write_atomic が例外を上げ、500 を返した）、ファイルは見えていても電源断で失われうる。
     あることだけを見て成功を返すと、ブラウザは保存できたものとして手元の録音を消しうる。内容は rename の前に同期してある。
-    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None
+    戻り値は返すべき失敗の応答（ディスク満杯）。同期できたら None。止まった同期は _recheck_under_lock と同じく打ち切って JobTimeoutError を上げる
+    （同期できたか分からないので、成功を返さない）。上限はディレクトリごとではなく全体で 1 回。slots を省略すれば書き込みロックの中の枠を使う
     """
     data_dir = ctx.settings.data_dir
+    directories = dict.fromkeys((data_dir / p).parent for p in relative_paths)
+
+    def sync() -> None:
+        for directory in directories:
+            sync_directories(directory, data_dir)
     try:
-        await asyncio.to_thread(sync_directories, (data_dir / relative_path).parent, data_dir)
+        await _read_off_loop(sync, "directory sync", _put_recheck_slots if slots is None else slots, PUT_RECHECK_TIMEOUT_S)
     except OSError as e:
         if e.errno == errno.ENOSPC:
             return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
@@ -187,11 +196,7 @@ async def _sync_chunk_directories(ctx: AppContext, chunks: list[AudioChunk]) -> 
     書き戻しの rename の後の同期に失敗した Chunk（PUT は 500）も、ファイルは見えていて、一覧では registered: true になる。ブラウザは
     送り直さずに確定へ進み、確定の成功を見て手元の録音を消しうるので、確定の側でも同期する
     """
-    for relative_path in {Path(c.local_path).parent: c.local_path for c in chunks}.values():
-        failed = await _sync_stored(ctx, relative_path)
-        if failed is not None:
-            return failed
-    return None
+    return await _sync_stored(ctx, [c.local_path for c in chunks])
 
 
 def _is_int(value: Any) -> bool:
@@ -294,12 +299,12 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 return JSONResponse(error_body("NOT_FOUND", "chunk not found"), status_code=404)
             # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
             # ブラウザが再送して回復する経路）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、有無はロックの中で見直す
-            if not intact or await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]):
+            if not intact or await _recheck_under_lock(partial(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]), current.id):
                 failed = _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
                     return failed
             else:
-                failed = await _sync_stored(ctx, current.local_path)
+                failed = await _sync_stored(ctx, [current.local_path])
                 if failed is not None:
                     return failed
                 if current.save_status == "missing":
@@ -348,7 +353,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 return failed
         else:
             # 上の再送と同じく、無事なら同期してから、印だけ直す
-            failed = await _sync_stored(ctx, registered.local_path)
+            failed = await _sync_stored(ctx, [registered.local_path])
             if failed is not None:
                 return failed
             if registered.save_status == "missing":
@@ -369,13 +374,15 @@ def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
         ctx.events.publish(target, event)
 
 
-async def _recheck_under_lock(check: Callable[[], bool], what: str) -> bool:
-    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は全体を読む照合）。
+async def _recheck_under_lock(check: Callable[[], _T], what: str) -> _T:
+    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は、全体を読む照合か、ファイルの有無の確かめ）。
 
     ロックの中で読むのは、確かめてから応答・書き戻しをするまでに、削除や別の修復を割り込ませないため。読み取りが止まる（取り外し中の記憶装置など）と、
     ロックを待つ書き込み（ほかの PUT・ジョブの記録・lease の延長）がすべて止まるので、PUT_RECHECK_TIMEOUT_S で打ち切る。
     打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
-    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）
+    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）。
+    打ち切ってもスレッドは止まらず、ロックを手放した後も続く。渡してよいのは読むだけの処理（と _sync_stored の同期）で、書き込み（write_atomic）は
+    渡さない：後から rename が起きると、削除された会議の録音を作り直し、後の修復を上書きする
     """
     return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
 
@@ -463,7 +470,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "chunks changed during finalize"), status_code=409)
         # 照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける。書き戻しは同じロックの中なので、
         # ここではファイルが残っているかだけを見る（内容は照合済み。sha256 はロックの中で計算し直さない）
-        gone = await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, stored)
+        gone = await _recheck_under_lock(partial(pipeline.missing_chunk_files, ctx.settings.data_dir, stored), meeting_id)
         if gone:
             return JSONResponse(error_body("CONFLICT_CHUNKS_MISSING", "missing or corrupted chunks",
                                            ", ".join(f"{c.source}/{c.sequence_no}" for c in gone)), status_code=409)
