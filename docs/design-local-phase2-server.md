@@ -4906,7 +4906,7 @@ def reduce_prompt(partials_json: list[str]) -> str:
 
 ## 19.4 検証 `llm/validate.py`
 
-基本設計 §12.5 の 7 段。段 1〜2 は `SchemaValidationError`（1 回だけ再生成。受け持つのは §19.5 `_generate_with_retry` だけで、ジョブは再試行しない。§11）、段 3〜6 は該当項目を `rejected` へ、段 7 は `BusinessValidationError`。段 3 の ID は、完全 ID か、transcript の行に出した短縮 ID（§18.1 `segment_refs`）とちょうど一致するものだけを解決する（切り詰めて合わせると、実在しない ID が別の行の引用になる）。段 6 の重複は、採用した項目とだけ比べる（落ちた項目を基準にすると、同じ内容の後の正しい項目まで落ちる）。
+基本設計 §12.5 の 7 段。段 1〜2 は `SchemaValidationError`（1 回だけ再生成。受け持つのは §19.5 `_generate_with_retry` だけで、ジョブは再試行しない。§11）、段 3〜6 は該当項目を `rejected` へ、段 7 は `BusinessValidationError`。段 1 は、読み取りの上限（整数の桁数・入れ子の深さ）を超えた出力も壊れた JSON と同じに扱う（上限は外さない）。段 2 の失敗の文言には、場所と理由だけを書き、LLM の出力は載せない（ジョブの `last_error` に残るため）。段 3 の ID は、完全 ID か、transcript の行に出した短縮 ID（§18.1 `segment_refs`）とちょうど一致するものだけを解決する（切り詰めて合わせると、実在しない ID が別の行の引用になる）。段 6 の重複は、採用した項目とだけ比べる（落ちた項目を基準にすると、同じ内容の後の正しい項目まで落ちる）。
 
 ```python
 # minutes_local/llm/validate.py
@@ -5157,12 +5157,13 @@ def parse_draft(content: str) -> MeetingSummaryDraft:
     """段 1〜2。"""
     try:
         data = json.loads(content)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:      # JSONDecodeError（ValueError の子）と、読み取りの上限（整数の桁数・入れ子の深さ）を超えた出力
         raise SchemaValidationError(f"not JSON: {e}") from e
     try:
         return MeetingSummaryDraft.model_validate(data)
     except ValidationError as e:
-        raise SchemaValidationError(f"schema mismatch: {e.errors()[:3]}") from e
+        # 入力（LLM の出力）は載せない。会議の中身が last_error に残り、深い入れ子では文字列にするだけで RecursionError になる
+        raise SchemaValidationError(f"schema mismatch: {e.errors(include_input=False)[:3]}") from e
 
 
 class SegmentIndex:
@@ -9609,8 +9610,8 @@ async def test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge(clien
         try:
             # Act
             r = await asyncio.wait_for(send(), timeout=3)
-            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている
-                repo.set_meeting_status(conn, "m-1", "recording")
+            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている。会議は書き換えず、変わっていないことを見る
+                assert repo.get_meeting(conn, "m-1").status == "recording"
         finally:
             resume.set()
     # Assert
@@ -13220,6 +13221,34 @@ def test_parse_draft_stage1_and_2() -> None:
     assert d.topics[0].title == "t"
 
 
+# JSON の読み取りの上限（整数の桁数・入れ子の深さ）を超える出力。最後の 1 つは、版によっては読み取りを通り、スキーマの検査で落ちる
+OVER_DECODER_LIMITS = {
+    "digits": '{"summary": "s", "extra": ' + "1" * 5_000 + "}",
+    "nesting": '{"summary": "s", "extra": ' + "[" * 200_000 + "]" * 200_000 + "}",
+    "nested-summary": '{"summary": ' + "[" * 100_000 + "]" * 100_000 + "}",
+}
+
+
+@pytest.mark.parametrize("content", OVER_DECODER_LIMITS.values(), ids=OVER_DECODER_LIMITS.keys())
+async def test_output_beyond_the_decoder_limits_is_regenerated(content: str) -> None:
+    """読み取りの上限を超える出力も、壊れた JSON と同じく 1 回だけ作り直す。ほかの例外のまま上げると、作り直さずにジョブの想定外の失敗になる。"""
+    # Arrange
+    fake = FakeSummaryProvider([content, valid_summary_response])
+    # Act
+    r = await synthesize(fake, "fake", "ja", "[00:00] [mic] [seg:aaaaaaaa] こんにちは", model_ctx_tokens=8192, fill_ratio=0.6)
+    # Assert
+    assert r.schema_retries == 1 and [q.temperature for q in fake.requests] == [0.2, 0.0]
+    with pytest.raises(SchemaValidationError):
+        parse_draft(content)
+
+
+def test_schema_mismatch_does_not_carry_the_output() -> None:
+    """失敗の文言はジョブの last_error に残る。生成した中身（会議の内容）は載せず、場所と理由だけにする。"""
+    with pytest.raises(SchemaValidationError) as e:
+        parse_draft(json.dumps({"summary": ["会議の中身"]}, ensure_ascii=False))
+    assert "summary" in e.value.message and "会議の中身" not in e.value.message
+
+
 # SEGS の本文をそのまま引用する根拠（段階2 を通る形）
 QA = SEGS[A]                                            # 田中さんが来週までに仕様書を更新します
 QB = SEGS[B]                                            # 予算は据え置きで決定しました
@@ -16532,14 +16561,14 @@ async def test_rerun_rejects_a_model_that_is_not_installed(client: httpx.AsyncCl
     assert (await _detail(client))["sttModelUsed"] == "base"
 
 
-def _record_events(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], list[str]]]:
-    """流したイベントと、流した時点でコミット済みのジョブの id（読み取りの接続にはコミットした内容だけが見える）を控える。"""
-    published: list[tuple[dict[str, Any], list[str]]] = []
+def _record_events(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], dict[str, str]]]:
+    """流したイベントと、流した時点でコミット済みのジョブの id と状態（読み取りの接続にはコミットした内容だけが見える）を控える。"""
+    published: list[tuple[dict[str, Any], dict[str, str]]] = []
 
     def record(meeting_id: str, event: dict[str, Any]) -> None:
         assert meeting_id == "m-1"
         with ctx.db.read() as conn:
-            published.append((event, [j.id for j in repo.list_jobs(conn, "m-1")]))
+            published.append((event, {j.id: j.status for j in repo.list_jobs(conn, "m-1")}))
     monkeypatch.setattr(ctx.events, "publish", record)
     return published
 
@@ -16562,7 +16591,7 @@ async def test_rerun_publishes_the_replaced_jobs_and_the_new_status_after_commit
     # Assert: 今のジョブの全件を 1 つのイベントで流し（購読のキューの上限に収まる）、その後に会議の状態を流す
     assert r.status_code == 202
     (jobs, committed), (status, _) = published
-    assert jobs["type"] == "jobs" and [j["id"] for j in jobs["jobs"]] == committed
+    assert jobs["type"] == "jobs" and [j["id"] for j in jobs["jobs"]] == list(committed)
     assert [(j["job_type"], j["status"]) for j in jobs["jobs"]] == [("vad_chunk", "pending")] * 2
     assert before.isdisjoint(committed)
     assert status == {"type": "meeting_status", "status": "transcribing"}
@@ -16582,7 +16611,9 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     # Assert
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
+    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"]
+    # 再生成は同じ行を待機に戻すので、id は前からある。コミットの前に流したことは、状態でしか分からない
+    assert committed[r.json()["jobId"]] == "pending"
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
 
 
@@ -16647,7 +16678,7 @@ async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client
     # Assert: 今のジョブの全件。作った transcribe を含み、消した merge を含まない
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == committed
+    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == list(committed)
     assert merge not in committed
     created = next(j for j in event["jobs"] if j["id"] == r.json()["jobId"])
     assert (created["job_type"], created["status"]) == ("transcribe_chunk", "pending")
@@ -17353,7 +17384,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | R5 | `PUT /notes` の `If-Match` なし | **対応済み（2026-12-23）**：基本設計 §14 の「必須」に合わせ、無ければ 428、revision として読めなければ 422 で断る（§21.3） | — |
 | R6 | `transcribe_chunk` 実行中の排他は片方向 | **対応済み（2026-12-24）**：重ねない設定では、要約の実行中も STT を lease しない（§13 `allowed_types`、基本設計 §5.2） | 要約の時間だけ、ほかの会議の STT が待つ |
 | R7 | サーバーの通常終了（Ctrl-C）が実行中のジョブの lease を返さない | `_cmd_serve` の `finally` は Task を cancel するだけで、ジョブは `processing` のまま残る。次の起動では lease の期限（最長 5 分）が切れるまで再実行されず、切れた時点で 1 回分の試行として数える（§14） | 同じジョブの実行中に 5 回終了すると `failed` になる（利用者の再試行で戻せる）。直すなら、cancel を受けた `_execute` が `attempts` を戻して `pending` にし、`_cmd_serve` が Task の終了を待ってから DB を閉じる |
-| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。ブラウザは録音ごとに新しい UUID を使うので、(2)(3) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る） |
+| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。(4) 開いたままの SSE（§21.5 `GET …/events`）は会議 ID だけで購読し、`DELETE` でも閉じないので、作り直した会議の状態とジョブのイベントを、前の会議のものとして受け取る（2026-12-27 に再現）。Phase 3 では、別の利用者が同じ ID で作り直しても届く（所有者の照合は購読を始めるときだけ。設計書のコードを展開して再現した）。ブラウザは録音ごとに新しい UUID を使うので、(2)〜(4) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる。4 つとも塞げる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る。(4) は塞げないので、購読も世代で区切る。`DELETE` で購読を閉じるだけでは足りない。画面は会議 ID でつなぎ直し、`/events` は会議の有無を見ずに受け付ける） |
 | R9 | 並行した OOM の 2 件目の自動ジョブが、落とす前のモデルのまま再試行される | **対応済み（2026-12-24）**：既に落とした後の失敗では、会議のモデルを変えずに、そのジョブの `model_name` を会議のモデルに合わせる（§13 `_downgrade_stt`・§15）。OOM 以外で待機に戻ったジョブも、次の lease で合わせる（2026-12-25。§13 `_follow_downgrade`） | — |
 
 ---
