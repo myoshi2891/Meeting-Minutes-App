@@ -8,7 +8,7 @@ import pytest
 
 from minutes_local.jobs.retry import BusinessValidationError, SchemaValidationError
 from minutes_local.llm.fake_provider import FakeSummaryProvider
-from minutes_local.llm.map_reduce import split_windows, synthesize
+from minutes_local.llm.map_reduce import estimate_tokens, split_windows, synthesize
 from minutes_local.llm.prompts import reduce_prompt
 from minutes_local.llm.provider import LLMRequest
 from minutes_local.llm.schema import MeetingSummaryDraft
@@ -1576,9 +1576,33 @@ def test_claim_contradicting_its_quote_passes_as_known_limitation() -> None:
 
 def test_split_windows_respects_line_boundaries() -> None:
     lines = [f"[00:{i:02d}] [mic] [seg:{i:08x}] 発言{i}" for i in range(20)]
-    w = split_windows(lines, max_chars=120)
+    w = split_windows(lines, max_tokens=120)
     assert len(w) > 1 and sum(len(x) for x in w) == 20
-    assert all(len("\n".join(x)) <= 120 or len(x) == 1 for x in w)
+    assert all(estimate_tokens("\n".join(x)) <= 120 or len(x) == 1 for x in w)
+
+
+@pytest.mark.parametrize(("text", "measured"), [
+    ("[12:34] [mic] [seg:3fa9c01b] 予算については前年度比で一割削減という方針が経営会議で承認されました。", 48),
+    ("[12:34] [system] [seg:a17be2d4] あ、はい。", 26),
+    ("[12:34] [mic] [seg:09bc77fe] The migration is mostly done, but we still need to test the rollback path before Friday.", 38),
+], ids=["ja", "ja-short", "en"])
+def test_token_estimate_is_not_below_real_tokenizers(text: str, measured: int) -> None:
+    """見積もりは、実際のトークン数（Qwen2.5・Qwen3・Llama 3.1・Gemma 2 で数えた最大）を下回らない。下回ると、窓が num_ctx を超える。
+    大きく外れてもいけない（窓が増え、要約が遅くなる）。"""
+    assert measured <= estimate_tokens(text) <= measured * 2
+
+
+async def test_japanese_windows_leave_room_for_the_output() -> None:
+    """日本語の長い会議でも、どの要求も num_ctx から出力の分を除いた残りに収まる。日本語は 1 文字がおよそ 0.6〜1 トークンなので、
+    「3 文字で 1 トークン」と数えると超え、Ollama が入力を黙って切る（切られた発言の決定事項が、エラーにならずに消える）。"""
+    # Arrange
+    text, _ = _long_transcript(150)
+    fake = FakeSummaryProvider([valid_summary_response] * 100)
+    # Act
+    r = await synthesize(fake, "fake", "ja", text, model_ctx_tokens=8192, fill_ratio=0.6)
+    # Assert: 日本語 1 文字を 1 トークンと数えても収まる
+    assert r.map_windows > 1
+    assert max(sum(not c.isascii() for c in q.system + q.user) for q in fake.requests) <= 8192 - 2048
 
 
 async def test_synthesize_single_window_retries_schema_once() -> None:
@@ -1598,8 +1622,8 @@ async def test_synthesize_schema_failure_twice_raises() -> None:
 async def test_synthesize_map_reduce_for_long_transcript() -> None:
     fake = FakeSummaryProvider([valid_summary_response] * 40)
     lines = [f"[00:{i:02d}] [mic] [seg:{i:08x}] " + "長い発言" * 40 for i in range(30)]
-    # 予算 = (4096 − 2048) × 0.6 × 3 ≈ 3,686 文字 → 1 行約 175 文字なので 2 窓以上に分かれる
-    r = await synthesize(fake, "fake", "ja", "\n".join(lines), model_ctx_tokens=4096, fill_ratio=0.6)
+    # 予算 = (8192 − 2048) × 0.6 ≈ 3,686 トークン → 1 行約 180 トークンなので 2 窓以上に分かれる
+    r = await synthesize(fake, "fake", "ja", "\n".join(lines), model_ctx_tokens=8192, fill_ratio=0.6)
     assert 1 < r.map_windows < 10
     assert len(fake.requests) == r.map_windows + 1                        # Map × n + Reduce
     assert "区間 1" in fake.requests[-1].user
@@ -1610,25 +1634,25 @@ def _long_transcript(n: int) -> tuple[str, dict[str, str]]:
     return format_for_llm([TranscriptLine(sid, "mic", i * 1000, i * 1000 + 500, body) for i, (sid, body) in enumerate(segs.items())], []), segs
 
 
-@pytest.mark.parametrize(("summary_chars", "reduces"), [(200, True), (2500, False)], ids=["staged", "pair-does-not-fit"])
+@pytest.mark.parametrize(("summary_chars", "reduces"), [(200, True), (3000, False)], ids=["staged", "pair-does-not-fit"])
 async def test_reduce_requests_stay_within_the_context_budget(summary_chars: int, reduces: bool) -> None:
     """区間の要約をまとめる要求も、指示文を含めて予算に収める。超えると Ollama が入力を黙って切り、前の区間の決定事項が消える。
     収まる組ごとに段階を分けてまとめ、どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ。どちらでも根拠は元のまま残る。"""
     # Arrange: 1 回の Reduce に全区間が入らない長さ。2 つ目の組は、区間の要約が 1 つで予算の半分を超える
     text, segs = _long_transcript(150)
-    budget = int((4096 - 2048) * 0.6 * 3)
+    budget = int((8192 - 2048) * 0.6)
 
     def respond(req: LLMRequest) -> str:
         body = json.loads(valid_summary_response(req))
         return json.dumps({**body, "summary": "要" * summary_chars}, ensure_ascii=False)
     fake = FakeSummaryProvider([respond] * 100)
     # Act
-    r = await synthesize(fake, "fake", "ja", text, model_ctx_tokens=4096, fill_ratio=0.6)
+    r = await synthesize(fake, "fake", "ja", text, model_ctx_tokens=8192, fill_ratio=0.6)
     accepted, rejected, unresolved = validate(r.draft, SegmentIndex(segs))
     # Assert
     reduce_requests = fake.requests[r.map_windows:]
     assert (len(reduce_requests) > 1) is reduces
-    assert all(len(q.system) + len(q.user) <= budget for q in reduce_requests)
+    assert all(estimate_tokens(q.system + q.user) <= budget for q in reduce_requests)
     assert len(accepted.decisions) == len(accepted.actionItems) == r.map_windows and unresolved == []
     assert {x.kind for x in rejected} <= {"topic"}                          # 同じ題の話題の重複だけ（根拠で落ちたものは無い）
 
@@ -1644,7 +1668,7 @@ async def test_reduce_response_of_the_helper_keeps_evidence_and_passes_validatio
     segs = {f"{i:08x}-1111-4000-8000-000000000001": f"議題{i}は" + "長い発言" * 40 for i in range(30)}
     text = format_for_llm([TranscriptLine(sid, "mic", i * 1000, i * 1000 + 500, body) for i, (sid, body) in enumerate(segs.items())], [])
     # Act
-    r = await synthesize(FakeSummaryProvider([valid_summary_response] * 40), "fake", "ja", text, model_ctx_tokens=4096, fill_ratio=0.6)
+    r = await synthesize(FakeSummaryProvider([valid_summary_response] * 40), "fake", "ja", text, model_ctx_tokens=8192, fill_ratio=0.6)
     accepted, rejected, unresolved = validate(r.draft, SegmentIndex(segs))
     # Assert: 決定事項と ActionItem は区間ごとに 1 件。同じ題の話題は 1 件に統合する
     assert r.map_windows > 1 and rejected == [] and unresolved == []

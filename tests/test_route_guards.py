@@ -552,6 +552,93 @@ async def test_startup_keeps_recordings_while_the_row_deletion_cannot_be_flushed
     assert _stored_audio(ctx) == []
 
 
+async def _delete_that_cannot_be_put_back(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, generation: str) -> None:
+    """録音を退けた後の同期に失敗し、元へ戻す rename にも失敗した削除。会議は残り、録音は .deleted に退けたまま。"""
+    rec, real_rename = recording_dir(ctx, "m-1"), os.rename
+
+    def only_away(src: Any, dst: Any) -> None:
+        if Path(dst) == rec:
+            raise PermissionError(13, "in use", str(dst))
+        real_rename(src, dst)
+
+    def broken(*_args: Any) -> None:
+        raise OSError(5, "Input/output error")
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", only_away)
+        m.setattr(deletion, "sync_directories", broken)
+        assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 500
+    assert not rec.exists() and len(_stored_audio(ctx)) == 2
+
+
+@pytest.mark.parametrize("then", ["restart", "delete"])
+async def test_recordings_left_aside_are_recovered_after_the_directory_was_recreated(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                    monkeypatch: pytest.MonkeyPatch, then: str) -> None:
+    """退けたまま戻せなかった録音は、その間に再送が同じ場所を作り直していても、残りを戻せる。ディレクトリごとの rename は、中身のある場所へは
+    必ず失敗するので、残りの録音がいつまでも読めない。書き直された録音は、退けた方で上書きしない。"""
+    # Arrange: 2 件とも退けたまま。1 件目だけを再送で書き戻す
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    repaired = (rec / "mic/000000.wav").stat().st_ino
+    if then == "delete":
+        # Act / Assert: 起動し直さなくても、もう一度の削除で消し終える
+        assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+        assert _stored_audio(ctx) == [] and not rec.exists()
+        return
+    # Act: 次の起動
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Assert: 2 件とも元の場所にあり、.deleted には残らない
+    assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
+    assert (rec / "mic/000000.wav").stat().st_ino == repaired and (rec / "meeting.json").is_file()
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"] and not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+
+
+async def test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """戻す先の親ディレクトリが無ければ作る。Phase 3 は録音を利用者ごとの場所（recordings/local/…）へ移すので、移行の前に落ちた削除を戻す時点では、まだ無い。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+    moved = ctx.settings.recordings_dir / "local" / "m-1"
+    # Act
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda _m: moved)
+    # Assert
+    assert (moved / "mic/000001.wav").is_file() and not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
+async def test_startup_continues_when_set_aside_recordings_cannot_be_listed(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                            caplog: pytest.LogCaptureFixture) -> None:
+    """退けた録音の一覧を読めなくても（権限など）、起動を止めず、消さずに記録して次の起動に回す。削除の要求では、読めないことを「無い」とみなさない。"""
+    # Arrange: 会議の行は消えていて、録音だけが退けたまま
+    generation = await _two_chunk_meeting(client)
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+        repo.delete_meeting(conn, "m-1")
+    real_iterdir = Path.iterdir
+
+    def unreadable(path: Path) -> Any:
+        if path.name == deletion.DELETED_DIR:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_iterdir(path)
+
+    def settle() -> None:
+        with ctx.db.read() as conn:
+            deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(Path, "iterdir", unreadable)
+        settle()
+        resent = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"] and any(r.exc_info for r in caplog.records)
+    assert resent.status_code == 500
+    settle()
+    assert _stored_audio(ctx) == []
+
+
 async def test_delete_refuses_a_linked_recordings_directory(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path) -> None:
     """会議の録音のディレクトリがリンクなら、会議を残して断る。rmtree はリンクを消さないので、行だけを消すと録音が残り続ける。"""
     # Arrange
@@ -686,6 +773,35 @@ async def test_notes_of_a_recreated_meeting_do_not_accept_a_revision_of_the_dele
     assert stale == [409, 409, 409, 409]
     assert (await client.get("/v1/meetings/m-1/notes")).json()["blocknoteJson"] == ["作り直した会議"]
     assert (await save(["続き"], 5)).json()["revision"] == 6
+
+
+async def test_notes_of_a_deleted_meeting_do_not_expose_the_next_revision(client: httpx.AsyncClient) -> None:
+    """会議が無ければ、ノートの読み取りも 404。控えた番号を返すと、消した会議の画面がそれを自分の revision とみなし、同じ ID で作り直した会議の
+    最初のノートとして保存できてしまう。"""
+    # Arrange / Act
+    await create_meeting(client)
+    assert (await delete_meeting(client, "m-1")).status_code == 204
+    gone, unknown = await client.get("/v1/meetings/m-1/notes"), await client.get("/v1/meetings/unknown/notes")
+    # Assert: 作り直した会議には、控えた番号を従来どおり返す
+    assert [(r.status_code, r.json()["code"]) for r in (gone, unknown)] == [(404, "NOT_FOUND")] * 2
+    await create_meeting(client)
+    assert (await client.get("/v1/meetings/m-1/notes")).json()["revision"] == 1
+
+
+@pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 10**30])
+async def test_numbers_beyond_the_database_integers_are_rejected(client: httpx.AsyncClient, value: int) -> None:
+    """SQLite の整数（64 ビット）に収まらない番号は 422。そのまま渡すと OverflowError で 500 になる。"""
+    # Arrange
+    await create_meeting(client)
+    # Act
+    responses = [await client.get("/v1/meetings/m-1/summary", params={"version": value}),
+                 await client.post(f"/v1/meetings/m-1/chunks/mic/{value}/transcribe"),
+                 await client.put("/v1/meetings/m-1/notes", json={"blocknoteJson": [], "lastAppliedSummaryVersion": value}, headers={"If-Match": "0"})]
+    # Assert
+    assert [(r.status_code, r.json()["code"]) for r in responses] == [(422, "VALIDATION")] * 3
+    # 収まる番号は、無ければ従来どおり 404
+    assert (await client.get("/v1/meetings/m-1/summary", params={"version": 2**63 - 1})).status_code == 404
+    assert (await client.get("/v1/meetings/m-1/summary")).status_code == 404
 
 
 @pytest.mark.parametrize("stale_first", [True, False], ids=["stale-save-first", "new-save-first"])
