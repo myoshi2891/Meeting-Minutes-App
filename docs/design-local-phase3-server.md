@@ -814,7 +814,7 @@ def lease_job_fair(conn: sqlite3.Connection, owner: str, allowed_types: list[str
     ph = ",".join("?" for _ in allowed_types)
     row = conn.execute(
         f"""UPDATE processing_jobs
-            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
+            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = MAX(updated_at + 1, ?),
                 input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT j.id FROM processing_jobs j
@@ -914,7 +914,7 @@ def requeue_running_job(conn: sqlite3.Connection, meeting_id: str, job_type: str
     旧ワーカーと区別できる。戻した実行も 1 回と数えるので、max_attempts はその分早く尽きる
     """
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'pending', lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = ? "
+        "UPDATE processing_jobs SET status = 'pending', lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?) "
         "WHERE meeting_id = ? AND job_type = ? AND status IN ('leased','processing')",
         (now_ms(), meeting_id, job_type),
     )
@@ -1049,6 +1049,9 @@ class AppContext:
     # 実行中の STT（ライブを含む）のハンドラの数（JobRunner._run_handler が数える）。STT の再実行（request_rerun_stt）が
     # ジョブの行を消しても推論は止まらないので、行が無くても抜けるまで分離を lease しない（JobRunner.allowed_types）
     stt_in_flight: int = 0
+    # 実行中の要約のハンドラの数（同じく _run_handler が数える）。要約の途中で行が消えても（再実行・会議の削除・lease 切れの回収）、LLM の推論が
+    # 終わるまで STT を lease しない（Phase 2 §13）
+    summary_in_flight: int = 0
     # 時間切れで見放した分離のスレッドの数（handle_diarize の _abandon_until_done）。スレッドは止められないので枠（diarize_slots）は
     # 抜けるまで持ち続ける（次の分離は始めない）が、固まったスレッドが STT と要約まで止めないよう、その排他では走っていない扱いにする
     diarize_abandoned: int = 0
@@ -1240,7 +1243,7 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     meeting = repo.get_meeting(conn, job.meeting_id)
     if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
         return None
-    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND status = 'failed'",
                  (meeting.stt_model_used, next_run_at, now_ms(), job.id))
     return repo.get_job(conn, job.id)
 
@@ -1354,7 +1357,7 @@ def exclude_failed(conn: sqlite3.Connection, meeting_id: str, diarize: bool = Fa
     ).fetchall()
     for r in rows:
         # updated_at も進める。画面は updated_at の古い行を捨てる
-        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_ms(), r["id"]))
+        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = MAX(updated_at + 1, ?) WHERE id = ?", (now_ms(), r["id"]))
     return [r["id"] for r in rows], ensure_merge_job(conn, meeting_id, diarize)
 
 
@@ -1438,7 +1441,7 @@ def job_of_chunk(conn: sqlite3.Connection, job: Job) -> AudioChunk:
 
 # 9. Runner `jobs/runner.py`（変更）
 
-変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`。会議が `transcribing` の間は要約を取らないのは Phase 2 §8 と同じ）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後と失敗後のフックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。重ねない要約の前に待機中の STT のワーカーのモデルを手放すのも Phase 2 と同じ（`_release_idle_stt_models`）で、走っているかの判定にはライブ STT と `ctx.stt_in_flight` も数える。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
+変更点：(1) 公平 lease（`repo_phase3.lease_job_fair`。会議が `transcribing` の間は要約を取らないのは Phase 2 §8 と同じ）、(2) `allowed_types` に Phase 3 のジョブ種別、(3) `diarize_meeting` と STT は GPU で重ねない（双方向の排他。分離は STT の実行中に lease せず、STT（ライブを含む）は分離の実行中に lease しない。合算の VRAM を実測していないため。§3）。分離の実行中は、行（`leased` / `processing`）に加えて実行枠（`ctx.diarize_slots`）が埋まっていることでも判定する（pending に戻した分離の旧い試行のスレッドは行に出ない。行がある間も枠が埋まっている間も、次の分離を lease しない。lease した分離が枠を取る前に、別の Runner が次の分離を lease して枠を待たないため）。STT の実行中は、行に加えて実行中のハンドラの数（`ctx.stt_in_flight`。`_run_handler` が数える）でも判定する（STT の再実行 `request_rerun_stt` が行を消しても、旧い試行の推論はハンドラが抜けるまで GPU を使う）、(4) `diarize_meeting` の失敗時に merge へ進む、(5) 完了後と失敗後のフックが `diarize` フラグを渡す、(6) lease できる分離が待っている間は新しい STT（ライブを含む）を lease せず、実行中の STT が抜けたら次の 1 件を分離だけに予約する（`repo_phase3.has_ready_job`。STT は分離より優先度が高く、ライブ STT が絶えず届くと実行中の STT が 0 にならず分離が飢える。予約しないと、優先度の高い `vad_chunk`（50）が絶えず届く間（公平 lease で別の利用者のジョブが先に来る場合も）分離（150）が lease されない。待つ分離が無くなれば優先度の順に戻る。再試行の待ち時間中の分離と、枠が埋まっていて始められない分離は数えない）。分離の待ちの上限は実行中の STT が抜けるまで（STT の時間切れ）と空いた Runner の次の lease、STT の待ちの上限は待っている分離ごとに分離の時間切れ（§21 `_diarize_timeout_s`。時間切れの後は見放したスレッドを STT の排他で数えない）、(7) 見放したスレッドが枠を埋めている間は、待っている分離を 1 件ずつ lease し、その場で `TIMEOUT` の `failed` にして merge へ進める（STT の実行中でも lease する。§21 `_acquire_diarize_slot`）、(8) STT と要約の双方向の排他（Phase 2 §13）はライブ STT にも掛ける（重ねない設定では、要約の実行中は新しいライブ STT も lease しない。要約の時間だけライブの表示が遅れる）。重ねてよいかを、実行中・これから lease するジョブが実際に読む STT モデルで決めるのも Phase 2 と同じで、ライブ STT のジョブも数える（`repo.active_stt_models(conn, now, STT_TYPES)`）。行が消えた試行の推論も、STT（`ctx.stt_in_flight`）と要約（`ctx.summary_in_flight`）の両方で終わるまで数えるのも Phase 2 と同じ。重ねない要約の前に待機中の STT のワーカーのモデルを手放すのも Phase 2 と同じ（`_release_idle_stt_models`）で、走っているかの判定にはライブ STT と `ctx.stt_in_flight` も数える。要約の実行中に分離を始めることは止めていない（分離の実行中に要約は始めない。既知の制限。PROGRESS「次の作業」）。
 
 ```python
 # minutes_local/jobs/runner.py
@@ -1488,7 +1491,7 @@ class JobRunner:
         types = ["vad_chunk", "merge_transcript", "compress_chunk"]
         with self.ctx.db.read() as conn:
             stt_running = count_running_stt(conn, self.ctx)
-            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"])
+            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"]) + self.ctx.summary_in_flight
             diarize_rows = repo.count_jobs(conn, None, "diarize_meeting", ["leased", "processing"])
             # lease できる状態で待っている分離。再試行の待ち時間中（next_run_at が先）は数えない（待つ間に STT を止めない）
             diarize_ready = repo_phase3.has_ready_job(conn, "diarize_meeting", now_ms())
@@ -1663,19 +1666,21 @@ class JobRunner:
         self._publish(events)
 
     async def _run_handler(self, handler: Handler, job: Job) -> str | None:
-        """ハンドラを実行する。STT は抜けるまで ctx.stt_in_flight に数える（allowed_types が分離を lease しない）。
+        """ハンドラを実行する。STT は抜けるまで ctx.stt_in_flight に数える（allowed_types が分離と、重ねない設定では要約を lease しない）。
+        要約は ctx.summary_in_flight に数える（重ねない設定では STT を lease しない。Phase 2 §13）。
 
         抜けるのは推論が終わったとき（行を消されていれば lease の検査で結果を捨てる）か、タイムアウトでプールを作り直したとき
         （ワーカーごと止まる。Phase 2 §13 PoolExecutor）。ハンドラがキャンセルで抜けても推論のワーカーは止まらないので、
         その分は _run_stt が推論の終わりまで数え続ける（_hold_stt_until_done。ここでは推論のタスクが見えない）
         """
-        if job.job_type not in STT_TYPES:
-            return await handler(self.ctx, job)
-        self.ctx.stt_in_flight += 1
+        stt, summary = int(job.job_type in STT_TYPES), int(job.job_type == "synthesize_minutes")
+        self.ctx.stt_in_flight += stt
+        self.ctx.summary_in_flight += summary
         try:
             return await handler(self.ctx, job)
         finally:
-            self.ctx.stt_in_flight -= 1
+            self.ctx.stt_in_flight -= stt
+            self.ctx.summary_in_flight -= summary
 
     async def _on_failure(self, job: Job, err: JobError, duration_ms: int) -> None:
         now = now_ms()
@@ -7090,7 +7095,7 @@ import asyncio
 import httpx
 import pytest
 
-from minutes_local.db import repo
+from minutes_local.db import repo, repo_phase3
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
 from minutes_local.hw.detect import GpuInfo, Hardware
@@ -7119,6 +7124,54 @@ async def test_live_stt_is_not_leased_while_a_summary_is_running(ctx3: AppContex
     assert not stt & types and {"vad_chunk", "merge_transcript", "compress_chunk"} <= types
     ctx3.models.allow_concurrent_stt_and_llm = True
     assert stt <= set(runner3.allowed_types())
+
+
+async def test_live_stt_waits_for_a_summary_whose_row_vanished(ctx3: AppContext, runner3: JobRunner) -> None:
+    """要約の行が消えても（STT の再実行・会議の削除）、LLM の推論が終わるまでライブ STT も始めない（§9 `_run_handler`。Phase 2 §13）。"""
+    # Arrange: 重ねない設定で、要約のハンドラが推論の途中
+    ctx3.models.allow_concurrent_stt_and_llm = False
+    stt = {"live_transcribe_chunk", "transcribe_chunk"}
+    async with ctx3.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def infer(_ctx: AppContext, _job: Job) -> str | None:
+        started.set()
+        await release.wait()
+        return None
+    task = asyncio.create_task(JobRunner(ctx3, {"synthesize_minutes": infer}, 1).run_once())
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        # Act
+        async with ctx3.db.write() as conn:
+            conn.execute("DELETE FROM processing_jobs")
+        # Assert
+        assert not stt & set(runner3.allowed_types())
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 10)
+    assert stt <= set(runner3.allowed_types())
+
+
+@pytest.mark.parametrize("transition", ["lease", "requeue"])
+async def test_phase3_job_transitions_advance_updated_at_when_the_clock_goes_back(ctx3: AppContext, transition: str) -> None:
+    """Phase 3 の lease と差し戻しも、時計が戻っても updated_at を進める（Phase 2 §8。画面は古い行を捨てる）。"""
+    # Arrange: 前の遷移は、時計が 1 時間進んでいたときに書かれた
+    before = now_ms() + 3_600_000
+    async with ctx3.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('j','m','merge_transcript',?,1,?)",
+                     ("pending" if transition == "lease" else "processing", before))
+        # Act
+        if transition == "lease":
+            assert repo_phase3.lease_job_fair(conn, "w", ["merge_transcript"], now_ms()) is not None
+        else:
+            assert repo_phase3.requeue_running_job(conn, "m", "merge_transcript")
+        # Assert
+        assert repo.get_job(conn, "j").updated_at == before + 1
 
 
 async def test_live_stt_overlap_follows_the_model_it_will_load(ctx3: AppContext, runner3: JobRunner) -> None:
@@ -10783,6 +10836,8 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 壊れた `meeting.json` で rebuild を止めない・確定前の会議と、読めない控えの会議（確定したかが分からない）は `recording` に戻す | `test_rebuild_drops_malformed_stop_pair`、`test_rebuild_drops_malformed_end_time`、`test_rebuild_tolerates_malformed_snapshot_fields`、`test_rebuild_tolerates_snapshot_that_is_not_an_object`、`test_rebuild_restores_unfinalized_meeting_as_recording` |
 | 利用者分離・階層・公平 lease・TLS・LAN bind 拒否 | `test_users_lan.py` |
 | 重ねない設定では、要約の実行中にライブ STT も lease しない。重ねてよいかは、ライブ STT が実際に読むモデルで決める（§9） | `test_live_stt_is_not_leased_while_a_summary_is_running`、`test_live_stt_overlap_follows_the_model_it_will_load` |
+| 要約の行が消えても、LLM の推論が終わるまで STT（ライブを含む）を lease しない（§9 `_run_handler`） | `test_live_stt_waits_for_a_summary_whose_row_vanished` |
+| Phase 3 の lease・差し戻しも、時計が戻っても `updated_at` を必ず進める（Phase 2 §8） | `test_phase3_job_transitions_advance_updated_at_when_the_clock_goes_back` |
 | 重ねない要約の前に待機中の STT のワーカーのモデルを手放す。ライブ STT と、行が消えた旧い試行の推論が走っている間は止めない（§9） | `test_idle_workers_are_released_only_when_no_stt_is_running` |
 | 再送の照合の間に圧縮が切り替えた Chunk を WAV に戻さない（§20.2 `_settle_registered_chunk`） | `test_resend_during_compression_keeps_the_compressed_chunk` |
 | 照合の後に欠けた Chunk は missing にして確定を断り、逆同期で再送させる（§20.2・§2.4） | `test_audio_lost_after_the_file_check_is_reported_for_resync` |
