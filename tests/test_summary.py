@@ -825,6 +825,56 @@ def test_deadline_standalone_relative_year_must_match_the_quote() -> None:
     assert _deadline_supported("来年度末5pm", "来年度末 5pm までに提出")
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 年度と月日が並んでいれば通る（「の」の有無は問わない。後ろの曜日・時刻も同じ）
+    ("来年度11月20日", "来年度11月20日までに提出", True),
+    ("来年度11月20日", "来年度の11月20日までに提出", True),
+    ("来年度の11月20日金曜午後5時", "来年度11月20日の金曜日の午後5時に提出", True),
+    # 別の句の年度と月日を寄せ集めて裏付けない
+    ("来年度11月20日", "来年度に確認し、11月20日に提出", False),
+    ("来年度11月20日", "今年度11月20日に確認し、来年度に提出", False),
+    ("来年度11月20日", "再来年度11月20日に提出", False),
+    # 「度」の有無は別の表現（来年度の 2 月は、来年の 2 月ではない）
+    ("来年度11月20日", "来年11月20日に提出", False),
+    ("来年11月20日", "来年度11月20日に提出", False),
+    # 年の無い期限は、年度の付いた quote では裏付けない
+    ("11月20日", "来年度11月20日に提出", False),
+    # 年度の後ろの月・月の時期・番号の付いた週も 1 つの表現
+    ("来年度11月", "来年度の11月に提出", True),
+    ("来年度11月", "来年度3月に提出", False),
+    ("来年度", "来年度11月に提出", False),
+    ("来年度11月末", "来年度の11月末に提出", True),
+    ("来年度11月末", "来年度に確認し、11月末に提出", False),
+    ("来年度11月第2週金曜", "来年度11月の第2週の金曜日に提出", True),
+    ("来年度11月第2週", "来年度に確認し、11月第2週に提出", False),
+    ("来年度第2週金曜", "来年度に確認し、第2週金曜に提出", False),
+    # スラッシュの月日も同じ（相対の年は「度」が無くても）
+    ("来年度11/20", "来年度の11/20に提出", True),
+    ("来年度11/20", "来年度に確認し、11/20に提出", False),
+    ("来年11/20", "来年に確認し、11/20に提出", False),
+    ("11/20", "来年度11/20に提出", False),
+    # 数字・元号の年度も同じ
+    ("2027年度11月20日", "2027年度の11月20日に提出", True),
+    ("2027年度11月20日", "2027年度に確認し、11月20日に提出", False),
+    ("2027年度11月20日", "2027年11月20日に提出", False),
+    ("令和9年度11月20日", "令和8年度11月20日に提出", False),
+    ("11月20日", "2027年度11月20日に提出", False),
+    ("11月末", "2027年度11月末に提出", False),
+    ("11月第2週", "2027年度11月第2週に提出", False),
+])
+def test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """年度（「来年度」「2027年度」）も後ろの月日・月と 1 つの表現。分けると、quote の別の句の年度と月日を寄せ集めて裏付ける（段 5）。"""
+    # Arrange
+    sid = "ffffffff-6666-4000-8000-000000000006"
+    text = f"鈴木さんが{quote}します"
+    evidence = {"quote": text, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(text)}}
+    item = {"task": "提出", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: text}))
+    # Assert
+    assert [reason for r in rejected for reason in r.reasons] == ([] if supported else ["DEADLINE_NOT_IN_TRANSCRIPT"])
+
+
 def test_deadline_era_must_match_the_quote() -> None:
     """元号の付いた日付は元号まで 1 つの表現。quote の令和 8 年は deadline の平成 8 年の同じ月日を裏付けない（段 5）。"""
     # Arrange
