@@ -30,7 +30,7 @@ Chrome で http://127.0.0.1:5173/ を開きます。保存用APIサーバーは�
 別のターミナルで以下を実行します。
 
 ```sh
-uv sync --extra test
+uv sync --extra dev
 .venv/bin/python -m minutes_local
 ```
 

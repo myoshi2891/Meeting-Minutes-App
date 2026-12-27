@@ -1,12 +1,35 @@
 [project]
-name = "minutes-local-phase1"
-version = "0.1.0"
-requires-python = ">=3.12"
-# phase1.py は model_validator と Field(strict=) を使うため pydantic v2 が必須（FastAPI は v1 も許すので明示する）
-dependencies = ["fastapi>=0.115,<1", "pydantic>=2.7,<3", "uvicorn>=0.30,<1"]
+name = "minutes-local"
+version = "0.2.0"
+description = "議事録アプリ ローカル常駐サーバー（Phase 2）"
+requires-python = ">=3.11"
+# FastAPI は pydantic v1 も許すが、model_validator と Field(strict=) を使うので v2 を明示する。版そのものは uv.lock で固定する
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "psutil>=5.9,<8",
+]
 
 [project.optional-dependencies]
-test = ["httpx>=0.27,<1", "pytest>=8,<10"]
+stt = ["faster-whisper>=1.0", "onnxruntime>=1.17"]
+cuda = ["faster-whisper>=1.0", "onnxruntime-gpu>=1.17"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "anyio>=4,<5"]
+
+[project.scripts]
+minutes-local = "minutes_local.__main__:main"
 
 [tool.pytest.ini_options]
-testpaths = ["server_tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Phase 1 のサーバー（phase1.py・__main__.py・server_tests/）と並べて置いている間の設定。切り替え（設計書 Phase 2 server §1.2 の 3）で
+# testpaths を ["tests"] にし、addopts を消す。除いているのは、新しい __main__.py と phase1.py の削除を前提にする 5 件（12 ケース）
+testpaths = ["server_tests", "tests"]
+addopts = [
+  "--deselect=tests/test_imports.py::test_begin_only_in_connection",
+  "--deselect=tests/test_phase1_server_compat.py::test_serve_refuses_non_loopback_bind_before_touching_anything",
+  "--deselect=tests/test_phase1_server_compat.py::test_serve_accepts_loopback_bind",
+  "--deselect=tests/test_phase1_server_compat.py::test_serve_refuses_network_data_dir_before_touching_anything",
+  "--deselect=tests/test_phase1_server_compat.py::test_cli_refuses_windows_python_without_mkdir_acl_before_touching_data_dir",
+]
