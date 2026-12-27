@@ -74,14 +74,14 @@ async def test_rerun_rejects_a_model_that_is_not_installed(client: httpx.AsyncCl
     assert (await _detail(client))["sttModelUsed"] == "base"
 
 
-def _record_events(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], list[str]]]:
-    """流したイベントと、流した時点でコミット済みのジョブの id（読み取りの接続にはコミットした内容だけが見える）を控える。"""
-    published: list[tuple[dict[str, Any], list[str]]] = []
+def _record_events(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], dict[str, str]]]:
+    """流したイベントと、流した時点でコミット済みのジョブの id と状態（読み取りの接続にはコミットした内容だけが見える）を控える。"""
+    published: list[tuple[dict[str, Any], dict[str, str]]] = []
 
     def record(meeting_id: str, event: dict[str, Any]) -> None:
         assert meeting_id == "m-1"
         with ctx.db.read() as conn:
-            published.append((event, [j.id for j in repo.list_jobs(conn, "m-1")]))
+            published.append((event, {j.id: j.status for j in repo.list_jobs(conn, "m-1")}))
     monkeypatch.setattr(ctx.events, "publish", record)
     return published
 
@@ -104,7 +104,7 @@ async def test_rerun_publishes_the_replaced_jobs_and_the_new_status_after_commit
     # Assert: 今のジョブの全件を 1 つのイベントで流し（購読のキューの上限に収まる）、その後に会議の状態を流す
     assert r.status_code == 202
     (jobs, committed), (status, _) = published
-    assert jobs["type"] == "jobs" and [j["id"] for j in jobs["jobs"]] == committed
+    assert jobs["type"] == "jobs" and [j["id"] for j in jobs["jobs"]] == list(committed)
     assert [(j["job_type"], j["status"]) for j in jobs["jobs"]] == [("vad_chunk", "pending")] * 2
     assert before.isdisjoint(committed)
     assert status == {"type": "meeting_status", "status": "transcribing"}
@@ -124,7 +124,9 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     # Assert
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
+    assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"]
+    # 再生成は同じ行を待機に戻すので、id は前からある。コミットの前に流したことは、状態でしか分からない
+    assert committed[r.json()["jobId"]] == "pending"
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
 
 
@@ -189,7 +191,7 @@ async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client
     # Assert: 今のジョブの全件。作った transcribe を含み、消した merge を含まない
     assert r.status_code == 202
     [(event, committed)] = published
-    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == committed
+    assert event["type"] == "jobs" and [j["id"] for j in event["jobs"]] == list(committed)
     assert merge not in committed
     created = next(j for j in event["jobs"] if j["id"] == r.json()["jobId"])
     assert (created["job_type"], created["status"]) == ("transcribe_chunk", "pending")

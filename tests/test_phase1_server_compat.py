@@ -848,8 +848,8 @@ async def test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge(clien
         try:
             # Act
             r = await asyncio.wait_for(send(), timeout=3)
-            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている
-                repo.set_meeting_status(conn, "m-1", "recording")
+            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている。会議は書き換えず、変わっていないことを見る
+                assert repo.get_meeting(conn, "m-1").status == "recording"
         finally:
             resume.set()
     # Assert

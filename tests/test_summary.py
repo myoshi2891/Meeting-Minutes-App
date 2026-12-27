@@ -38,6 +38,34 @@ def test_parse_draft_stage1_and_2() -> None:
     assert d.topics[0].title == "t"
 
 
+# JSON の読み取りの上限（整数の桁数・入れ子の深さ）を超える出力。最後の 1 つは、版によっては読み取りを通り、スキーマの検査で落ちる
+OVER_DECODER_LIMITS = {
+    "digits": '{"summary": "s", "extra": ' + "1" * 5_000 + "}",
+    "nesting": '{"summary": "s", "extra": ' + "[" * 200_000 + "]" * 200_000 + "}",
+    "nested-summary": '{"summary": ' + "[" * 100_000 + "]" * 100_000 + "}",
+}
+
+
+@pytest.mark.parametrize("content", OVER_DECODER_LIMITS.values(), ids=OVER_DECODER_LIMITS.keys())
+async def test_output_beyond_the_decoder_limits_is_regenerated(content: str) -> None:
+    """読み取りの上限を超える出力も、壊れた JSON と同じく 1 回だけ作り直す。ほかの例外のまま上げると、作り直さずにジョブの想定外の失敗になる。"""
+    # Arrange
+    fake = FakeSummaryProvider([content, valid_summary_response])
+    # Act
+    r = await synthesize(fake, "fake", "ja", "[00:00] [mic] [seg:aaaaaaaa] こんにちは", model_ctx_tokens=8192, fill_ratio=0.6)
+    # Assert
+    assert r.schema_retries == 1 and [q.temperature for q in fake.requests] == [0.2, 0.0]
+    with pytest.raises(SchemaValidationError):
+        parse_draft(content)
+
+
+def test_schema_mismatch_does_not_carry_the_output() -> None:
+    """失敗の文言はジョブの last_error に残る。生成した中身（会議の内容）は載せず、場所と理由だけにする。"""
+    with pytest.raises(SchemaValidationError) as e:
+        parse_draft(json.dumps({"summary": ["会議の中身"]}, ensure_ascii=False))
+    assert "summary" in e.value.message and "会議の中身" not in e.value.message
+
+
 # SEGS の本文をそのまま引用する根拠（段階2 を通る形）
 QA = SEGS[A]                                            # 田中さんが来週までに仕様書を更新します
 QB = SEGS[B]                                            # 予算は据え置きで決定しました
