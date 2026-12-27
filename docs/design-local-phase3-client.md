@@ -4,7 +4,7 @@
 **上位文書:** Phase 3 詳細設計書 ── サーバー側（`docs/design-local-phase3-server.md`）§2 の設計判断と §20 の API。
 **配置:** `docs/design-local-phase3-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** Phase 1・2 と同じ（ブラウザ標準 API と TypeScript のみ、UI フレームワーク非依存の状態モデル）。
-**検証状態:** 本書の全 `typescript` コードブロック（13 ファイル。うち 2 は Phase 1・2 ファイルの全文差し替え）は Phase 1 → Phase 2 → Phase 3 の順に同じツリーへ抽出され、`tsc --noEmit`（strict）を通過し、Vitest 36 ファイル 750 件（Phase 1・2 の 32 ファイル 715 件を含む）が全件通過することを確認している（2026-12-26、§9）。再現は `scripts/verify-design-docs.sh client`。全文差し替えの 2 ファイル（`src/api/events.ts`・`src/api/local-saver.ts`）は「Phase 2 / Phase 1 の現行ファイルに Phase 3 の差分を当てたもの」で、元のファイルを直したら本書のブロックにも同じ変更を当てる。Phase 2 と同じく、**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**。組み込みは Phase 2 ブラウザ側 §15 と同じ進め方（配線表 → テスト → 実装）で行い、画面の描画方式は同 §15.2 の決定に従う。
+**検証状態:** 本書の全 `typescript` コードブロック（13 ファイル。うち 2 は Phase 1・2 ファイルの全文差し替え）は Phase 1 → Phase 2 → Phase 3 の順に同じツリーへ抽出され、`tsc --noEmit`（strict）を通過し、Vitest 36 ファイル 757 件（Phase 1・2 の 32 ファイル 722 件を含む）が全件通過することを確認している（2026-12-28、§9）。再現は `scripts/verify-design-docs.sh client`。全文差し替えの 2 ファイル（`src/api/events.ts`・`src/api/local-saver.ts`）は「Phase 2 / Phase 1 の現行ファイルに Phase 3 の差分を当てたもの」で、元のファイルを直したら本書のブロックにも同じ変更を当てる。Phase 2 と同じく、**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**。組み込みは Phase 2 ブラウザ側 §15 と同じ進め方（配線表 → テスト → 実装）で行い、画面の描画方式は同 §15.2 の決定に従う。
 
 ---
 
@@ -333,7 +333,7 @@ export class Phase3Client {
 
 ## 3.1 SSE クライアント `src/api/events.ts`（変更）
 
-`live_segment` を受け取り `onLiveSegment` に渡す。既存の 5 種は Phase 2 と同じ経路（接続のたびの補完、補完中の live の保留、接続期限と無通信の監視を含む。Phase 2 §8）。認証と transport も Phase 2 §8 と同一で、`fetch` + `ReadableStream` に Bearer を載せる。Phase 3 のマルチユーザー（サーバー側 §19）は利用者ごとに別トークンを持つため、Cookie 1 本では表現できず、ヘッダを付けられる transport が前提になる。
+`live_segment` を受け取り `onLiveSegment` に渡す。既存の 5 種は Phase 2 と同じ経路（接続のたびの補完、補完中の live の保留（一覧より古いジョブのイベントは捨てる）、接続期限と無通信の監視を含む。Phase 2 §8）。認証と transport も Phase 2 §8 と同一で、`fetch` + `ReadableStream` に Bearer を載せる。Phase 3 のマルチユーザー（サーバー側 §19）は利用者ごとに別トークンを持つため、Cookie 1 本では表現できず、ヘッダを付けられる transport が前提になる。
 
 ```typescript
 // src/api/events.ts
@@ -372,6 +372,16 @@ const EVENT_TYPES = ["job", "jobs", "meeting_status", "transcript_version", "sum
 function isLiveSegmentPayload(data: string): boolean {
   try {
     return isLiveSegmentEvent(JSON.parse(data));
+  } catch {
+    return false;
+  }
+}
+
+/** ジョブのイベント（job・jobs）か。壊れた JSON は false（保留に残り、handle() が onError に渡す） */
+function isJobPayload(data: string): boolean {
+  try {
+    const value: unknown = JSON.parse(data);
+    return typeof value === "object" && value !== null && "type" in value && (value.type === "job" || value.type === "jobs");
   } catch {
     return false;
   }
@@ -474,8 +484,12 @@ export class MeetingEventsClient {
       if (meeting.latestSummaryVersion !== null) {
         this.deps.onEvent({ type: "summary_version", version: meeting.latestSummaryVersion });
       }
+      // ここまでに保留した job・jobs は、これから要求する一覧より古い（サーバーはコミットの後に流し、一覧は要求の後に読む）。一覧の後に流すと、
+      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を読めたら捨てる（読めなければ残し、従来どおり流す）
+      const older = this.held?.length ?? 0;
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
+      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
       // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
       this.deps.onEvent({ type: "jobs", jobs: list.jobs });
     } catch (error) {
