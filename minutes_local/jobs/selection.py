@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from itertools import product
 
 from ..config import Settings
 from ..hw import tiers
@@ -35,14 +36,17 @@ def may_overlap(ctx: AppContext, stt_models: Iterable[str | None]) -> bool:
     allow_concurrent_stt_and_llm は選定中のモデルで決めた値なので、それだけを見ると、再実行で指定した大きいモデル・前のモデルのままの会議の
     ジョブが、予算を超えて LLM と重なる。None（選定中のモデルで走るジョブ）は、その値で判定済み。
     前のジョブで読んだモデル（resident_models）も同じく数える。ワーカーはジョブが終わってもモデルを抱えたままなので、STT が走っていなくても場所を取る。
-    どのワーカーがどれを抱えているかは分からないので、どのモデルも本数分あるとみなす（少なく見積もらない）
+    どのワーカーがどれを抱えているかは分からないので、どのモデルも本数分あるとみなす（少なく見積もらない）。
+    LLM も、選定中のものだけでなく、実行中の要約が使っているもの（llm_in_flight）のどれとも載ることを求める。
     """
     m = ctx.models
     if not m.allow_concurrent_stt_and_llm:
         return False
     selected = m.stt.name if m.stt is not None else None
-    return all(_allow_concurrent(ctx.hardware, m.tier, tiers.stt_candidate(m.tier, name, ctx.hardware.gpu.backend), m.llm, m.max_concurrent_stt)
-               for name in {*stt_models, *ctx.stt.resident_models()} if name is not None and name != selected)
+    others = {name for name in {*stt_models, *ctx.stt.resident_models()} if name is not None and name != selected}
+    stts = [m.stt, *(tiers.stt_candidate(m.tier, name, ctx.hardware.gpu.backend) for name in others)]
+    return all(_allow_concurrent(ctx.hardware, m.tier, stt, llm, m.max_concurrent_stt)
+               for stt, llm in product(stts, {m.llm, *ctx.llm_in_flight}) if (stt, llm) != (m.stt, m.llm))     # 選定どうしは上で判定済み
 
 
 def select_models(settings: Settings, hw: Hardware, available_llm: list[str], ollama_reachable: bool) -> ModelSelection:

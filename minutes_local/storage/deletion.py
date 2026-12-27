@@ -55,6 +55,8 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
     if directory.is_symlink():
         # rmtree はリンクを消さない。退けた後に分かっても、会議の行はもう無い
         raise OSError(f"recordings directory is a symbolic link: {directory}")
+    # 前の削除が退けたまま戻せなかった録音が残っていれば、先に合わせる（残したままだと、下の rename が中身のある場所に当たって必ず失敗する）
+    put_back(recordings_dir, directory, generation)
     target = recordings_dir / DELETED_DIR / generation
     target.parent.mkdir(exist_ok=True)
     directory.rename(target)
@@ -69,13 +71,35 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
 
 def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
     """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。"""
-    entry = _entry(recordings_dir, generation)
-    if entry is None:
-        return
     try:
-        entry.rename(directory)
+        entry = _entry(recordings_dir, generation)
+        if entry is None:
+            return
+        # 親が無いことがある：Phase 3 への移行は録音の場所を利用者ごと（recordings/local/…）に変えるので、移行の前に落ちた削除を戻す時点では、まだ無い
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        _move_back(entry, directory)
     except OSError:
-        log.exception("could not put back the recordings %s", entry)
+        log.exception("could not put back the recordings of generation %r", generation)
+
+
+def _move_back(source: Path, target: Path) -> None:
+    """source を target へ移す。target が既にあれば、target に無いものだけを移す。
+
+    退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送（meeting.json）が、同じ場所を作り直していることがある。
+    そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
+    """
+    if not target.is_dir():
+        source.rename(target)
+        return
+    for child in sorted(source.iterdir()):
+        kept = target / child.name
+        if child.is_dir():
+            _move_back(child, kept)
+        elif kept.exists():
+            child.unlink()
+        else:
+            child.rename(kept)
+    source.rmdir()
 
 
 def discard(recordings_dir: Path, generation: str) -> None:
@@ -101,9 +125,13 @@ def settle_deletions(conn: sqlite3.Connection, recordings_dir: Path, directory_o
     """途中で落ちた・消し終えていない削除の後始末。会議の行が残っていれば録音を directory_of の場所へ戻し、無ければ消す。
 
     データディレクトリのロックを取った後、要求を受け付ける前に、トランザクションの外で呼ぶ（動いているサーバーの削除と重ねない）。
-    片付けられないものは記録して残す
+    片付けられないもの・一覧を読めないとき（権限など）は、記録して残す（起動は止めない）
     """
-    gone = put_back_kept(conn, recordings_dir, directory_of)
+    try:
+        gone = put_back_kept(conn, recordings_dir, directory_of)
+    except OSError:
+        log.exception("could not list the set-aside recordings; keeping them until the next start")
+        return
     if not gone:
         return
     try:

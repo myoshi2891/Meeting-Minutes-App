@@ -22,6 +22,7 @@ class SqliteVersionError(RuntimeError):
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA checkpoint_fullfsync = ON")   # macOS のチェックポイントを F_FULLFSYNC で行う（storage/files.py sync_fd と同じ理由。ほかの OS では何も変わらない）
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
 

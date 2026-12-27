@@ -16,6 +16,7 @@ from ..db.models import Job
 from ..hw.tiers import STT_DOWNGRADE_ORDER, downgrade_stt, is_smaller_stt
 from . import pipeline
 from .context import AppContext
+from .events import jobs_event
 from .retry import JobError, backoff_ms, decide, normalize_exception
 from .selection import may_overlap
 
@@ -167,10 +168,8 @@ class JobRunner:
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id)
-                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する（_job_events）
-                events = self._job_events(conn, job.id, removed=removed)
-                if followup is not None:
-                    events += self._job_events(conn, followup)
+                # 流す行は、後続のジョブを作った後（会議の状態が決まった後）にこのトランザクションの中で読んで確定する
+                events = self._settled_events(conn, job, removed, followup)
         except Exception:
             # STT・merge・要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が processing・summarizing のまま止まる）。
@@ -219,10 +218,8 @@ class JobRunner:
                     # Ollama 未起動等で待機に戻る：transcript は閲覧可能な transcribed に戻す（基本設計 §26.4）
                     pipeline.on_summary_deferred(conn, job.meeting_id)
                 repo.record_metric(conn, f"job_error_{err.error_class.lower()}", 1, meeting_id=job.meeting_id)
-            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する（_job_events）
-            events = self._job_events(conn, job.id, removed=removed)
-            if followup is not None:
-                events += self._job_events(conn, followup)
+            # 完了時と同じく、流す行は後続処理の後にこのトランザクションの中で読んで確定する
+            events = self._settled_events(conn, job, removed, followup)
         # 完了時と同じく、どちらもコミットの後に流す
         self._publish(events)
 
@@ -276,10 +273,12 @@ class JobRunner:
         repo.update_meeting(conn, meeting_id, stt_model_used=nxt)
         # 落とした後のモデルより小さいモデルで待っているジョブ（設定を変えた後に作ったもの）は、大きい方へ変えない
         larger = STT_DOWNGRADE_ORDER[:STT_DOWNGRADE_ORDER.index(nxt)]
+        # updated_at も進める。画面は updated_at の古い行だけを捨てるので、同じ値だと、更新の前に読んだ応答の後着が新しいモデルを前に戻す
         conn.execute(
-            f"""UPDATE processing_jobs SET model_name = ? WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')
+            f"""UPDATE processing_jobs SET model_name = ?, updated_at = MAX(updated_at + 1, ?)
+                WHERE meeting_id = ? AND job_type = 'transcribe_chunk' AND status IN ('pending','retrying')
                 AND (model_name IS NULL OR model_name IN ({','.join('?' for _ in larger)}))""",
-            (nxt, meeting_id, *larger),
+            (nxt, now_ms(), meeting_id, *larger),
         )
         repo.record_metric(conn, "stt_downgrade", 1, model_name=nxt, meeting_id=meeting_id)
 
@@ -326,6 +325,20 @@ class JobRunner:
         meeting = repo.get_meeting(conn, job.meeting_id)
         if meeting is not None:
             events.append((job.meeting_id, {"type": "meeting_status", "status": meeting.status}))
+        return events
+
+    def _settled_events(self, conn, job: Job, removed: Job | None, followup: str | None) -> list[JobEvent]:  # type: ignore[no-untyped-def]
+        """完了・失敗を記録したジョブと、後続処理で作ったジョブ（followup）のイベント。removed は後続処理が消した行の控え。
+
+        行を消したのに同じ種別の行を作り直さなかったとき（ほかの Chunk を待つ merge）は、今の全件も流す。画面が前の行を入れ替えるのは、同じ種別の
+        新しい行が届いたときだけなので、消えた行の控えだけを流すと、もう無い merge が残る
+        """
+        events = self._job_events(conn, job.id, removed=removed)
+        created = repo.get_job(conn, followup) if followup is not None else None
+        if created is not None:
+            events += self._job_events(conn, created.id)
+        if removed is not None and (created is None or created.job_type != removed.job_type):
+            events.append((job.meeting_id, jobs_event(conn, job.meeting_id)))
         return events
 
     def _publish(self, events: list[JobEvent]) -> None:

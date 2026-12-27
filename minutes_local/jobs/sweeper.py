@@ -14,7 +14,7 @@ from ..db import repo
 from ..db.connection import Database, now_ms
 from ..db.models import AudioChunk, Job, Meeting
 from . import pipeline
-from .events import EventBroker
+from .events import EventBroker, jobs_event
 from .handlers import _read_off_loop
 from .retry import JobTimeoutError
 
@@ -115,12 +115,19 @@ async def sweep_once(db: Database, events: EventBroker, on_failed: FailureHandle
         # 回数を使い切ったものは pending に戻さず failed にする（落ち続けるジョブを永久に実行しない。§8 fail_exhausted_expired）
         exhausted, downgraded = _fail_exhausted(conn, now)
         followups: list[Job] = []   # on_job_failed が作ったジョブ（merge など）。行はトランザクションの中で読む
+        shrunk: set[str] = set()    # on_job_failed が failed の行を消し、同じ種別の行を作り直さなかった会議（ほかの Chunk を待つ merge）
         for job in exhausted:
             followup_id = (on_failed or pipeline.on_job_failed)(conn, job)
             followup = repo.get_job(conn, followup_id) if followup_id is not None else None
             if followup is not None:
                 followups.append(followup)
-        requeued = stale + downgraded + repo.sweep_expired(conn, now)
+            if repo.get_job(conn, job.id) is None and (followup is None or followup.job_type != job.job_type):
+                shrunk.add(job.meeting_id)
+        expired = repo.sweep_expired(conn, now)
+        for job in expired:
+            if job.job_type == "synthesize_minutes":
+                _defer_summary(conn, job.meeting_id)
+        requeued = stale + downgraded + expired
         if requeued or exhausted:
             repo.record_metric(conn, "lease_expired", len(requeued) + len(exhausted))
         if exhausted:
@@ -130,9 +137,22 @@ async def sweep_once(db: Database, events: EventBroker, on_failed: FailureHandle
         # on_job_failed が作ったジョブ（流さないと lease されるまで pending の行がイベントに出ない）
         jobs = exhausted + requeued + followups
         meetings = {j.meeting_id: repo.get_meeting(conn, j.meeting_id) for j in jobs}
+        lists = {meeting_id: jobs_event(conn, meeting_id) for meeting_id in shrunk}
     # 配信はコミットの後。トランザクションの中で流すと、受け取ったブラウザの GET /jobs が回収前の状態を読む
     _publish(events, jobs, meetings)
+    for meeting_id, event in lists.items():
+        events.publish(meeting_id, event)      # 消えた行の失敗（上の job）の後に流し、画面のジョブを今の全件に置き換えさせる
     return len(requeued) + len(exhausted)
+
+
+def _defer_summary(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """待機に戻した要約の会議を、Runner の後回しと同じく transcribed に戻す。summarizing のままだと、走っていない要約を実行中と見せる。
+
+    summarizing でなければ触らない：lease しただけで始まっていない試行（再生成なら completed などのまま）と、途中で merge が進めた会議
+    """
+    meeting = repo.get_meeting(conn, meeting_id)
+    if meeting is not None and meeting.status == "summarizing":
+        pipeline.on_summary_deferred(conn, meeting_id)
 
 
 def _publish(events: EventBroker, jobs: list[Job], meetings: dict[str, Meeting | None]) -> None:

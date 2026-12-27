@@ -22,6 +22,7 @@ from .jobs.selection import select_models
 from .llm.provider import SummaryProvider
 from .stt.executor import InlineExecutor, PoolExecutor, STTExecutor
 from .stt.provider import STTProvider
+from .storage.files import sync_directories
 from .storage.models_dir import silero_model_path
 from .vad.provider import VADProvider
 
@@ -53,7 +54,7 @@ def bind_listen_socket(host: str, port: int) -> socket.socket:
     """待ち受けポートを確保する。`serve` はこれが成功してからトークンを作り直す。
 
     先にトークンを書くと、ポートが使用中で起動に失敗したとき、動いている既存のサーバーが受け付けるトークンと
-    ファイル（`minutes-local token` の表示）が食い違う。確保できなければ OSError（EADDRINUSE など）を送出する。
+    ファイル（`python -m minutes_local token` の表示）が食い違う。確保できなければ OSError（EADDRINUSE など）を送出する。
     """
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     return socket.create_server((host, port), family=family)
@@ -136,6 +137,24 @@ def restrict_to_current_user(path: Path) -> None:
         subprocess.run([icacls, entry.path, "/reset", *recurse, "/Q"], check=True, capture_output=True, text=True)
 
 
+def create_data_dir(data_dir: Path) -> None:
+    """データディレクトリを（無ければ親ごと）作り、それを載せている親を同期する。
+
+    作成の瞬間から 0700（restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
+    確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
+    だけに開く ACL にする（Python 3.11.10・3.12.4・3.13.0b1 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
+    __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
+    restrict_to_current_user。
+    録音の書き込み（write_atomic）が同期するのはデータディレクトリまでなので、親を同期しないと、保存の成功を返した録音ごと電源断で消えうる。
+    既にあっても毎回同期する（前の起動が、作った後の同期に失敗していることがある）。書き込めない祖先には何も作れないので飛ばす
+    （読めない祖先を開こうとすると、起動できなくなる）
+    """
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for parent in data_dir.resolve().parents:
+        if os.access(parent, os.R_OK | os.W_OK):
+            sync_directories(parent, parent)
+
+
 def acquire_data_dir_lock(data_dir: Path) -> int | None:
     """データディレクトリを使う serve を 1 つに限る。取れたらロックを持つ fd、他の serve が持っていれば None。
 
@@ -143,12 +162,7 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
     動いている 1 つ目のサーバーのトークンと `token` の表示が食い違う（DB のジョブも 2 つのプロセスが取り合う）。
     fd はサーバーが動いている間閉じずに持つ。プロセスが終われば OS がロックを外す（ファイルは消さない）。
     """
-    # 作成の瞬間から 0700（build_context の restrict_to_current_user で締めるまでの間も、umask どおりの権限で開けない。
-    # 確認項目書 AU-02）。Windows では mode=0o700 が、作成したディレクトリを作成の瞬間から現在のユーザーと管理者（SYSTEM・Administrators）
-    # だけに開く ACL にする（Python 3.11.10・3.12.4・3.13.0b1 から。CVE-2024-4030。それより前の版は mode を無視して親の ACL を継承するので、
-    # __main__.main が require_windows_mkdir_acl で起動を断る）。既存のディレクトリと、付与先をユーザー SID だけに絞るのは
-    # restrict_to_current_user
-    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    create_data_dir(data_dir)
     fd = os.open(data_dir / "serve.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform.startswith("win"):
@@ -166,7 +180,7 @@ def acquire_data_dir_lock(data_dir: Path) -> int | None:
 async def build_context(settings: Settings, *, stt_provider: STTProvider | None = None,
                         vad_provider: VADProvider | None = None, llm_provider: SummaryProvider | None = None,
                         hardware: Hardware | None = None) -> AppContext:
-    settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)   # 作成の瞬間から 0700（acquire_data_dir_lock と同じ）
+    create_data_dir(settings.data_dir)
     restrict_to_current_user(settings.data_dir)   # 録音・トークン・DB を置く。他の OS ユーザーに読ませない
     db = Database(settings.db_path)
     migrate(db)

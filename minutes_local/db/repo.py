@@ -188,13 +188,31 @@ def list_jobs(conn: sqlite3.Connection, meeting_id: str) -> list[Job]:
     return [_row(Job, r) for r in rows]
 
 
+def merge_blocked_sql(job: str) -> str:
+    """ジョブ（表名か別名 job の行）の会議に、まだ終わっていない Chunk があるかの条件：STT 待ち・実行中か、STT が failed で除外もされていない。
+
+    pipeline.ensure_merge_job が merge を作る前に見る条件のうち、作った後に変わりうるもの。待機中の merge は、手動 STT（transcribe_silent_chunk）が
+    後から Chunk を queued に戻しても残る
+    """
+    return f"""EXISTS (SELECT 1 FROM audio_chunks c WHERE c.meeting_id = {job}.meeting_id
+        AND (c.stt_status IN ('pending','queued','processing')
+             OR (c.stt_status = 'failed' AND EXISTS (SELECT 1 FROM processing_jobs t
+                 WHERE t.chunk_id = c.id AND t.job_type = 'transcribe_chunk' AND t.status = 'failed'))))"""
+
+
+def merge_is_blocked(conn: sqlite3.Connection, job_id: str) -> bool:
+    """merge のジョブの会議に、まだ終わっていない Chunk があるか（merge_blocked_sql）。lease の後に受け付けた手動 STT を、書き込みの前に見る。"""
+    return conn.execute(f"SELECT 1 FROM processing_jobs j WHERE j.id = ? AND {merge_blocked_sql('j')}", (job_id,)).fetchone() is not None
+
+
 def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], now: int,
               lease_ms: int = 300_000) -> Job | None:
     """基本設計 §9.2。RETURNING で 1 件取得。0 件なら None。
 
     要約は、会議が transcribing の間は取らない。その間に要約ジョブがあるのは、STT の再実行（pipeline.request_rerun_stt）の途中で再生成を
     受け付けたとき。始めると、やり直しが残っているのに会議を completed にし、終わった行が一意制約で残って、再実行の merge の後の要約も作られない。
-    待たせておけば、merge が会議を transcribed にした後、新しい版の要約として 1 回だけ走る
+    待たせておけば、merge が会議を transcribed にした後、新しい版の要約として 1 回だけ走る。
+    merge は、終わっていない Chunk がある間は取らない（merge_blocked_sql）。取ると、その Chunk を欠いた版を公開する
     """
     if not allowed_types:
         return None
@@ -208,6 +226,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
               WHERE status IN ('pending','retrying') AND next_run_at <= ? AND job_type IN ({placeholders})
                 AND NOT (job_type = 'synthesize_minutes'
                          AND EXISTS (SELECT 1 FROM meetings m WHERE m.id = processing_jobs.meeting_id AND m.status = 'transcribing'))
+                AND NOT (job_type = 'merge_transcript' AND {merge_blocked_sql('processing_jobs')})
               ORDER BY priority ASC, created_at ASC LIMIT 1
             )
             RETURNING *""",
@@ -330,16 +349,18 @@ def retry_job(conn: sqlite3.Connection, job_id: str) -> bool:
     return cur.rowcount == 1
 
 
-def delete_finished_job(conn: sqlite3.Connection, meeting_id: str, job_type: JobType) -> None:
-    """会議単位のジョブ（merge / summary）のうち終端のものを消す。次の insert_job が作り直せるようにする。
+def delete_finished_job(conn: sqlite3.Connection, meeting_id: str, job_type: JobType) -> bool:
+    """会議単位のジョブ（merge / summary）のうち終端のものを消す。次の insert_job が作り直せるようにする。消したら True。
 
     会議単位のジョブは一意制約で 1 行しか持てない。完了済みの行が残っていると、後から Chunk が増減しても
     ensure_merge_job の insert_job が「既存」で何もせず、transcript が作り直されない。
+    消した後に作り直さなかったら、呼び出し側が今のジョブの全件を流す（events.jobs_event。消えた行は job イベントでは伝わらない）
     """
-    conn.execute(
+    cur = conn.execute(
         "DELETE FROM processing_jobs WHERE meeting_id = ? AND job_type = ? AND status IN ('completed','failed','cancelled')",
         (meeting_id, job_type),
     )
+    return cur.rowcount > 0
 
 
 def record_input_transcript_version(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int, version: int) -> bool:
@@ -514,7 +535,9 @@ def sync_drift_percentiles(conn: sqlite3.Connection, meeting_id: str) -> dict[st
         t_mic, d_mic = min(mic, key=lambda m: abs(m[0] - t_sys))
         if abs(t_mic - t_sys) > SYNC_PAIR_MAX_GAP_MS:
             continue
-        deltas.append(abs(d_mic - d_sys))
+        delta = abs(d_mic - d_sys)
+        if math.isfinite(delta):      # 有限の値どうしでも、差は無限大になりうる。JSON にできず、会議の詳細が 500 になる
+            deltas.append(delta)
     if not deltas:
         return None
     deltas.sort()

@@ -59,6 +59,9 @@ LLM_CANDIDATES: dict[Tier, tuple[LlmCandidate, ...]] = {
 # モデル名の大きさの表記（「7b」「1.5b」）。前後に英数字や「.」が続けば別の表記の一部なので当てない
 # （「13b」の「3b」、「3.8b」の「8b」、MoE の「8x7b」の「7b」・「30b-a3b」の「3b」）。桁数を限るのは、長い数字の列で照合の時間が延びないようにするため
 _LLM_SIZE = re.compile(r"(?<![a-z0-9.])(\d{1,4}(?:\.\d{1,4})?)b(?![a-z0-9])")
+# モデル名の量子化の表記：「q8_0」「iq4_xs」「int8」と、量子化していない「fp16」「bf16」「f32」。表の目安は q4 の値なので、ビット数に合わせて増やす
+_LLM_QUANT = re.compile(r"(?<![a-z0-9])(?:(?:i?q|int)(\d)|(?:bf|fp|f)(16|32))(?![0-9])")
+_TABLE_QUANT_BITS = 4
 
 # 同一区分内でのダウングレード順（§13）。
 STT_DOWNGRADE_ORDER: tuple[str, ...] = ("large-v3", "medium", "small", "base", "tiny")
@@ -143,6 +146,12 @@ def llm_size_b(name: str) -> float | None:
     return float(m.group(1)) if m is not None else None
 
 
+def _llm_quant_factor(name: str) -> float:
+    """q4 の目安に掛ける倍率。表記が無ければ 1（Ollama の既定のタグは q4）。q4 より小さい量子化でも減らさない（少なく見積もらない）。"""
+    bits = [int(q or f) for q, f in _LLM_QUANT.findall(name.lower())]
+    return max([1.0, *(b / _TABLE_QUANT_BITS for b in bits)])
+
+
 def select_llm(tier: Tier, available: list[str], budget_bytes: int | None, forced: str | None) -> str | None:
     """区分の候補の順に、予算内で配置済みの最初のモデル。候補に無い大きさしか無ければ、予算内の先頭。予算内に無ければ None（select_stt と同じ）。
     forced は予算を無視して採用する。"""
@@ -164,18 +173,19 @@ def _llm_exceeds(name: str, budget_bytes: int) -> bool:
     estimated = estimate_llm_bytes(name)
     if estimated is not None:
         return estimated > budget_bytes
-    return max(c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands) >= budget_bytes
+    return max(c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands) * _llm_quant_factor(name) >= budget_bytes
 
 
 def estimate_llm_bytes(name: str | None) -> int | None:
-    """選んだ LLM の目安メモリ（基本設計 §7.2 の表。q4 の値）。見積もれなければ None。
+    """選んだ LLM の目安メモリ（基本設計 §7.2 の表。q4 の値に、名前の量子化の表記に合わせた倍率を掛ける）。見積もれなければ None。
 
     表に無い大きさは、それ以上で最小の表の値にする（9B は 13B 級の値）。表の最大を超えるもの・名前から大きさを読めないものは見積もらない。
     """
     size = llm_size_b(name) if name is not None else None
-    if size is None:
+    if name is None or size is None:
         return None
-    return min((c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands if c.size_b >= size), default=None)
+    table = min((c.estimated_memory_bytes for cands in LLM_CANDIDATES.values() for c in cands if c.size_b >= size), default=None)
+    return None if table is None else int(table * _llm_quant_factor(name))
 
 
 def downgrade_stt(current: str) -> str | None:

@@ -9,19 +9,22 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..db import repo
 from ..jobs import pipeline
+from ..jobs.events import jobs_event
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage import deletion
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
-from .routes_jobs import job_events, jobs_event
+from .routes_jobs import job_events
 
 router = APIRouter(prefix="/v1")
 
 # If-Match に載せるノートの revision（0 以上の 10 進数）。str.isdigit() は「²」も通し、int() は 4300 桁を超えると例外になる
 REVISION = re.compile(r"[0-9]{1,18}")
+# SQLite の INTEGER に収まる番号。収まらない int を渡すと OverflowError で 500 になる
+SqliteInt = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
 
 
 class RerunRequest(BaseModel):
@@ -30,7 +33,7 @@ class RerunRequest(BaseModel):
 
 class NotesPutRequest(BaseModel):
     blocknoteJson: Any
-    lastAppliedSummaryVersion: int | None = None
+    lastAppliedSummaryVersion: SqliteInt | None = None
 
 
 class SettingsPutRequest(BaseModel):
@@ -142,7 +145,7 @@ async def segments(meeting_id: str, request: Request, includeRejected: bool = Fa
 
 
 @router.get("/meetings/{meeting_id}/summary")
-async def summary(meeting_id: str, request: Request, version: int | None = None) -> Any:
+async def summary(meeting_id: str, request: Request, version: SqliteInt | None = None) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
         s = repo.latest_summary(conn, meeting_id, version)
@@ -197,6 +200,9 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
 async def get_notes(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            # 控えた revision（repo.delete_meeting）は返さない。消した会議の画面が自分の revision とみなし、作り直した会議の最初のノートとして保存できてしまう
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         n = repo.get_notes(conn, meeting_id)
         revision = repo.notes_revision(conn, meeting_id)
     if n is None:
@@ -228,7 +234,7 @@ async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
 
 
 @router.post("/meetings/{meeting_id}/chunks/{source}/{sequence_no}/transcribe", status_code=202)
-async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int, request: Request) -> Any:
+async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: SqliteInt, request: Request) -> Any:
     """has_voice=0 の Chunk を手動で STT（基本設計 §13.2）。"""
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:

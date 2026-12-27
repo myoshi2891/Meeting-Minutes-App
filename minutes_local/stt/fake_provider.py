@@ -58,6 +58,8 @@ def probe_in_worker(req: STTRequest) -> STTResult:
     import time
     if req.model_name == "hang":
         time.sleep(60)          # 固まった推論
+    if req.model_name == "slow":
+        time.sleep(3)           # 無事に終わるが、並行した要求の失敗より後まで走る
     if req.model_name == "die":
         os._exit(1)             # OS に殺された・ネイティブ層で落ちた
     return STTResult(segments=(), language=None, model_name=req.model_name)
