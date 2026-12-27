@@ -1265,8 +1265,10 @@ def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attemp
 
     lease は外さない。続く Runner の finish_job（lease_owner と attempts の条件）がそのまま当たり、所要時間とモデル名を記録して
     lease を外す。finish_job の前にワーカーが落ちても、Sweeper（leased / processing だけを見る）はこの行を拾わないので、
-    コミット済みの結果を作り直さず、failed にもしない。使うのは STT（handle_transcribe。failed のジョブは merge を止める）と
-    要約（handle_summary）。要約では、その後に transcript の版が進んでも
+    コミット済みの結果を作り直さず、failed にもしない。使うのは STT（handle_transcribe。failed のジョブは merge を止める）・
+    merge（handle_merge。戻すと版だけが進み、要約まで終えた会議が transcribed に戻る）・要約（handle_summary）。
+    結果をコミットした merge は completed なので、その後に終わった撮り直し・手動 STT は、Runner の記録を待たずに
+    この行を消して merge を作り直せる（delete_finished_job）。要約では、その後に transcript の版が進んでも
     list_expired_stale_summaries が戻さない（戻すと、§12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る）
     """
     cur = conn.execute(
@@ -2802,13 +2804,13 @@ def restart_unreadable_jobs(conn: sqlite3.Connection, chunk_id: str) -> list[str
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
     """failed で確定した merge の後に、入れ替え待ちの撮り直しを公開する merge を作る。戻り値は作った merge の id（作らなければ None）。
 
-    merge の書き込み（入れ替えと版）をコミットした後・finish_job の前に lease が切れ、Sweeper が回数切れで failed にすることがある。
-    その間（processing）にコミットした撮り直しは staged に置かれ（handle_transcribe）、Runner が merge の完了を記録するときに
-    作り直す merge が入れ替える前提だが、完了は記録されない。failed の行が一意制約で ensure_merge_job を止めるので、
-    作り直さないと利用者が merge を再試行するまで撮り直しは公開されない。
+    merge の実行中（processing。書き込みの前）にコミットした撮り直しは staged に置かれ（handle_transcribe）、その merge が入れ替える前提だが、
+    merge が書き込みの前に落ち続けて（Sweeper の回数切れ）・失敗して failed になると入れ替わらない。failed の行が一意制約で
+    ensure_merge_job を止めるので、作り直さないと利用者が merge を再試行するまで撮り直しは公開されない。
+    書き込みをコミットした merge はここに来ない（handle_merge が一緒に completed にする。repo.mark_job_committed）。
     作るのは、この merge が終わる前に置いた撮り直しがあるときだけ（stage_replacement が控えた merge の id。
     has_replacements_staged_during）。前後は時刻ではなく id で決める（同じミリ秒・時計の巻き戻しでも取り違えない）。
-    書き込みの前に落ち続けて回数切れになった merge もこれに当たり 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、
+    1 度は作り直すが、撮り直しが控えたのは前の行の id なので、
     作り直した行も落ちて回数切れになれば作らない（落ち続ける merge を際限なく作り直さない。§8 fail_exhausted_expired の意図）。
     作り直した行も回数切れになったら、自動では作り直さない（has_replacements_staged_during が一致しない）。入れ替え待ちは staged に
     残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開するのは、利用者による failed の merge の再試行か、後の
@@ -3302,9 +3304,9 @@ class JobRunner:
                     # 作った merge は下で流す（流さないと lease されるまで pending の行がイベントに出ない）
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id)
                 if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
-                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
-                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
-                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # merge の書き込みのコミット後に置いた撮り直しは、この merge では入れ替わっていない。handle_merge が結果と一緒に
+                    # completed にする（repo.mark_job_committed）ので、撮り直しの完了がこの行を消して merge を作り直し、ok は False になる。
+                    # ここには来ないはずだが、入れ替え待ちを残したまま終えないよう、念のため作り直す。
                     # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
@@ -3314,11 +3316,11 @@ class JobRunner:
                 if followup is not None:
                     events += self._job_events(conn, followup)
         except Exception:
-            # STT と要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # STT・merge・要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が processing・summarizing のまま止まる）。
             # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
             # 失敗は隠さず、そのまま送出する
-            if job.job_type in ("transcribe_chunk", "synthesize_minutes"):
+            if job.job_type in ("transcribe_chunk", "merge_transcript", "synthesize_minutes"):
                 self._publish_job(job.id)
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
@@ -3465,7 +3467,7 @@ class JobRunner:
             self.ctx.events.publish(meeting_id, event)
 
     def _publish_job(self, job_id: str) -> None:
-        """コミットの後に読み直して流す。ハンドラが結果（STT・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
+        """コミットの後に読み直して流す。ハンドラが結果（STT・merge・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
         経路（_execute）だけが使う。その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
         try:
             with self.ctx.db.read() as conn:
@@ -3487,7 +3489,7 @@ class JobRunner:
 
 回数切れの判定（`retry.decide`・`repo.fail_exhausted_expired`）は会議のモデルを見ないので、最後の試行の間に会議のモデルが落とされると、落とした後のモデルを一度も試さないまま `failed` になり、次の lease が無いので `_follow_downgrade` にも届かない。そこで、再試行できる失敗の回数切れ（Runner の `_settle_failed`）と lease 切れの回数切れ（§14）は、後続処理の前に `pipeline.retry_on_smaller_model` を通す。会議のモデルが、その試行のモデルより小さければ、そのモデルの `retrying` に戻す。続けるたびにモデルは必ず小さくなるので、モデルの段数を超えては続かない。試行回数は戻さない（`attempts` は旧ワーカーを見分ける番号でもある）。行に `model_name` の無い手動 STT のジョブは、失敗なら `JobError.stt_model`、lease 切れなら試行が控えたモデル（`processing_jobs.attempt_stt_model`）で比べる。ワーカーごと落ちた試行は失敗を報告しないので、`handle_transcribe` がモデルを決めた直後に控え（`repo.record_attempt_stt_model`）、`lease_job` が消す。`model_name` に書かないのは、書くと次の試行の指定になり、試行の間に利用者が設定のモデルを変えても前のモデルのまま走る（消したモデルなら `MODEL_MISSING` で待ち続ける）ため。使ったモデルが分からないとき（手動 STT のジョブの、推論の前の失敗と、モデルを控える前の lease 切れ）は戻さず、`failed` にして利用者の再試行を待つ。
 
-Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は要約のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
+Runner が流す `job` / `meeting_status` は、ジョブの状態を書いた書き込みトランザクションの中で読んで確定し（`_job_events`）、コミットの後に流す（`_publish`）。コミットの後に別の接続で読み直さない（§14 の Sweeper と同じ）。開始（`mark_processing`）の後の読み直しが失敗すると、ハンドラもハートビートも始まらず、ジョブは lease 切れまで止まって試行を 1 回失う（最後の試行なら Sweeper が `failed` にする）。完了・失敗の後の読み直しが失敗すると、そのイベントは二度と流れず、画面は `processing` のまま止まる。完了・失敗では、後続のジョブを作った後（会議の状態が決まった後）に読む。例外は STT・merge・要約の結果のコミット後に完了の記録が失敗した経路で、記録のトランザクションはロールバックしたので、読み直した行を流す（`_publish_job`。配信の失敗は記録し、元の例外を送出する）。ハンドラのトランザクションで作ったジョブの配信（§20 `_publish_created_job`）は今もコミットの後に読み直し、失敗は記録して戻る。
 
 ---
 
@@ -3507,16 +3509,18 @@ lease が切れたジョブの扱いは 3 通りある（基本設計 §9.3）�
 | --- | --- | --- | --- | --- |
 | `vad_chunk` | 変えない（`pending` のまま。ただし結果をコミット済みなら進んだまま。下記） | 変えない（`transcribing`） | `pending` の Chunk が `ensure_merge_job` を止める。結果をコミット済みで、ほかの Chunk も終わっていれば merge を作る | 失敗したジョブの再試行（`POST /jobs/{id}/retry`）。録音を読めずに失敗した（`INVALID_AUDIO`）なら、再 PUT の修復でも待機に戻る（下記）。再試行は Chunk を変えず（`queued` に戻すのは transcribe の再試行だけ）、VAD の完了で `pending` の Chunk を `queued` / `skipped` に進める。除外（`exclude-failed`）の対象ではない |
 | `transcribe_chunk` | `failed`（ただし既に `completed` なら変えない。下記） | 変えない（`transcribing`） | 未承認の `failed` ジョブが merge を止める | 再試行、または除外（`exclude-failed`。失敗区間は gap になる）。録音を読めずに失敗したなら、再 PUT の修復でも待機に戻る（下記） |
-| `merge_transcript` | 変えない | 変えない（`transcribing`。ただし書き込みをコミット済みなら進んだまま。下記） | 要約ジョブを作らない。この merge が終わる前に置いた入れ替え待ちの撮り直し（控えた merge の id で判定）があれば、merge を作り直す（`rerun_merge_for_staged`。下記） | 失敗したジョブの再試行。除外の対象ではない |
+| `merge_transcript` | 変えない | 変えない（`transcribing`。書き込みをコミットした merge は `completed` で、ここには来ない。下記） | 要約ジョブを作らない。この merge が終わる前に置いた入れ替え待ちの撮り直し（控えた merge の id で判定）があれば、merge を作り直す（`rerun_merge_for_staged`。下記） | 失敗したジョブの再試行。除外の対象ではない |
 | `synthesize_minutes` | 変えない | `failed`（transcript は閲覧できる。Invariant 2）。ただし既に `completed` なら変えない（下記） | なし | 再試行、または要約の再生成 |
 
 transcribe のハンドラは、結果（segments と Chunk の `completed`）と同じトランザクションでジョブも `completed` にする（`repo.mark_job_committed`。要約と同じ）。コミットの後・Runner の `finish_job` の前にワーカーが落ちて lease が切れても、Sweeper はこの行を拾わない。拾うと、最後の試行ならジョブが `failed` になり、結果はあるのに、利用者が再試行か除外をするまで `ensure_merge_job` が merge を作らない（未承認の `failed` transcribe が止める）。念のため、`failed` で確定しても `completed` の Chunk は変えない（`on_transcribe_failed`）。
 
 録音を読めずに `failed`（`INVALID_AUDIO`）になった VAD・STT は、同じ内容の再 PUT が録音のあることを確かめたら（書き戻したか、元から無事だった）、同じトランザクションで待機に戻す（`pipeline.restart_unreadable_jobs`。§21.2）。`INVALID_AUDIO` は再試行しない失敗で、確定の再送も確定済みの会議にはジョブを作らないので、戻さないと、録音は直ったのに利用者が再試行するまで会議が止まる。除外した STT（`cancelled`）は利用者の判断なので戻さない。ハンドラは、Chunk を `missing` にするのと同じトランザクションで、ジョブも `failed`（`INVALID_AUDIO`）にする（`repo.mark_job_unreadable`。STT は Chunk の `stt_status` も `failed` にする）。別々に記録すると、確かめ直しの間ロックを待っていた PUT は必ずその間に入り、戻すジョブが見えない。その間にワーカーが落ちると、Sweeper が lease 切れ（`INTERNAL`）として `failed` にするので、もう一度の PUT でも戻らない。lease は外さないので、続く Runner の `finish_job` は同じ行に当たり、所要時間を記録する。その前に PUT が待機に戻したジョブ（試行回数が変わる）と、利用者が除外したジョブ（`cancelled`）には当たらない。Runner の記録が失敗したら（DB のロック・ディスク満杯）、コミット済みの行を読み直して流す（`_publish_job`。STT・要約の完了と同じ。Sweeper はこの行を拾わない）。
 
-完了済みの Chunk の撮り直し（STT の再実行など）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。下記の手動 STT が `pending` に戻して残した前の結果）がある、または会議に実行中の merge がある（下記。その merge の書き込みの後にコミットした結果は版に入らない）なら、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。前の 2 つは、前の結果が公開中の版に載っていることがあるので消さない。どれにも当たらないときだけ、同じ書き込みトランザクションで segments を消してから入れる（merge を通っていない行はどの版にも載っていない）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。staged に置いたか、その場で入れ替えたかを問わず、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す（初めての完了でも消す。下記）。ジョブの行を消すだけで、公開中の segments には触らない。前の結果で作った merge が撮り直しの前に終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）なら、その merge が入れ替えを書いた後に撮り直しがコミットされていることがある。`delete_finished_job` は実行中の行を消さず、`ensure_merge_job` も一意制約で作れないので、Runner が merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば merge を作り直す。merge が書き込みをコミットした後・`finish_job` の前に lease が切れて回数切れで回収されると、完了は記録されず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。書き込みの前に落ち続けた merge も 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く。その merge の書き込みの後にコミットすると版に入らず、入れ替え待ちが無いので作り直されもしない。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に終わっていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。手動 STT は公開中の segments を消さずに Chunk を `pending` に戻すので、merge を通った行（`repo.has_merged_segments`）がある Chunk は、`completed` でなくても同じく `staged_segments` に置き、次の merge で入れ替える。やり直しの VAD が無音にした Chunk は空の入れ替えを置き（`on_vad_completed`。`ensure_merge_job` より先に置く）、merge で前の行を消す。やり直しの STT に失敗した Chunk は入れ替えを置かないので、除外（`exclude-failed`）すると前の行のまま merge し、行があるので gap にしない（§18 `render_lines`）。merge を通っていない行（merge 前の再実行・merge 待ちの手動 STT の結果）は、再実行を受け付けた時点で捨てる（`request_rerun_stt`）。どの版にも載っていないので公開中の transcript は変わらない。残すと、やり直しの VAD が無音にした Chunk は `has_merged_segments` が偽で入れ替えを置かず、その行を後の merge が公開する。
+完了済みの Chunk の撮り直し（STT の再実行など）が成功すると、`handle_transcribe` は lease の検査の後、その Chunk の segments を新しい結果で置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。下記の手動 STT が `pending` に戻して残した前の結果）がある、または会議にまだ書き込んでいない実行中の merge がある（下記）なら、新しい結果を `staged_segments`（Chunk ごとの印は `segment_replacements`）に置き、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。前の 2 つは、前の結果が公開中の版に載っていることがあるので消さない。どれにも当たらないときだけ、同じ書き込みトランザクションで segments を消してから入れる（merge を通っていない行はどの版にも載っていない）。その場で消すと、作り直す merge がコミットするまで transcript からその区間が抜け、merge が失敗し続ければ抜けたままになる。`INSERT OR IGNORE` で足すだけだと、モデルのダウングレードなどで件数や区切りが変わった新しい結果と古い行が混ざる。staged に置いたか、その場で入れ替えたかを問わず、完了済み（`completed` / `failed`）の merge ジョブも同じトランザクションで消す（初めての完了でも消す。下記）。ジョブの行を消すだけで、公開中の segments には触らない。前の結果で作った merge が撮り直しの前に終わっていると、その版（`merged_version`）から置き換えた区間が消え、`ensure_merge_job` は一意制約で merge を作り直せないためである。消しておけば `on_transcribe_completed` → `ensure_merge_job` が作り直し、transcript の版が上がる（`transcript_version` イベントも流れる）。会議と要約の扱いは手動 STT（§21 `transcribe_silent_chunk`）と同じで、会議は merge の完了で `transcribed` に戻り、要約は自動では作り直さない。merge が未実行（`pending`）なら、作り直さずにその merge が入れ替えてから新しい segments を読む。merge が実行中（`processing`）でまだ書き込んでいなければ、同じくその merge が入れ替える。書き込みをコミットした merge は、同じトランザクションで `completed` になっている（`repo.mark_job_committed`。下記）ので、撮り直しの完了は、Runner の完了の記録（`finish_job`）を待たずにその行を消し、merge を作り直す（ワーカーが `finish_job` の前に落ちていても同じ）。消した行の完了は Runner からは流れない（`finish_job` が 0 行）ので、`handle_merge` がコミットの直後に `completed` の行を流しておく。Runner も merge の完了を記録するときに入れ替え待ち（`repo.has_replacements`）を見て、残っていれば作り直す（今は残らない。念のため）。merge が書き込みの前に落ち続けて（回数切れ）・失敗して `failed` になると、実行中に置いた撮り直しは入れ替わらず、`failed` の行が一意制約で `ensure_merge_job` を止める。この場合は `on_job_failed` が、その merge が終わる前に置いた入れ替え待ち（`stage_replacement` が控えた merge の id。`repo.has_replacements_staged_during`。時刻では同じミリ秒の前後が分からない）を見て、残っていれば完了済みの行を消して `ensure_merge_job` で作り直す（`rerun_merge_for_staged`。必要な Chunk が `pending` のまま・vad が残る・未承認の `failed` transcribe があれば作らない）。1 度は作り直すが、撮り直しが控えたのは前の行の id なので、作り直した行も回数切れになれば作らない（落ち続ける merge を際限なく作り直さない）。このとき入れ替え待ちは staged に残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開の契機は、利用者による `failed` の merge の再試行か、後の撮り直し・手動 STT の完了が作る merge で、どちらも控えた id を問わず会議の入れ替え待ちをすべて入れ替える（`promote_replacements`）。作り直した merge の実行中に置いた撮り直しはその行の id を控えるので、もう 1 度だけ作り直す。Phase 3 も同じ。消した `failed` の行は読み直せないので、Runner の `_on_failure` は消す前に控えた行を流す（完了時の作り直しと同じ。Sweeper は `RETURNING` の行を流す）。初めて完了する Chunk（手動 STT の無音 Chunk）も、まだ書き込んでいない実行中（`leased` / `processing`）の merge があれば同じく `staged_segments` に置く（その merge が失敗して `failed` になっても、入れ替え待ちを見て作り直せる）。`handle_transcribe` は初めての完了でも完了済みの merge を消す。手動 STT を受け付けた時点で実行中だった merge（`transcribe_silent_chunk` は消せない）が先に書き込みを終えていると、残った行が一意制約で作り直しを止める。ハンドラの中の `on_transcribe_completed` が作った merge（最後の Chunk の完了）は、`handle_transcribe` がコミットの後に流す（Runner の完了処理の `ensure_merge_job` は既存で `None` を返す）。vad の完了で Runner が作った merge も Runner が流す。手動 STT（§12 `request_rerun_stt`）は、まだ入れ替えていない撮り直しの結果も捨てる。除外しても Chunk が `completed` なので gap にならない。再試行（`POST /jobs/{id}/retry`）は `completed` の Chunk を `queued` に戻さない。戻すと、再試行がまた失敗したとき `on_transcribe_failed` が `completed` を見られず `failed`（gap）にする。再試行が成功すれば `on_transcribe_completed` が `completed` を書き直す。手動 STT は公開中の segments を消さずに Chunk を `pending` に戻すので、merge を通った行（`repo.has_merged_segments`）がある Chunk は、`completed` でなくても同じく `staged_segments` に置き、次の merge で入れ替える。やり直しの VAD が無音にした Chunk は空の入れ替えを置き（`on_vad_completed`。`ensure_merge_job` より先に置く）、merge で前の行を消す。やり直しの STT に失敗した Chunk は入れ替えを置かないので、除外（`exclude-failed`）すると前の行のまま merge し、行があるので gap にしない（§18 `render_lines`）。merge を通っていない行（merge 前の再実行・merge 待ちの手動 STT の結果）は、再実行を受け付けた時点で捨てる（`request_rerun_stt`）。どの版にも載っていないので公開中の transcript は変わらない。残すと、やり直しの VAD が無音にした Chunk は `has_merged_segments` が偽で入れ替えを置かず、その行を後の merge が公開する。
 
-VAD と merge は、ハンドラのコミットと `finish_job` の間で回収されうる。結果とジョブの完了を 1 トランザクションにはせず、後続処理の側で書き込み済みの結果を認める。STT（上記）と要約は、結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。その後の `finish_job` が失敗しても、Runner は読み直した行の `job` と `meeting_status` を流してから失敗を送出する（Sweeper が拾わない行なので、流さないと完了が届かない。§13 `_execute`）。要約を回収して戻すと作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
+VAD は、ハンドラのコミットと `finish_job` の間で回収されうる。結果とジョブの完了を 1 トランザクションにはせず、後続処理の側で書き込み済みの結果を認める。STT（上記）・merge・要約は、結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`）。その後の `finish_job` が失敗しても、Runner は読み直した行の `job` と `meeting_status` を流してから失敗を送出する（Sweeper が拾わない行なので、流さないと完了が届かない。§13 `_execute`）。要約を回収して戻すと作り直し、版が進んでいれば §12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走るためである。
+
+* merge：コミット済みの試行は `completed` なので回収されない。回収して戻すと、同じ内容で `transcript_version` だけが進み、`on_merge_completed` が会議を `transcribed` に戻す。lease が切れるまで（最長 5 分）に要約まで終わっていると、要約ジョブは一意制約で作り直されず、`completed` だった会議が `transcribed` のまま残る。最後の試行なら、transcript も要約もあるのに merge のジョブが `failed` と表示される。
 
 * 要約：コミット済みの試行は `completed` なので回収されない。`on_summary_failed` は念のため `completed` の会議を変えない。ハンドラの失敗（Runner の `_on_failure`）では、`mark_processing` の時点で `on_summary_started` が会議を `summarizing` にしているので、ここに `completed` は来ない。
 * VAD：`on_vad_completed` は Chunk が `pending` のときだけ結果を適用し、それ以外（既に `queued` / `completed` / `skipped` / `failed`）では `ensure_merge_job` だけを呼ぶ（`handle_vad` は VAD の値も書き換えない）。合わせて `POST /jobs/{id}/retry` は、`queued` に戻す対象を `transcribe_chunk` に限る。どちらかが欠けると、`failed` の vad ジョブの再試行が完了済みの Chunk を `queued` に戻し、transcribe ジョブは既存（一意制約）で作り直されないので、Chunk が `queued` のまま merge を止める。failed で確定したときは `pipeline.on_job_failed` が `ensure_merge_job` を呼ぶ：最後に終わった Chunk が無音（`skipped`）だと、後に merge を作る完了が無く、利用者が vad を再試行するまで会議が `transcribing` のまま止まる。結果を書く前の失敗では Chunk が `pending` なので何も作らない。merge が作られた後に vad を再試行しても、Chunk も transcript も変わらない。
@@ -3736,8 +3740,9 @@ stateDiagram-v2
 | lease 切れ後の VAD 再試行 | `pipeline.on_vad_completed` は `pending` の Chunk にだけ適用する。`POST /jobs/{id}/retry` は `transcribe_chunk` のときだけ Chunk を `queued` にする | 結果をコミットした後に lease が切れて回数切れで回収された vad ジョブを再試行すると、完了済みの Chunk が `queued` に戻り、transcribe ジョブは既存なので作り直されず止まる |
 | lease 切れ後の transcribe 回収 | `handlers.handle_transcribe` が結果と同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`。lease は Runner の `finish_job` が外す）。念のため、`pipeline.on_transcribe_failed` は `completed` の Chunk を変えず、再試行（`pipeline.retry_failed_job`）も `completed` の Chunk を `queued` に戻さない | ハンドラのコミットと `finish_job` の間で lease が切れ、Sweeper が回数切れで回収すると、結果はあるのに `failed` のジョブが merge を止める。Chunk まで `failed` にすると、書き込み済みの segments が gap になる |
 | 録音の修復の後の VAD・STT | 登録済みの Chunk の PUT が、録音のあることを確かめたのと同じトランザクションで `pipeline.restart_unreadable_jobs` を呼び、`INVALID_AUDIO` で `failed` の VAD・STT を待機に戻す。`failed` は `missing` と同じトランザクションで記録してあるので、直後の PUT でも、試行が落ちた後の PUT でも見つかる（`repo.mark_job_unreadable`） | 再試行しない失敗なので、録音を書き戻しても、利用者が再試行するまで会議が止まる |
-| 完了済みの Chunk の撮り直し（STT の再実行など） | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。STT の再実行が `pending` に戻して残した前の結果）があるか、会議に実行中（`leased` / `processing`）の merge があれば、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。どれでもなければ同じトランザクションで消してから入れる（merge を通っていない行はどの版にも載っていない）。どちらでも完了済みの merge ジョブを消し（初めての完了でも）、`on_transcribe_completed` → `ensure_merge_job` が作り直す | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。merge を通った行をその場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける。実行中の merge の書き込みの後にコミットした結果は版に入らず、一意制約で merge も作れない（staged なら、Runner が merge の完了を記録するときに入れ替え待ちを見て作り直す） |
+| 完了済みの Chunk の撮り直し（STT の再実行など） | `handle_transcribe` は lease の検査の後、Chunk の segments を置き換える。Chunk が既に `completed`、または `completed` でなくても merge を通った行（`repo.has_merged_segments`。STT の再実行が `pending` に戻して残した前の結果）があるか、会議に実行中（`leased` / `processing`）の merge があれば、新しい結果を `staged_segments` に置き（Chunk ごとの印は `segment_replacements`）、次の merge が版を上げるのと同じトランザクションで入れ替える（`repo.promote_replacements`）。どれでもなければ同じトランザクションで消してから入れる（merge を通っていない行はどの版にも載っていない）。どちらでも完了済みの merge ジョブを消し（初めての完了でも）、`on_transcribe_completed` → `ensure_merge_job` が作り直す | 前の attempt の segments に新しい結果が混ざる。前の結果で merge が終わっていると、置き換えた区間がその版から消えたまま merge が作り直されない。merge を通った行をその場で消すと、merge のコミットまで（失敗すればその後も）公開中の版から区間が抜ける。実行中の merge が書き込みの前に失敗すると、結果は版に入らず、`failed` の行が一意制約で merge を止める（staged なら、入れ替え待ちを見て作り直す。`rerun_merge_for_staged`） |
 | 旧ワーカーの merge 書き込み | `handlers.handle_merge` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば transcript・会議の `transcribed`・要約ジョブのどれも書かない | 回数切れで `failed` になった merge ジョブを残したまま transcript の版が進み、要約ジョブが作られて会議が `completed` まで進む。lease を取り直した新しいワーカーと二重に merge すると版が 2 回進む |
+| lease 切れ後の merge 回収 | `handlers.handle_merge` が、transcript・会議の `transcribed`・要約ジョブと同じトランザクションでジョブを `completed` にする（`repo.mark_job_committed`。lease は Runner の `finish_job` が外す）。コミットの直後にその行を流す | ハンドラのコミットと `finish_job` の間で lease が切れると、回収すれば同じ内容で版だけが進み、要約まで終えた会議が `transcribed` に戻る（要約ジョブは一意制約で作り直されない）。回数切れなら、transcript があるのに merge が `failed` になる |
 | 旧ワーカーの要約書き込み | `handlers.handle_summary` が書き込みトランザクションの先頭で `lease_is_current` を確かめ、失効していれば要約も会議の `completed` も書かない | Sweeper が回数切れで `failed`（会議も `failed`）にした後に書くと、要約の結果を誰も確かめないまま会議が `completed` に戻る。`finish_job` の条件はジョブ行しか守らない |
 | STT の再実行の途中で受け付けた要約の再生成 | `repo.lease_job` は、会議が `transcribing` の間は要約を取らない。再実行の merge が会議を `transcribed` にした後に、新しい版の要約として 1 回だけ走る | 始めると、やり直しが残っているのに会議が `completed`（失敗すれば `failed`）になる。終わった要約の行が一意制約で残り、merge の `on_merge_completed` が新しい版の要約を作れない |
 | 合成の間に transcript の版が進んだ要約 | `handlers.handle_summary` が書き込みトランザクションで会議の `transcript_version` を読み直し、合成に使った版と違えば要約を保存せず、会議も `completed` にしない。`repo.requeue_job` で同じ行を `pending` に戻す（試行回数は戻す。lease を外すので Runner の `finish_job` は 0 行）。合成・検証が失敗したときは、`handle_summary` が合成に使った版を `JobError.input_transcript_version` に付けて投げ、Runner の `_on_failure` が失敗を記録する書き込みトランザクションの中で今の版と比べる。進んでいれば失敗として記録せずに同じく戻す（古い版に対する失敗。版が同じなら従来どおり失敗として記録する）。比較と記録を別のトランザクションにすると、その間に merge が版を進めたとき `failed` になる。合成の途中でワーカーが落ちたとき（失敗の報告が無い）は、`handle_summary` が合成の前にジョブの行へ控えた版（`repo.record_input_transcript_version`。`lease_job` が消す）を Sweeper が回収のトランザクションで今の版と比べ、進んでいれば回数切れでも同じく戻す（§14） | 撮り直しの入れ替え・手動 STT の後の merge が合成中に版を進めると、merge の `on_merge_completed` は要約ジョブを一意制約で作れない。そのまま保存すると、新しい版の transcript に古い版の要約が組になり、会議は `completed` になる |
@@ -4456,7 +4461,7 @@ from dataclasses import dataclass
 from ..config import Thresholds
 from ..db import repo
 from ..db.models import AudioChunk, Segment
-from .dedupe import Candidate, decide_pair
+from .dedupe import Candidate, Decision, decide_pair
 from .normalize import normalize, normalize_words, segment_refs
 
 
@@ -4494,6 +4499,14 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
     （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
     cands = sorted(_candidates(segments, chunks or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
+    dropped: list[tuple[Candidate, Candidate]] = []      # 外した順の（外した行, 代わりに残した行）
+
+    def decide(a: Candidate, b: Candidate) -> Decision:
+        if chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms):
+            return "keep_both"
+        return decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
+                           containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
             continue
@@ -4501,15 +4514,24 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            if reason[b.id] != "kept" or (chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms)):
+            if reason[b.id] != "kept":
                 continue
-            d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
-                            containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+            d = decide(a, b)
             if d == "keep_a":
                 reason[b.id] = f"dup_of:{a.id}"
+                dropped.append((b, a))
             elif d == "keep_b":
                 reason[a.id] = f"dup_of:{b.id}"
+                dropped.append((a, b))
                 break
+    # 代わりに残した行が、後で別の行に置き換わっていれば、外した行を見直す。置き換えた行の重複とは限らない（同じ Chunk の別の発話など）ので、
+    # 外したままにすると、その発話がどの行にも残らない。残っている行のどれかの重複なら外したまま（指す先だけを変える）、どれとも重複しなければ残す。
+    # 後に外した行から見る（代わりの行が見直しで戻れば、その重複は外したままでよい）。残した行はもう外さないので、1 回で終わる
+    for lost, winner in reversed(dropped):
+        if reason[winner.id] == "kept":
+            continue
+        cover = next((k for k in cands if reason[k.id] == "kept" and decide(lost, k) != "keep_both"), None)
+        reason[lost.id] = "kept" if cover is None else f"dup_of:{cover.id}"
     return reason
 
 
@@ -5358,6 +5380,36 @@ def _phrase_in(phrase: str, quote: str) -> bool:
     return re.search(before + body + after, quote) is not None
 
 
+# ラテン文字（アクセント付きを含む。NFKC・小文字の後）と数字。名前がこの文字で始まる・終わるときだけ、外側にこの文字が続かないことを求める（_name_in）
+_LATIN_ALNUM = r"[a-z0-9\u00df-\u00f6\u00f8-\u024f\u1e00-\u1eff]"
+
+
+def _name_in(name: str, quote: str) -> bool:
+    """担当者の name が、quote に名前として現れるか（段 4）。
+
+    normalize は空白を落とすので、その形の部分文字列で比べると、「Ken」が「token」に、「Ina」が「in a」に当たる。区切りを空白で残した形（_spaced）で比べ、
+    ラテン文字の名前は、語の途中・語をまたいだ並びでは通さない（「Suzukiさん」「Ken's」は通る。日本語の文字と記号は語の境目）。
+    期限の _phrase_in は使わない（文字の間のどこにでも空白を許すので、「in a」が「Ina」に当たる）。
+    日本語は語の境目を文字から決められないので部分文字列で比べ（「田中」は「田中さん」に当たる）、日本語の文字の隣の空白・中黒の有無は問わない
+    （「田中 太郎」と「田中太郎」）。文の終わりでは分けない（分けると「Dr. Smith」が「Dr Smith」に当たらない）
+    """
+    s = _spaced(name).strip()
+    if s == "":
+        return False
+    latin = re.compile(_LATIN_ALNUM)
+    parts = [re.escape(s[0])]
+    for i in range(1, len(s)):
+        if s[i] == " ":
+            continue
+        gap = s[i - 1] == " "
+        before = s[i - 2] if gap else s[i - 1]      # _spaced は区切りの並びを空白 1 つにする
+        joiner = (" " if gap else "") if latin.match(before) and latin.match(s[i]) else " ?"
+        parts.append(joiner + re.escape(s[i]))
+    head = f"(?<!{_LATIN_ALNUM})" if latin.match(s[0]) else ""
+    tail = f"(?!{_LATIN_ALNUM})" if latin.match(s[-1]) else ""
+    return re.search(head + "".join(parts) + tail, _spaced(quote)) is not None
+
+
 def _resolved_span(span: EvidenceSpan, index: SegmentIndex) -> EvidenceSpan:
     """保存する根拠位置の segmentId を完全 ID にする（sourceSegmentIds と同じ形。位置はそのまま。§11.5）。
 
@@ -5454,11 +5506,11 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         # 担当者・期限は引用元セグメント全体ではなく quote に現れることを求める。
         # セグメント全体を根拠にすると、同じセグメントに出てくる別人の名前を
         # 担当者として書いた項目が通ってしまう（v4.0 §66.1 の典型的な失敗）
-        evidence = quote_norm
-        if a.assignee and normalize(a.assignee) not in evidence:
+        # どちらも正規化前の quote で比べる（語・句の境目を見る。_name_in・_deadline_supported）。根拠位置で落ちた（quote_norm が空）なら quote を根拠にしない
+        evidence = a.quote if quote_norm else ""
+        if a.assignee and not _name_in(a.assignee, evidence):
             reasons.append("ASSIGNEE_NOT_IN_TRANSCRIPT")            # 段 4（v4.0 §63）
-        # 期限は正規化前の quote で比べる（句の境目を見る。_deadline_supported）。根拠位置で落ちた（evidence が空）なら quote を根拠にしない
-        if a.deadline and not _deadline_supported(a.deadline, a.quote if evidence else ""):
+        if a.deadline and not _deadline_supported(a.deadline, evidence):
             reasons.append("DEADLINE_NOT_IN_TRANSCRIPT")            # 段 5
         if not quote_reasons and not _supported_by(a.task, quote_norm):
             reasons.append("CLAIM_NOT_SUPPORTED")
@@ -5825,12 +5877,13 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None,
+                         timeout_s: float | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
-    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    timeout_s（省略すれば CHUNK_READ_TIMEOUT_S）で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT の確かめ直しは routes_phase1._put_recheck_slots）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
@@ -5839,6 +5892,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
     slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
+    limit_s = CHUNK_READ_TIMEOUT_S if timeout_s is None else timeout_s
     if not slots.acquire(blocking=False):
         raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:
@@ -5849,7 +5903,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     future.add_done_callback(lambda _f: slots.release())
     read = asyncio.wrap_future(future)
     try:
-        done, _pending = await asyncio.wait({read}, timeout=CHUNK_READ_TIMEOUT_S)
+        done, _pending = await asyncio.wait({read}, timeout=limit_s)
     except BaseException:
         read.cancel()   # 呼び出し側の取り消し。読み取りのスレッドは止められないので、結果を捨てる
         raise
@@ -5858,7 +5912,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
         # 上限の後に Future の状態を見ると、直後に失敗で終わった読み取りの OSError（TimeoutError を含む）を投げ直し、
         # 呼び出し側の except OSError が打ち切りを読めないファイルとして確かめ直しへ進めてしまう
         read.cancel()   # 後から終わった結果・例外は捨てる（取り出されない例外の警告を出さない）
-        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}")
+        raise JobTimeoutError(f"chunk read exceeded {limit_s:.0f}s: {what}")
     # 上限の前に終わった。読み取り自体の例外（InvalidWavError・OSError。ETIMEDOUT の TimeoutError も）はそのまま投げ直す
     return read.result()
 
@@ -5987,9 +6041,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         current = repo.get_chunk(conn, chunk.id)
         # STT の再実行（§12 request_rerun_stt）は Chunk を pending に戻すが、前の行は消さない。merge を通った行があれば撮り直しと同じ扱い
         replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
-        # 実行中（leased / processing）の merge があれば、初めての完了（手動 STT。§21 transcribe_silent_chunk）でも staged に置く。
-        # その merge の書き込みの後にコミットすると版に入らず、ensure_merge_job も一意制約で merge を作れない。
-        # staged なら、Runner が merge の完了を記録するときに入れ替え待ち（has_replacements）を見て作り直す
+        # まだ書き込んでいない実行中（leased / processing）の merge があれば、初めての完了（手動 STT。§21 transcribe_silent_chunk）でも staged に
+        # 置く。その merge が版を上げるのと同じトランザクションで入れ替え、失敗して failed になっても、入れ替え待ちを見て作り直せる
+        # （pipeline.rerun_merge_for_staged）。書き込みをコミットした merge は completed なのでここでは数えず、下の delete_finished_job で消して作り直す
         merge_running = repo.count_jobs(conn, chunk.meeting_id, "merge_transcript", ["leased", "processing"]) > 0
         if replaced or merge_running:
             # 前の結果は公開中の版（merged_version）に載っていることがある。ここで消すと、作り直す merge がコミットするまで
@@ -6036,7 +6090,15 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
         created = pipeline.on_merge_completed(conn, job.meeting_id)
+        # ジョブも同じトランザクションで completed にする（STT・要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
+        # Sweeper が merge を戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）
+        repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        committed = repo.get_job(conn, job.id)
     ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
+    # コミットした行をここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
+    # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
+    if committed is not None:
+        ctx.events.publish(job.meeting_id, {"type": "job", "job": committed.model_dump()})
     # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
     if created is not None:
         _publish_created_job(ctx, created)
@@ -6334,7 +6396,7 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | `X-Chunk-Meta` | `meetingId` / `source` / `sequenceNo` が URL と、`sampleCount` が WAV と一致。`startOffsetMs` / `endOffsetMs` は整数で 0 ≤ start ≤ end。`vadScore` は有限の数、`hasVoice` は真偽値（どちらも必須。欠落を既定値で補うと、無音の Chunk まで文字起こしに回る）。`sha256` / `sizeBytes` / `sampleRate` / `channels` は載っていれば実体と一致 | `422 VALIDATION`。既定値で補わない（時刻がずれた transcript になる） |
 | PUT の宛先の会議 | 本文を受け取る前に見た会議の行（世代 `generation`。§8）のまま。受け取った後と、書き込みロックを取った後に確かめ直す | 会議が無い・本文を受け取る間に削除されて同じ ID で作り直されたなら `404 NOT_FOUND`。登録すると、作り直した会議の本来の音声が後から `409` で断られる。作り直した後に**始まった**前の録音の PUT と確定は見分けられない（要求が持つのは会議 ID と、source・連番か件数だけ。§26 R8） |
 | 登録済み Chunk の再送 | sha256 が同じでファイルも無事なら `200`。**ファイルが失われた・壊れていれば書き戻して `200`**（確定後の会議でも受け付ける）。照合（ロックの外）の後、書き込みロックの中で会議の世代・Chunk の行・ファイルの有無を確かめ直してから返す。ファイルが無事なら、ディレクトリを同期してから返す（`_sync_stored`。前の書き戻しが rename の後の同期に失敗していると、見えているファイルも電源断で失われうる。同期できなければ `500`、満杯なら `507`）。ファイルが無事なのに `save_status` が `missing` なら（VAD・STT が読めなかったのが一時的だった）、`registered` に戻す。どちらでも、録音を読めずに `failed` になっていた VAD・STT を同じトランザクションで待機に戻し、コミットの後に `job` イベントを流す（§14） | sha256 が違えば `409 CONFLICT_HASH_MISMATCH`。照合の間に会議が削除された・作り直されたなら `404 NOT_FOUND`（`200` を返すと、ブラウザが手元の録音を消しうる） |
-| 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ。登録された行のファイルが無い・壊れていれば書き戻してから返す） | 内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
+| 同じ番号の PUT の重なり | 登録の有無と sha256 の確かめ直し・ファイルの書き込み・行の登録を、同じ書き込みロックの中で行う（Phase 1 §12.1「同一 Chunk キーの並行 PUT はサーバー内で直列化する」）。内容が同じなら冪等（`200`。待つ間に会議が確定していても同じ。登録された行のファイルが無い・壊れていれば書き戻してから返す）。このときのファイルの照合はロックの中で全体を読むので、`PUT_RECHECK_TIMEOUT_S`（10 秒）で打ち切り、専用の枠（2 つ。止まった読み取りが終わるまで返さない）で行う（`_recheck_under_lock`）。止まった記憶装置（取り外し中など）の読み取りがロックを持ち続けると、ほかの PUT・ジョブの記録・lease の延長がすべて止まる | 打ち切ったとき・枠が無いときは `500`（ブラウザは再送する。無事か分からないので、成功も返さず、書き戻しもしない）。内容が違えば後の方が `409 CONFLICT_HASH_MISMATCH`。ロックの外でファイルを書くと、先に登録した行のファイルを後の PUT が上書きし、確定のときに破損とみなされる |
 | 一覧（`GET …/chunks`） | 登録済みの行をすべて返す。`registered` は、録音のファイルがあり（`pipeline.missing_chunk_files`。有無だけを見る）、`save_status` が `missing` でないときだけ `true` | 録音だけが失われることがある（手で消した・記憶装置の故障など。削除の失敗では欠けない。§10.4）。行があるだけで `true` にすると、ブラウザの確定処理（Phase 1 §22）は送り直さずに登録済みとみなし、手元の録音が消えた後は直せない。`false` なら送り直しで直る。形は Phase 1 §12 のまま（`registered: false` は同 §12 の定義の範囲） |
 | 確定の本文 | `expectedChunkCounts` のキーはちょうど `mic` と `system`、値は 0 以上 | `422 VALIDATION` |
 | 確定の照合 | 件数一致に加え、source ごとの連番が `0..n-1` で連続し、登録済み Chunk に欠損・破損（ファイルなし・sha256 不一致）が 1 件もない | `409 CONFLICT_CHUNKS_MISSING` |
@@ -6358,6 +6420,9 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -6370,6 +6435,7 @@ from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from ..jobs import pipeline
 from ..jobs.context import AppContext
+from ..jobs.handlers import _read_off_loop
 from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, sync_directories, write_atomic
 from .common import error_body, get_ctx, same_directory
 from .routes_jobs import job_events
@@ -6381,6 +6447,10 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 # finalize 前の状態。これ以外の会議には新しい Chunk を足さず、確定値も書き換えない
 OPEN_STATUSES = ("created", "recording", "finalizing")
+# PUT が登録済みの録音を書き込みロックの中で確かめ直す読み取りの上限（秒）と枠（_recheck_under_lock）。上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と
+# 同じで、ブラウザの PUT の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠は読み取りのスレッドが終わるまで返らず、ジョブの枠とは分ける
+PUT_RECHECK_TIMEOUT_S = 10.0
+_put_recheck_slots = threading.BoundedSemaphore(2)
 
 
 class CreateMeetingRequest(BaseModel):
@@ -6681,7 +6751,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 if e.errno == errno.ENOSPC:
                     return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
                 raise
-        elif not await asyncio.to_thread(pipeline.chunk_file_intact, ctx.settings.data_dir, registered):
+        elif not await _recheck_under_lock(partial(pipeline.chunk_file_intact, ctx.settings.data_dir, registered), registered.id):
             # 待つ間に同じ内容が登録された。200 を返すのは録音があるときだけなので、無い・壊れていれば書き戻す（上の再送と同じ）
             failed = _restore_chunk_file(ctx, conn, registered, data)
             if failed is not None:
@@ -6707,6 +6777,17 @@ def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
     """トランザクションの中で確定した job イベント（routes_jobs.job_events）を、コミットの後に流す。"""
     for target, event in events:
         ctx.events.publish(target, event)
+
+
+async def _recheck_under_lock(check: Callable[[], bool], what: str) -> bool:
+    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は全体を読む照合）。
+
+    ロックの中で読むのは、確かめてから応答・書き戻しをするまでに、削除や別の修復を割り込ませないため。読み取りが止まる（取り外し中の記憶装置など）と、
+    ロックを待つ書き込み（ほかの PUT・ジョブの記録・lease の延長）がすべて止まるので、PUT_RECHECK_TIMEOUT_S で打ち切る。
+    打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
+    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）
+    """
+    return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
 
 
 def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:
@@ -9398,6 +9479,47 @@ async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempote
     assert sha256_hex((ctx.settings.data_dir / r.json()["path"]).read_bytes()) == sha256_hex(wav)
 
 
+async def test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_write_lock(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """待つ間に登録された録音を確かめ直す読み取り（書き込みロックの中）が止まったら、上限で打ち切ってロックを手放す。止まったままだと、ほかの PUT も
+    ジョブの記録も lease の延長もすべて待つ。無事か分からないので、成功も返さず、壊れているとみなして書き戻しもしない。"""
+    # Arrange: 登録された録音の読み取りが止まる（取り外し中の記憶装置など）
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    wav = build_wav(sine_pcm(1))
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                            duration_ms=1000, sample_count=16000, size_bytes=len(wav),
+                            local_path=path.relative_to(ctx.settings.data_dir).as_posix(), sha256=sha256_hex(wav), created_at=0)
+    owner, name = (routes_phase1, "_stored_chunk_intact") if hasattr(routes_phase1, "_stored_chunk_intact") else (pipeline, "chunk_file_intact")
+    resume = threading.Event()
+
+    def stalled(*_args: object) -> bool:
+        resume.wait(timeout=10)
+        return False
+    monkeypatch.setattr(routes_phase1, "PUT_RECHECK_TIMEOUT_S", 0.05, raising=False)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    with monkeypatch.context() as m:
+        m.setattr(owner, name, stalled)
+        async with ctx.db.write() as conn:
+            putting = asyncio.create_task(_raw_put(client))
+            await _wait_until(lambda: reads[0] >= 1)
+            repo.upsert_chunk(conn, registered)
+            write_atomic(ctx.settings.data_dir, registered.local_path, wav)
+        written_at = path.stat().st_mtime_ns
+        try:
+            # Act
+            r = await asyncio.wait_for(putting, timeout=5)
+            async with ctx.db.write() as conn:      # 読み取りは止まったまま。ロックは空いている
+                repo.set_meeting_status(conn, "m-1", "recording")
+        finally:
+            resume.set()
+    # Assert: 再試行できる失敗。録音には触れない。読めるようになれば、再送は成功する
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+    assert path.stat().st_mtime_ns == written_at
+    assert (await _raw_put(client)).status_code == 200
+
+
 async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""
@@ -10732,6 +10854,26 @@ async def test_committed_transcribe_publishes_completion_even_when_finish_job_ra
     assert events[-1] == ("transcribe_chunk", "completed")
 
 
+async def test_committed_merge_publishes_completion_even_when_finish_job_raises(
+        client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """merge のコミット後に Runner の完了の記録が失敗しても、job（completed）と meeting_status を流す（STT・要約と同じ。Sweeper も拾わない行）。"""
+    # Arrange
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "merge_transcript")
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+
+    def locked(*_args: Any, **_kwargs: Any) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(repo, "finish_job", locked)
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await runner.run_once()
+    # Assert
+    events = [(e["job"]["job_type"], e["job"]["status"]) if e["type"] == "job" else (e["type"], e.get("status")) for e in published]
+    assert events[-2:] == [("merge_transcript", "completed"), ("meeting_status", "transcribed")]
+
+
 @pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
 async def test_unreadable_job_publishes_its_failure_even_when_finish_job_raises(
         client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch, job_type: str) -> None:
@@ -10923,6 +11065,35 @@ async def test_committed_transcribe_is_not_recovered_and_does_not_block_the_merg
     assert after is not None and after.status == "completed"
     assert meeting is not None and meeting.status == "completed"
     assert len(chunk_ids) == 2
+
+
+@pytest.mark.parametrize("exhausted", [False, True], ids=["attempts-left", "last-attempt"])
+async def test_committed_merge_is_not_recovered_and_does_not_reopen_the_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                exhausted: bool) -> None:
+    """merge が書き込みをコミットした後・finish_job の前にワーカーが落ちて lease が切れても、Sweeper は merge を戻さず、failed にもしない。
+    戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）。"""
+    # Arrange: merge のコミットの直後にワーカーが落ち、lease が切れる前に要約まで終わる
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "merge_transcript")
+    async with ctx.db.write() as conn:
+        merge = repo.lease_job(conn, "w-dead", ["merge_transcript"], now_ms())
+        assert merge is not None and repo.mark_processing(conn, merge.id, "w-dead", None)
+    await handlers.handle_merge(ctx, merge)
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (merge.id,))
+        if exhausted:
+            conn.execute("UPDATE processing_jobs SET max_attempts = attempts WHERE id = ?", (merge.id,))
+    # Act
+    swept = await sweep_once(ctx.db, ctx.events)
+    await runner.run_until_idle()
+    # Assert
+    with ctx.db.read() as conn:
+        after = repo.get_job(conn, merge.id)
+        meeting = repo.get_meeting(conn, "m-1")
+    assert swept == 0
+    assert after is not None and after.status == "completed"
+    assert meeting is not None and (meeting.status, meeting.transcript_version) == ("completed", 1)
 
 
 async def _expire_as_uncommitted(ctx: AppContext, job: Job) -> None:
@@ -11201,16 +11372,16 @@ async def _stage_retry_while_merge_runs(client: httpx.AsyncClient, ctx: AppConte
 
 async def test_committed_merge_expiring_after_staged_retry_schedules_followup_merge(
         client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider) -> None:
-    """merge が書き込みをコミットした後・finish_job の前に撮り直しが staged に置かれ、lease 切れの回数切れで failed になっても、
-    作り直した merge が撮り直しを入れ替える（§14。failed の行が一意制約で ensure_merge_job を止めたままにしない）。"""
+    """merge が書き込みをコミットした後・finish_job の前にワーカーが落ちても、その間に置いた撮り直しは、作り直した merge が入れ替える（§14）。
+    コミットした merge は completed なので、撮り直しの完了がその行を消して merge を作り直す（Sweeper の回収を待たない）。"""
     # Arrange
     await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=True)
-    # Act: Sweeper が回数切れの merge を回収し、作り直した merge を実行する
-    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Act: Sweeper が回収するものは無い。作り直した merge を実行する
+    assert await sweep_once(ctx.db, ctx.events) == 0
     with ctx.db.read() as conn:
         merges = [j.status for j in repo.list_jobs(conn, "m-1") if j.job_type == "merge_transcript"]
     await runner.run_until_idle()
-    # Assert: 回収の直後に merge が pending で作り直され、版 2 は新しい結果だけになる
+    # Assert: merge は作り直されて pending。版 2 は新しい結果だけになる
     with ctx.db.read() as conn:
         meeting = repo.get_meeting(conn, "m-1")
         latest = [s.text for s in repo.list_segments(conn, "m-1", merged_version=2)]
@@ -11250,8 +11421,8 @@ async def test_failed_merge_replaced_for_staged_retry_still_publishes_its_failur
         monkeypatch: pytest.MonkeyPatch) -> None:
     """ハンドラの失敗で merge が failed になり、入れ替え待ちの撮り直しのために後続処理がその行を消して作り直しても、
     失敗のイベントを流す（§12 rerun_merge_for_staged。消した後は行を引けないので、消す前に控えた行を流す）。"""
-    # Arrange: merge の間に撮り直しを置き、merge のワーカー（Runner）が回数を使い切った最後の試行で失敗する
-    leased = await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=True)
+    # Arrange: merge の間に撮り直しを置き、merge のワーカー（Runner）が回数を使い切った最後の試行で、書き込みの前に失敗する
+    leased = await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=False)
     with ctx.db.read() as conn:
         merge = repo.get_job(conn, leased.id)   # 回数を使い切った max_attempts を持たせる（lease 時点の Job は前の上限のまま）
     assert merge is not None
@@ -12713,6 +12884,57 @@ def test_resolve_source_is_deterministic_and_marks_dups() -> None:
     assert r1["s1"] == "kept" and r1["s4"] == "kept"
 
 
+@pytest.mark.parametrize("separate_start_ms", [27100, 26900], ids=["starts-after", "starts-before"])
+def test_rows_dropped_for_a_replaced_row_are_reconsidered(separate_start_ms: int) -> None:
+    """重複として残した行（a）が、後で別の行（c）に置き換わったら、a の重複として外した行（x）を見直す。x と c は同じ Chunk の別の発話なので、
+    x を外したままにすると、どの行にも残らない。x が a より先に始まる（x の番で a に負けた）ときも同じ。"""
+    # Arrange: 前の Chunk の a は、後の Chunk の x（a の前半）と c（言い直した全文。確信度が高い）の両方に重なる
+    th = Thresholds()
+    segs = [_seg("a", "c0", 27000, 31000, "来週までに仕様書を更新して共有します", 0.6),
+            _seg("x", "c1", separate_start_ms, 28500, "来週までに仕様書", 0.5),
+            _seg("c", "c1", 28500, 31500, "来週までに仕様書を更新して共有します", 0.9)]
+    # Act / Assert
+    expected = {"a": "dup_of:c", "x": "kept", "c": "kept"}
+    assert resolve_source(segs, th) == expected
+    assert resolve_source(list(reversed(segs)), th) == expected
+
+
+def test_reconsidered_row_stays_dropped_when_another_kept_row_covers_it() -> None:
+    """見直した行が、残っている別の行の重複なら外したままにする（指すのは残っている行）。どちらも残さない・どちらも外す、にはしない。"""
+    # Arrange: x と y は同じ発話（続いた 2 つの Chunk）。どちらも a の重複として外れ、a は c に置き換わる
+    th = Thresholds()
+    segs = [_seg("a", "c1", 27000, 31000, "来週までに仕様書を更新して共有します", 0.6),
+            _seg("x", "c0", 27100, 28500, "来週までに仕様書", 0.5),
+            _seg("y", "c2", 27200, 28500, "来週までに仕様書", 0.5),
+            _seg("c", "c0", 28500, 31500, "来週までに仕様書を更新して共有します", 0.9)]
+    # Act
+    result = resolve_source(segs, th)
+    # Assert
+    assert (result["a"], result["c"]) == ("dup_of:c", "kept")
+    assert sorted((result["x"], result["y"])) in (["dup_of:y", "kept"], ["dup_of:x", "kept"])
+    assert result["x"] != "dup_of:x" and result["y"] != "dup_of:y"
+
+
+async def test_separate_utterance_survives_the_merge_when_its_cover_is_replaced(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """上の見直しは、続いた Chunk の境界だけを比べる本番の経路（run_merge）でも効く。外れた行はどの版にも載らず、transcript から発話が消える。"""
+    # Arrange
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        first, second = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, first.id, end_offset_ms=second.start_offset_ms)      # 続いた Chunk
+        for index, (sid, chunk, start, end, text, conf) in enumerate((
+                ("a", first, 27000, 31000, "来週までに仕様書を更新して共有します", 0.6), ("x", second, 27100, 28500, "来週までに仕様書", 0.5),
+                ("c", second, 28500, 31500, "来週までに仕様書を更新して共有します", 0.9))):
+            conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
+                         "VALUES (?,'m-1',?,'mic',?,?,?,?,?,0)", (sid, chunk.id, index, start, end, text, conf))
+        # Act
+        run_merge(conn, "m-1", ctx.settings.thresholds)
+        # Assert
+        assert [s.id for s in repo.list_segments(conn, "m-1", merged_version=1)] == ["x", "c"]
+
+
 def test_english_overlap_is_deduplicated_by_words() -> None:
     """英語の重複は単語単位の類似度で見つける。保存する normalized_text には空白が無く、それを分けると全文が 1 語になって、1 語違うだけで 0 になる。"""
     # Arrange: normalized_text は本番と同じ normalize の結果。8 語のうち 1 語だけ違う組と、別の発話の組
@@ -14095,6 +14317,45 @@ def test_english_deadline_hints_need_word_boundaries_in_the_quote() -> None:
     assert reasons_for("tomorrow", "鈴木さんはtomorrowに提出") == []
 
 
+@pytest.mark.parametrize(("assignee", "quote", "supported"), [
+    # ラテン文字の名前は、別の語の途中・語をまたいだ並びでは通さない
+    ("Ken", "We need a new token by Friday", False),
+    ("Al", "Submit the final report", False),
+    ("Ina", "Put it in a box", False),
+    ("Mary Ann", "Rosemary announced the plan", False),
+    ("Jos", "José will submit it", False),
+    ("Lena", "Élena will submit it", False),
+    # 句読点・所有格・大文字・日本語との境目では通る
+    ("Ken", "Token rotation: Ken will do it", True),
+    ("ken", "Ken's team will submit it", True),
+    ("Mary Ann", "Mary Ann, please submit it", True),
+    ("Dr. Smith", "Dr. Smith will submit it", True),
+    ("Dr. Smith", "Dr Smith will submit it", True),
+    ("José", "José will submit it", True),
+    ("Suzuki", "Suzukiさんが提出します", True),
+    ("鈴木Ken", "鈴木 Kenさんが提出します", True),
+    # 日本語は語の境目を決められないので、部分文字列で比べる。姓と名の間の空白・中黒は問わない
+    ("田中", "田中さんが提出します", True),
+    ("田中 太郎", "担当は田中太郎です", True),
+    ("田中太郎", "担当は田中 太郎です", True),
+    ("ジョン・スミス", "ジョンスミスさんが提出します", True),
+    ("佐藤", "田中さんが提出します", False),
+    # 記号だけの担当者は名前ではない
+    ("…", "田中さんが提出します", False),
+])
+def test_assignee_must_appear_as_a_name_in_the_quote(assignee: str, quote: str, supported: bool) -> None:
+    """担当者は quote に名前として現れることを求める（段 4）。normalize は空白を落とすので、その形で比べると「Ken」が「token」に当たる。"""
+    # Arrange
+    sid = "edededed-9999-4000-8000-000000000008"
+    evidence = {"quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+    item = {"task": quote, "assignee": assignee, "deadline": None, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    accepted, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: quote}))
+    # Assert
+    assert [a.assignee for a in accepted.actionItems] == ([assignee] if supported else [])
+    assert [r.reasons for r in rejected] == ([] if supported else [["ASSIGNEE_NOT_IN_TRANSCRIPT"]])
+
+
 def test_deadline_without_hints_matches_only_a_whole_phrase() -> None:
     """期限の表現を含まない deadline は句全体で比べる。「next week」は「next weekend」の先頭に当たっても通さない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:
@@ -14606,7 +14867,7 @@ import sys
 import threading
 import types
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -14631,6 +14892,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest
 from minutes_local.storage import models_dir
+from minutes_local.storage.model_lock import model_files_lock
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
@@ -15915,25 +16177,42 @@ def _staged_replacement(models: Path) -> None:
         (staging / fname).write_bytes(b"new")
 
 
+def _lock_attempt(monkeypatch: pytest.MonkeyPatch, module: str, name: str) -> threading.Event:
+    """module がモデル name のファイルのロックを取りに行く直前に立つ Event。待たせたい相手がロックまで来たことを確かめてから、待っているかを見る
+    （来ていないだけのスレッドを、待たされていると取り違えない）。"""
+    reached = threading.Event()
+
+    def announced(models: Path, requested: str, *, exclusive: bool) -> AbstractContextManager[None]:
+        if requested == name:
+            reached.set()
+        return model_files_lock(models, requested, exclusive=exclusive)
+    monkeypatch.setattr(f"{module}.model_files_lock", announced)
+    return reached
+
+
 def test_model_is_not_replaced_while_it_is_being_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """読み込みの途中では置き換えない。置き換えると、設定は前のモデル・重みは新しいモデル（か、ファイルが無い）で読み込みが続く。"""
     # Arrange: 読み込みは、設定を読んだ後に置き換えが始まり、それから重みを読む
     _staged_replacement(tmp_path)
     publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
+    at_lock = _lock_attempt(monkeypatch, "minutes_local.storage.models_dir", "tiny")
     read: list[bytes] = []
+    waiting: list[bool] = []
 
     def slow_model(path: str, **_: object) -> object:
         read.append((Path(path) / "config.json").read_bytes())
         publisher.start()
+        assert at_lock.wait(5)
         publisher.join(timeout=0.5)      # 置き換えが読み込みを待たなければ、ここで終わる
+        waiting.append(publisher.is_alive())
         read.append((Path(path) / "model.bin").read_bytes())
         return object()
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=slow_model))
     # Act
     FasterWhisperProvider()._load(_req(tmp_path, "tiny"))
     publisher.join(timeout=5)
-    # Assert: 読み込みは前のモデルでそろい、置き換えはその後に終わる
-    assert read == [b"old", b"old"]
+    # Assert: 置き換えはロックで待ち、読み込みは前のモデルでそろう。置き換えはその後に終わる
+    assert waiting == [True] and read == [b"old", b"old"]
     assert set(_contents(models_dir.whisper_model_dir(tmp_path, "tiny")).values()) == {b"new"}
 
 
@@ -15955,18 +16234,20 @@ def test_model_load_started_during_the_replacement_waits_for_it(tmp_path: Path, 
         WhisperModel=lambda path, **_: loaded.append((Path(path) / "model.bin").read_bytes())))
     publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
     loader = threading.Thread(target=lambda: FasterWhisperProvider()._load(_req(tmp_path, "tiny")), daemon=True)
+    at_lock = _lock_attempt(monkeypatch, "minutes_local.stt.faster_whisper_provider", "tiny")
     # Act
     publisher.start()
     assert placed.wait(5)
     loader.start()
+    assert at_lock.wait(5)
     FasterWhisperProvider()._load(_req(tmp_path, "base"))
     loader.join(timeout=0.3)
-    during = list(loaded)
+    waiting, during = loader.is_alive(), list(loaded)
     resume.set()
     publisher.join(timeout=5)
     loader.join(timeout=5)
     # Assert
-    assert during == [b"other"] and loaded == [b"other", b"new"]
+    assert waiting and during == [b"other"] and loaded == [b"other", b"new"]
 ```
 
 ### 23.8.3 操作系エンドポイントの前提条件
@@ -16737,7 +17018,8 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 回数切れでも、会議が落とした後のモデルをまだ試していなければ続ける。小さいモデルが無くなれば `failed`（§13.2・§14） | `test_last_attempt_still_tries_the_smaller_model_a_peer_selected`、`test_manual_job_timing_out_on_its_last_attempt_tries_the_smaller_model`、`test_exhausted_job_fails_once_there_is_no_smaller_model_left`、`test_lease_expiry_on_the_smaller_model_fails_the_exhausted_job`、`test_unreadable_audio_is_not_retried_on_a_smaller_model`。手動 STT の lease 切れは、試行が控えたモデルで比べる：`test_manual_job_lost_with_its_worker_tries_the_smaller_model`、`test_manual_job_lost_before_choosing_a_model_is_not_judged_by_the_previous_attempt`、`test_manual_job_uses_the_newly_selected_model_after_its_worker_was_lost` |
 | 合成の途中で落ちた要約は、控えた版から transcript が進んでいれば回数切れでも failed にせず戻す。版が同じ・控える前に落ちたときは回数を数える（§14・§12.7） | `test_sweep_requeues_expired_summary_only_when_transcript_advanced` |
 | 要約をコミットした後・`finish_job` の前に落ちた試行は、版が進んでいても回数切れでも回収しない（作り直さず、failed にもしない。§14・§12.7 `repo.mark_job_committed`） | `test_committed_summary_is_not_requeued_when_transcript_advanced_before_lease_expired`、`test_sweeper_keeps_meeting_completed_by_summary_before_lease_expired`、完了のイベントは `test_committed_summary_publishes_completion_even_when_finish_job_raises` |
-| merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。書き込みの前に落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
+| 書き込みをコミットした後・`finish_job` の前に落ちた merge は回収しない（版を進めず、要約まで終えた会議を `transcribed` に戻さず、failed にもしない。§14 `repo.mark_job_committed`） | `test_committed_merge_is_not_recovered_and_does_not_reopen_the_meeting`、完了のイベントは `test_committed_merge_publishes_completion_even_when_finish_job_raises` |
+| merge が書き込みをコミットした後・`finish_job` の前に落ちても、その後に終わった撮り直しは作り直した merge が公開する。書き込みの前に failed になった merge の実行中に置いた撮り直しも、作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§12 `rerun_merge_for_staged`） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`、`test_failed_merge_replaced_for_staged_retry_still_publishes_its_failure`（Runner の失敗で消した failed の行も流す） |
 | 最後の Chunk を無音と記録した後に VAD が回数切れで failed になっても、merge を作って会議を進める（§14） | `test_vad_expiring_after_its_committed_result_still_schedules_the_merge`、結果を書く前の失敗では作らないことは `test_vad_or_merge_failure_keeps_meeting_transcribing_until_retry` |
 | 常駐ループと lease の延長が 1 周の失敗で終わらない | `test_runner_loop_survives_failed_iteration`、`test_sweeper_loop_survives_failed_iteration`、`test_heartbeat_keeps_renewing_after_a_failed_renewal` |
 | invalid audio no-retry | `test_failed_chunk_blocks_until_excluded`、`test_retry_decisions` |
@@ -16749,6 +17031,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 作り直したジョブの番号（`creation_seq`）は、消した前のジョブより必ず大きい（§21.4） | `test_recreated_job_gets_a_larger_creation_seq` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
 | 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
+| 担当者は、quote に名前として現れるときだけ通す（ラテン文字の名前は語の境目で比べ、「token」の中の「Ken」・「in a」の「Ina」では通さない。日本語は部分文字列で比べ、「田中さん」の「田中」は通す。基本設計 §12.5 段 4） | `test_assignee_must_appear_as_a_name_in_the_quote` |
 | 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | 反映した要約の版は、`null` で消し、省略で残す（§21.3） | `test_notes_put_distinguishes_null_from_an_omitted_summary_version` |
@@ -16769,6 +17052,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | モデル取得の allowlist（外向き通信の唯一の例外） | `test_download_checks_the_redirect_target_before_requesting_it`、`test_download_follows_the_hf_cdn_redirect`、`test_whisper_files_per_model`、`test_download_failure_is_reported_not_lost`、取得の後の選び直しの失敗は `test_download_finishes_even_if_the_reselection_fails` |
 | 取り直しに失敗しても配置済みのモデルを残し、そろったときだけディレクトリごと置き換える（§10.2） | `test_failed_download_keeps_the_installed_model_unchanged`、`test_completed_download_replaces_the_whole_model`、`test_model_whose_publication_cannot_be_synced_is_rolled_back`、`test_interrupted_publication_is_settled` |
 | 読み込みの間はモデルを置き換えず、置き換えの間は読み込みを待たせる（§10.3） | `test_model_is_not_replaced_while_it_is_being_loaded`、`test_model_load_started_during_the_replacement_waits_for_it` |
+| 登録済みの録音を書き込みロックの中で照合する読み取りが止まったら、上限で打ち切ってロックを手放し、`500` を返す（成功も書き戻しもしない。§21.2 `_recheck_under_lock`） | `test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_write_lock` |
 | 保存とモデルの取得は、内容とディレクトリを同期してから成功を返す（やり直しも同じ。§10・§21.2） | `test_atomic_write_syncs_the_directories_after_the_rename`、`test_atomic_write_propagates_directory_sync_failures`、`test_download_is_synced_before_and_after_it_is_published`、`test_failed_download_sync_leaves_nothing_published_and_can_be_retried`、`test_download_whose_directory_sync_fails_is_not_shown_as_installed`、`test_resend_does_not_succeed_until_the_directories_are_synced`、`test_put_of_a_chunk_registered_while_waiting_syncs_before_success`、確定は `test_finalize_does_not_verify_audio_until_its_directories_are_synced` |
 | SSE の長時間接続（keepalive） | `test_sse_stream_survives_keepalive` |
 | 購読のキューがあふれたら接続を閉じ、つなぎ直しの補完に任せる（§13.1・§21.5） | `test_event_broker_ends_the_subscription_when_the_queue_overflows`、`test_event_broker_subscribe_delivers_and_stops_after_overflow`、`test_sse_stream_closes_when_the_subscriber_falls_behind` |
@@ -16794,6 +17078,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 英語の重複は単語単位で比べる（本番と同じ、空白の無い `normalized_text` から） | `test_english_overlap_is_deduplicated_by_words` |
 | 重複を解決するのは、続いた Chunk（連番が隣り合い、前の終わりと次の始まりが一致する）の境界の前後に、両方の行が掛かる組だけ（基本設計 §11.3） | `test_only_adjacent_chunks_are_deduplicated`、`test_only_rows_near_a_contiguous_boundary_are_deduplicated` |
 | 確信度が同点の重複は、後の Chunk の行が先に始まっていても先行 Chunk を残す（基本設計 §11.3） | `test_equal_confidence_keeps_the_preceding_chunk_even_if_it_starts_later` |
+| 重複として残した行が別の行に置き換わったら、その重複として外した行を見直し、残っている行のどれとも重複しなければ残す（基本設計 §11.3） | `test_rows_dropped_for_a_replaced_row_are_reconsidered`、`test_reconsidered_row_stays_dropped_when_another_kept_row_covers_it`、`test_separate_utterance_survives_the_merge_when_its_cover_is_replaced` |
 | Mic/System 同期誤差の保存と P95/P99 | `test_drift_samples_are_stored_and_aggregated`、`test_mic_only_meeting_has_no_drift`、`test_resend_does_not_duplicate_samples` |
 | `frameClockDriftMs` 欠落時の後方互換。範囲外の計測値で録音の保存を止めない | `test_missing_drift_field_is_ignored_not_rejected`、`test_out_of_range_telemetry_does_not_reject_the_audio`、`test_sample_without_a_usable_wall_clock_is_stored_at_the_receipt_time`、`test_valid_wall_clock_is_stored_as_the_end_of_the_chunk` |
 
@@ -16827,7 +17112,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 6 AI regeneration ≠ Manual note overwrite | `routes_meetings.put_notes` のみが `meeting_notes` を書く。`jobs/` に `put_notes` 呼び出しなし |
 | 7 VAD false negative ≠ Original audio loss | `pipeline.on_vad_completed` は `stt_status='skipped'` にするだけ。`transcribe_silent_chunk` で救済し、設定した割合は自動でも STT に回す（`handlers._sampled_for_stt`） |
 | 8 Browser tab hidden ≠ timer-based recording failure | サーバー側の該当なし。Sweeper / heartbeat のタイマーは処理進捗にのみ影響し、録音には関与しない |
-| 9 Speaker source ≠ Speaker identity | `validate` 段 4（担当者は transcript 出現時のみ）、`prompts.SYSTEM_*`（話者名を推測しない） |
+| 9 Speaker source ≠ Speaker identity | `validate` 段 4（担当者は、引用の中に名前として現れるときのみ。`_name_in`）、`prompts.SYSTEM_*`（話者名を推測しない） |
 | 10 Queue ≠ Source of Truth | `request_rerun_stt` が `processing_jobs` を消して WAV から再生成できることを示す |
 
 ---
