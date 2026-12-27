@@ -22,6 +22,31 @@ from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, recording_dir, sine_pcm
 
 
+def _link_directory(link: Path, target: Path) -> None:
+    """ディレクトリへのシンボリックリンクを作る。作る権限の無い Windows（開発者モードでも管理者でもない。エラー 1314）でだけ skip し、ほかの失敗は隠さない。"""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:      # ERROR_PRIVILEGE_NOT_HELD
+            pytest.skip("creating symbolic links needs a privilege on this Windows account")
+        raise
+
+
+@pytest.mark.parametrize(("winerror", "skipped"), [(1314, True), (5, False), (None, False)], ids=["privilege", "access-denied", "posix"])
+def test_link_helper_skips_only_without_the_windows_privilege(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, winerror: int | None, skipped: bool) -> None:
+    # Arrange
+    error = OSError(22, "cannot create a link")
+    if winerror is not None:
+        error.winerror = winerror  # type: ignore[attr-defined]
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+    monkeypatch.setattr(Path, "symlink_to", refuse)
+    # Act / Assert
+    with pytest.raises(pytest.skip.Exception if skipped else OSError):
+        _link_directory(tmp_path / "link", tmp_path)
+
+
 async def _detail(client: httpx.AsyncClient) -> dict:  # type: ignore[type-arg]
     return (await client.get("/v1/meetings/m-1")).json()
 
@@ -101,6 +126,53 @@ async def test_regenerate_publishes_the_queued_summary_after_commit(client: http
     [(event, committed)] = published
     assert event["type"] == "job" and event["job"]["id"] == r.json()["jobId"] and r.json()["jobId"] in committed
     assert (event["job"]["job_type"], event["job"]["status"]) == ("synthesize_minutes", "pending")
+
+
+@pytest.mark.parametrize("status", ["leased", "processing"])
+async def test_regenerate_is_refused_while_the_summary_is_running(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                  monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    """実行中の要約を待機に戻すと、LLM は動いたままなのに STT の排他（Runner.allowed_types）が外れ、同じ会議の要約も二重に走る。"""
+    # Arrange: STT と要約を重ねない設定で、要約が動いている
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    await runner.run_until_idle()
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    ctx.models.allow_concurrent_stt_and_llm = False
+    async with ctx.db.write() as conn:
+        job = repo.lease_job(conn, "w-active", ["synthesize_minutes"], now_ms())
+        assert job is not None and (status == "leased" or repo.mark_processing(conn, job.id, "w-active", None))
+    # Act
+    with monkeypatch.context() as m:
+        published = _record_events(ctx, m)
+        r = await client.post("/v1/meetings/m-1/summary/regenerate")
+    # Assert: 断り、何も変えない
+    assert r.status_code == 422 and r.json()["code"] == "VALIDATION" and published == []
+    with ctx.db.read() as conn:
+        assert repo.lease_is_current(conn, job.id, "w-active", job.attempts)
+    assert "transcribe_chunk" not in runner.allowed_types()
+    # 動いていた要約は保存でき、終わればまた受け付ける
+    await handlers.handle_summary(ctx, job)
+    async with ctx.db.write() as conn:
+        assert repo.finish_job(conn, job.id, "w-active", job.attempts, "completed")
+    assert (await _detail(client))["latestSummaryVersion"] == 2
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+
+
+async def test_regenerate_restarts_a_summary_that_waits_for_its_retry(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """失敗して次の試行を待っている要約（Ollama の未起動など）は動いていないので、再生成ですぐに始める。"""
+    # Arrange
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(30))
+    await finalize(client, "m-1", mic=1)
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'retrying', next_run_at = ? WHERE job_type = 'synthesize_minutes'", (now_ms() + 3_600_000,))
+    # Act
+    r = await client.post("/v1/meetings/m-1/summary/regenerate")
+    await runner.run_until_idle()
+    # Assert
+    assert r.status_code == 202 and (await _detail(client))["latestSummaryVersion"] == 2
 
 
 async def test_manual_transcribe_publishes_the_replaced_jobs_after_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -350,6 +422,15 @@ async def test_delete_whose_audio_could_not_be_removed_is_finished_by_resending_
     assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 404
 
 
+def _meetings_after_power_loss(ctx: AppContext, copy_path: Path) -> int:
+    """DB の本体だけ（電源断で WAL を失った状態）に残る会議の数。"""
+    copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, copy_path))
+    try:
+        return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
+    finally:
+        copy.close()
+
+
 async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """録音は、会議の行の削除がディスクに残ってから消す。コミットしただけ（WAL。synchronous = NORMAL）だと、電源断で行だけが戻り、録音の無い会議が残る。"""
@@ -357,18 +438,11 @@ async def test_recordings_are_removed_only_after_the_row_deletion_is_on_disk(cli
     generation = await _two_chunk_meeting(client)
     await ctx.db.flush()
     real_rmtree = shutil.rmtree
-
-    def meetings_after_power_loss() -> int:
-        copy = sqlite3.connect(shutil.copyfile(ctx.settings.db_path, tmp_path / "copy.sqlite"))
-        try:
-            return int(copy.execute("SELECT COUNT(*) FROM meetings").fetchone()[0])
-        finally:
-            copy.close()
-    assert meetings_after_power_loss() == 1
+    assert _meetings_after_power_loss(ctx, tmp_path / "copy.sqlite") == 1
     seen: list[int] = []
 
     def snapshot_then_remove(path: Path) -> None:
-        seen.append(meetings_after_power_loss())
+        seen.append(_meetings_after_power_loss(ctx, tmp_path / "copy.sqlite"))
         real_rmtree(path)
     # Act
     with monkeypatch.context() as m:
@@ -422,13 +496,67 @@ async def test_interrupted_delete_is_settled_at_startup(client: httpx.AsyncClien
         assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
 
 
+async def _crashed_after_committing_the_delete(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """会議の削除をコミットした後、ディスクに残す（Database.flush）前にプロセスが落ちた状態。行の削除は WAL にだけある。"""
+    generation = await _two_chunk_meeting(client)
+    await ctx.db.flush()
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), generation)
+        repo.delete_meeting(conn, "m-1")
+
+
+async def test_startup_removes_recordings_only_after_the_row_deletion_is_on_disk(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """起動時の後始末も、会議の行の削除がディスクに残ってから録音を消す。前のプロセスのコミットは、見えていてもディスクに残っているとは限らない。"""
+    # Arrange
+    await _crashed_after_committing_the_delete(client, ctx)
+    assert _meetings_after_power_loss(ctx, tmp_path / "copy.sqlite") == 1
+    real_rmtree = shutil.rmtree
+    seen: list[int] = []
+
+    def snapshot_then_remove(path: Path) -> None:
+        seen.append(_meetings_after_power_loss(ctx, tmp_path / "copy.sqlite"))
+        real_rmtree(path)
+    monkeypatch.setattr(shutil, "rmtree", snapshot_then_remove)
+    # Act
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Assert
+    assert seen == [0] and _stored_audio(ctx) == []
+
+
+async def test_startup_keeps_recordings_while_the_row_deletion_cannot_be_flushed(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """行の削除をディスクに残せなければ、録音を消さずに残す（起動は止めない）。次の起動で消す。"""
+    # Arrange: 別の接続が前の状態を読んだままで、チェックポイントが終わらない
+    await _two_chunk_meeting(client)
+    reader = sqlite3.connect(ctx.settings.db_path, isolation_level=None)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT COUNT(*) FROM meetings").fetchone()[0] == 1
+    async with ctx.db.write() as conn:
+        deletion.set_aside(ctx.settings.recordings_dir, recording_dir(ctx, "m-1"), repo.get_meeting(conn, "m-1").generation)
+        repo.delete_meeting(conn, "m-1")
+
+    def settle() -> None:
+        with ctx.db.read() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+    # Act / Assert
+    try:
+        settle()
+        assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    finally:
+        reader.close()
+    settle()
+    assert _stored_audio(ctx) == []
+
+
 async def test_delete_refuses_a_linked_recordings_directory(client: httpx.AsyncClient, ctx: AppContext, tmp_path: Path) -> None:
     """会議の録音のディレクトリがリンクなら、会議を残して断る。rmtree はリンクを消さないので、行だけを消すと録音が残り続ける。"""
     # Arrange
     generation = await _two_chunk_meeting(client)
     rec, elsewhere = recording_dir(ctx, "m-1"), tmp_path / "elsewhere"
     rec.rename(elsewhere)
-    rec.symlink_to(elsewhere, target_is_directory=True)
+    _link_directory(rec, elsewhere)
     # Act
     r = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
     # Assert
@@ -488,7 +616,7 @@ async def test_create_rejects_an_id_that_differs_only_in_case(client: httpx.Asyn
     await create_meeting(client, "m-1")
     rec, shared = recording_dir(ctx, "m-1"), recording_dir(ctx, "M-1")
     if not shared.exists():
-        shared.symlink_to(rec, target_is_directory=True)
+        _link_directory(shared, rec)
     if directory == "missing":
         shutil.rmtree(rec)
     body = {"title": "t", "sessionStartEpochMs": 0, "nativeSampleRate": 48000, "consentConfirmedAt": 1}
@@ -524,7 +652,7 @@ async def test_delete_does_not_remove_recordings_shared_with_another_meeting(cli
         assert repo.insert_meeting(conn, repo.get_meeting(conn, "m-1").model_copy(update={"id": "M-1"}))
     rec, shared = recording_dir(ctx, "m-1"), recording_dir(ctx, "M-1")
     if not shared.exists():
-        shared.symlink_to(rec, target_is_directory=True)
+        _link_directory(shared, rec)
     # Act
     r = await delete_meeting(client, "M-1")
     # Assert: 断り、どちらの会議も録音も残す

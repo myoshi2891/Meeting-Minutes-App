@@ -351,6 +351,40 @@ def test_dotted_am_pm_is_the_same_time_expression(deadline: str, quote: str, sup
     assert _deadline_supported(deadline, quote) is supported
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の曜日と時刻を寄せ集めない
+    ("Friday 午後5時", "鈴木さんがFriday 午前9時に確認し、Monday 午後5時に提出します", False),
+    ("Friday 17時", "鈴木さんがFriday 9時に確認し、Monday 17時に提出します", False),
+    ("Friday 午後5:30", "鈴木さんがFriday 午前5:30に確認し、Monday 午後5:30に提出します", False),
+    ("Friday午後", "鈴木さんがFriday午前に確認し、Monday午後に提出します", False),
+    ("tomorrow 午後5時", "鈴木さんがtomorrow 午前9時に確認し、Monday 午後5時に提出します", False),
+    ("Friday 午後5時", "鈴木さんはFriday。午後5時は別の会議です", False),
+    ("Friday 5時", "鈴木さんがFriday 5時半に提出します", False),
+    # 時刻の付いた曜日は、曜日だけ・時刻だけの deadline を裏付けない（「金曜17時」「Friday 5pm」と同じ）
+    ("17時", "鈴木さんがFriday 17時に提出します", False),
+    ("Friday", "鈴木さんがFriday 17時に提出します", False),
+    # 一緒に現れれば、書き方の違い（空白・「の」・読点・「at」・週の位置）を問わない
+    ("Friday 午後5時", "鈴木さんがFriday 午後5時に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday 午後 5 時に提出します", True),
+    ("Friday午後5時", "鈴木さんがFridayの午後5時に提出します", True),
+    ("Fridayの17時", "鈴木さんがFriday、17時に提出します", True),
+    ("Friday 17時まで", "鈴木さんがFriday at 17時に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday at 午後5時に提出します", True),
+    ("next Friday 17時半", "鈴木さんがnext Friday 17時半に提出します", True),
+    ("Friday next week 17時", "鈴木さんがnext week Friday 17時に提出します", True),
+    ("Friday午後", "鈴木さんがFriday の午後に提出します", True),
+    ("Friday 午後5時", "鈴木さんがFriday 午後5時 next to the lobby で渡します", True),      # 後ろに英語の語が続く
+    ("Friday", "鈴木さんがFridayに確認し、17時に提出します", True),
+    ("Friday", "鈴木さんがFridayに2時間で終えます", True),
+    # 語の途中に当たった曜日（「Simon day」の「monday」）は曜日とみなさず、後ろの時刻は時刻として数える
+    ("Monday 午後5時", "Simon day 午後5時に提出します", False),
+    ("午後5時", "Simon day 午後5時に提出します", True),
+])
+def test_english_day_and_japanese_time_are_one_expression(deadline: str, quote: str, supported: bool) -> None:
+    """英語の曜日・日の後ろの日本語の時刻・時間帯も、英語の時刻（「Friday 5pm」）と同じく 1 つの期限の表現にする（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
 def test_deadline_expression_within_a_sentence_ignores_commas() -> None:
     """同じ文の中なら、読点・「の」を挟んでも 1 つの表現のまま通る（区切りの違いを問わない。文の終わりだけを境目にする）。"""
     # Arrange
