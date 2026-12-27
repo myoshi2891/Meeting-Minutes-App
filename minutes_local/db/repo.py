@@ -159,6 +159,9 @@ def count_chunks_by_stt(conn: sqlite3.Connection, meeting_id: str) -> dict[str, 
 
 # ---- processing_jobs ----
 
+# 状態を変える UPDATE と heartbeat は、updated_at を MAX(updated_at + 1, 今) にして必ず進める。画面は、同じジョブの updatedAt の古い行を捨てる
+# （client §11）。今の時刻をそのまま書くと、時計が戻った後の遷移が古い行とみなされ、画面が前の状態のまま止まる
+
 def insert_job(conn: sqlite3.Connection, meeting_id: str, job_type: JobType, chunk_id: str | None = None,
                model_name: str | None = None, max_attempts: int = 5) -> str | None:
     """部分一意インデックスにより既存なら None（冪等）。"""
@@ -198,7 +201,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
     placeholders = ",".join("?" for _ in allowed_types)
     row = conn.execute(
         f"""UPDATE processing_jobs
-            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
+            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = MAX(updated_at + 1, ?),
                 input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT id FROM processing_jobs
@@ -215,7 +218,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
 
 def heartbeat_job(conn: sqlite3.Connection, job_id: str, owner: str, now: int, lease_ms: int = 300_000) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET lease_until = ?, updated_at = ? WHERE id = ? AND lease_owner = ? AND status IN ('leased','processing')",
+        "UPDATE processing_jobs SET lease_until = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND status IN ('leased','processing')",
         (now + lease_ms, now, job_id, owner),
     )
     return cur.rowcount == 1
@@ -223,7 +226,7 @@ def heartbeat_job(conn: sqlite3.Connection, job_id: str, owner: str, now: int, l
 
 def mark_processing(conn: sqlite3.Connection, job_id: str, owner: str, model_name: str | None) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'processing', model_name = COALESCE(?, model_name), updated_at = ? WHERE id = ? AND lease_owner = ? AND status = 'leased'",
+        "UPDATE processing_jobs SET status = 'processing', model_name = COALESCE(?, model_name), updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND status = 'leased'",
         (model_name, now_ms(), job_id, owner),
     )
     return cur.rowcount == 1
@@ -253,7 +256,7 @@ def finish_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int,
     cur = conn.execute(
         """UPDATE processing_jobs
            SET status = ?, error_class = ?, last_error = ?, next_run_at = COALESCE(?, next_run_at),
-               duration_ms = COALESCE(?, duration_ms), lease_until = NULL, lease_owner = NULL, updated_at = ?
+               duration_ms = COALESCE(?, duration_ms), lease_until = NULL, lease_owner = NULL, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ? AND status != 'cancelled'""",
         (status, error_class, last_error, next_run_at, duration_ms, now_ms(), job_id, owner, attempts),
     )
@@ -271,7 +274,7 @@ def fail_exhausted_expired(conn: sqlite3.Connection, now: int) -> list[Job]:
     rows = conn.execute(
         """UPDATE processing_jobs
            SET status = 'failed', error_class = 'INTERNAL', last_error = 'lease expired; attempts exhausted',
-               lease_until = NULL, lease_owner = NULL, updated_at = ?
+               lease_until = NULL, lease_owner = NULL, updated_at = MAX(updated_at + 1, ?)
            WHERE status IN ('leased','processing') AND lease_until IS NOT NULL AND lease_until < ? AND attempts >= max_attempts
            RETURNING *""",
         (now, now),
@@ -283,7 +286,7 @@ def sweep_expired(conn: sqlite3.Connection, now: int) -> list[Job]:
     """lease が切れたジョブを pending に戻して返す。返したジョブは呼び出し側がコミット後に配信する（§14）。"""
     rows = conn.execute(
         """UPDATE processing_jobs
-           SET status = 'pending', lease_until = NULL, lease_owner = NULL, last_error = 'lease expired', updated_at = ?
+           SET status = 'pending', lease_until = NULL, lease_owner = NULL, last_error = 'lease expired', updated_at = MAX(updated_at + 1, ?)
            WHERE status IN ('leased','processing') AND lease_until IS NOT NULL AND lease_until < ?
            RETURNING *""",
         (now, now),
@@ -321,7 +324,7 @@ def active_stt_models(conn: sqlite3.Connection, now: int, job_types: tuple[str, 
 
 def retry_job(conn: sqlite3.Connection, job_id: str) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = ? WHERE id = ? AND status = 'failed'",
+        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND status = 'failed'",
         (now_ms(), job_id),
     )
     return cur.rowcount == 1
@@ -385,7 +388,7 @@ def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attemp
     list_expired_stale_summaries が戻さない（戻すと、§12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る）
     """
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'completed', updated_at = ? WHERE id = ? AND lease_owner = ? AND attempts = ?",
+        "UPDATE processing_jobs SET status = 'completed', updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND attempts = ?",
         (now_ms(), job_id, owner, attempts),
     )
     return cur.rowcount == 1
@@ -400,7 +403,7 @@ def mark_job_unreadable(conn: sqlite3.Connection, job_id: str, owner: str, attem
     記録した後に再 PUT が待機に戻したジョブは、試行回数が変わっているので、Runner の finish_job は当たらない
     """
     cur = conn.execute(
-        """UPDATE processing_jobs SET status = 'failed', error_class = 'INVALID_AUDIO', last_error = ?, updated_at = ?
+        """UPDATE processing_jobs SET status = 'failed', error_class = 'INVALID_AUDIO', last_error = ?, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ?""",
         (message[:2000], now_ms(), job_id, owner, attempts),
     )
@@ -432,7 +435,7 @@ def requeue_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int
     """
     cur = conn.execute(
         """UPDATE processing_jobs
-           SET status = 'pending', attempts = attempts - 1, lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = ?
+           SET status = 'pending', attempts = attempts - 1, lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ?""",
         (now_ms(), job_id, owner, attempts),
     )
@@ -442,7 +445,7 @@ def requeue_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int
 def reset_job_for_rerun(conn: sqlite3.Connection, meeting_id: str, job_type: JobType) -> None:
     """merge / summary の再実行：同じ行を pending に戻す（基本設計 §8.5）。"""
     conn.execute(
-        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = ? WHERE meeting_id = ? AND job_type = ?",
+        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?) WHERE meeting_id = ? AND job_type = ?",
         (now_ms(), meeting_id, job_type),
     )
 

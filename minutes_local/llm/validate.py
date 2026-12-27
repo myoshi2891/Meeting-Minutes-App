@@ -1,6 +1,7 @@
 # minutes_local/llm/validate.py
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import unicodedata
@@ -228,6 +229,34 @@ _DAY_DATE = re.compile(
     rf"({_DAY}){_DAY_TO_DATE}({_DATE})(?![0-9/])|"
     rf"(?<![0-9/])({_DATE}){_TIME_SUFFIX}(?:{_DAY_DATE_JOINER}({_DAY})|\n((?>{_DAY}))(?!{_DAY_TO_DATE}{_DATE}))"
 )
+# 時刻の隣のタイムゾーン（「5pm JST」「17:00 GMT+9」「17:00+09:00」「5pm Pacific time」「午後5時（日本時間）」「日本時間の午後5時」）。_zoned_times が使う。
+# 期限の表現には足さない（英字の有無で日本語・数字の表現と英語の表現を分けている。_is_japanese_hint）ので、組はここで別に確かめる。
+# 確かめないと、quote の「5pm PST」が deadline の「5pm JST」を裏付けてしまう。換算はしない（「JST」と「UTC+9」「日本時間」は別の表現）。
+# 「-05:00」は時刻の範囲（「10:00-11:00」）と見分けられないので、「UTC」「GMT」の付いたものだけを取る
+# カタカナの地名は続きの先頭からだけ当てる（途中からも当てると、長いカタカナの列で照合の時間が延びる）
+_ZONES_EN = (
+    "utc|gmt|jst|kst|ist|cst|hkt|sgt|pht|ict|wib|pkt|npt|gst|msk|trt|sast|cet|cest|eet|eest|bst|est|edt|cdt|mst|mdt|pst|pdt|"
+    "akst|akdt|hst|hdt|nst|ndt|brt|aest|aedt|acst|acdt|awst|nzst|nzdt"
+)
+_ZONE_JA = (
+    r"(?:(?:日本|東京|韓国|中国|北京|上海|香港|台湾|台北|北米|米国?|英国?|欧州|豪州?|[独仏韓印]|現地|当地|東部|中部|西部|山岳部?|太平洋|大西洋|中央|(?<![ァ-ヶー])[ァ-ヶー]{2,12}){1,3}(?:標準|夏)?時間"
+    r"|(?:日本|北米|米国?|英国?|欧州|豪州?|中国|中央|東部|中部|山岳部?|太平洋|(?<![ァ-ヶー])[ァ-ヶー]{2,12}){0,3}(?:協定世界|世界標準|標準|世界)時)"
+)
+_ZONE_AFTER = re.compile(
+    rf" ?(?:まで(?:に)?)?の?(?:in )?((?:(?:utc|gmt) ?[+-](?:1[0-4]|0?\d)(?::?\d{{2}})?|\+\d{{2}}:?\d{{2}}|{_ZONES_EN}|[ecmp]t|z|(?:[a-z]+ ){{1,3}}time|"
+    rf"(?:pacific|eastern|central|mountain)(?: (?:standard|daylight))?)(?![a-z0-9]|:\d)|{_ZONE_JA})"
+)
+_ZONE_BEFORE = re.compile(rf"((?<![a-z0-9])(?:{_ZONES_EN})|{_ZONE_JA}) ?[のでは]? ?$")
+_ENDS_WITH_TIME = re.compile(rf"(?:{_TIME_EN}|{_TIME})$")
+# 時刻の隣に無くて組にできないタイムゾーン（「5pm Friday EST」「Tokyo time 5pm」）と、時刻の直後の、大文字で始まる知らない語（「5pm XYZ」「5pm New York」
+# 「17:00 Asia/Tokyo」。小文字にする前の文字列で探す）。どちらかが残っていれば deadline 全体を句として求める（_has_unpaired_zone）。
+# 時刻の後ろにふつうに続く、タイムゾーンではない語（「17時MTG」「5pm Friday」）は除く（_NOT_ZONES。除かないと、タイムゾーンの無い期限まで句の一致を求める）
+_LONE_ZONE = re.compile(rf"(?<![a-z0-9])(?:{_ZONES_EN}|[a-z]+ time)(?![a-z0-9])|{_ZONE_JA}")
+_UNKNOWN_ZONE = re.compile(r"(?::\d{2}\s?(?i:[ap]\.?m\.?)|\d\s?(?i:[ap]\.?m\.?)|:\d{2}|[時分半])[\s(]{0,3}([A-Z][A-Za-z]+(?:[ /_][A-Z][A-Za-z]+)*)")
+_NOT_ZONES = frozenset(
+    ("am pm eod eow cob asap mtg pr qa meeting call review deadline zoom teams slack meet sharp today tomorrow tonight yesterday next this last "
+     "by on at in or and to until till before after from for the end of").split()
+) | frozenset(_WEEKDAYS_EN.split("|")) | frozenset(_WEEKDAY_ABBREVIATIONS_EN)
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -339,6 +368,10 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「Simon day」が「monday」に当たる）。
     曜日・相対の日と月日の日付を並べた deadline（「Friday 11/20」「金曜11/20」）は、表現のすべてに加えて、その 2 つが quote でも並んでいることを求める
     （_day_dates。語順・区切りは問わない）。quote の「Friday に確認し、11/20 に提出」や「Monday 11/20, Friday 11/27」の寄せ集めは通らない。
+    時刻にタイムゾーンの付いた deadline（「5pm JST」「11月20日午後5時（日本時間）」）は、quote の同じ時刻にも同じタイムゾーンが付いていることを求める（_zoned_times）。
+    quote の「5pm PST」「5pm」や、「5pm JST, 6pm PST」の寄せ集め（「6pm JST」）では通らない。換算はしない（「5pm UTC+9」は「5pm JST」を裏付けない）。
+    タイムゾーンの無い deadline は、quote に付いていても通す（_plain_dates の年と同じ。落とすと「日本時間の午後5時」を「午後5時」と書いた項目まで消える）。既知の制限とする。
+    列挙に無い漢字の地名（「広州時間」）は「終了時間」などと見分けられないので、タイムゾーンとして確かめない（これも既知の制限）
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
     （会議の日付・タイムゾーン）をこの検証は持たず、換算の正しさを確かめられない。
     期限の表現を含まない deadline（「次回の定例まで」）は、正規化した文字列がそのまま quote に現れることを求める。
@@ -366,13 +399,16 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     wanted = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))}
     if not wanted:
         return _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
+    # 時刻に付いたタイムゾーンは表現として切り出されない。落とすと、quote の「5pm PST」が deadline の「5pm JST」を裏付ける
+    if not _zoned_times(deadline) <= _zoned_times(quote):
+        return False
     # 組にならない週・月・年・時間帯の修飾（「next week 5pm」の「next week」、「friday afternoon」の「afternoon」）は表現として切り出されないので、
     # 時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る。残っていれば deadline 全体が句として quote に
     # 現れることも求める（期限の表現を含まない deadline と同じ扱い）
     if _EN_UNPAIRED_QUALIFIER.search(_DEADLINE_HINTS.sub("", d)):
         return wanted <= _quote_hints(quote) and _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
-    # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
-    if _has_unmatched_date(deadline):
+    # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）や、組にできないタイムゾーンが残るときも同じ
+    if _has_unmatched_date(deadline) or _has_unpaired_zone(deadline):
         return wanted <= _quote_hints(quote) and _phrase_in(_plain_dates(deadline), _plain_dates(quote))
     return wanted <= _quote_hints(quote) and _day_dates(deadline) <= _day_dates(quote)
 
@@ -385,6 +421,35 @@ def _day_dates(text: str) -> set[tuple[str, str]]:
         for day, date, date_first, day_last, day_after_comma in _DAY_DATE.findall(_SPACE_BESIDE_JA.sub("", joined)):
             pairs.add((_hint_key(day or day_last or day_after_comma), _hint_key(date or date_first)))
     return pairs
+
+
+def _zoned_times(text: str) -> set[tuple[str, str]]:
+    """時刻で終わる期限の表現と、その隣（後ろを優先）のタイムゾーンの組。日付・曜日の付いた時刻は、付いたままの表現（_hint_key）で組にする。
+    前の時刻の後ろに付いたタイムゾーン（「5pm JST, 6pm PST」の「JST」）は、次の時刻の前に付いたものとはみなさない。文の終わりはまたがない。"""
+    pairs: set[tuple[str, str]] = set()
+    for sentence in _sentences(text):
+        s = _SPACE_BESIDE_JA.sub("", _spaced(sentence))
+        used = 0
+        for hint in _DEADLINE_HINTS.finditer(s):
+            if _ENDS_WITH_TIME.search(hint.group(0)) is None:
+                continue
+            after = _ZONE_AFTER.match(s, hint.end())
+            zone = after or _ZONE_BEFORE.search(s, used, hint.start())
+            if zone is not None:
+                pairs.add((_hint_key(hint.group(0)), zone.group(1).removesuffix(" time").replace(" ", "")))
+            used = after.end() if after is not None else hint.end()
+    return pairs
+
+
+def _has_unpaired_zone(deadline: str) -> bool:
+    """時刻のある deadline に、時刻との組（_zoned_times）にできないタイムゾーンがあるか。あれば、切り出した表現だけではタイムゾーンを確かめていない。"""
+    if not any(_ENDS_WITH_TIME.search(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))):
+        return False
+    paired = {zone for _, zone in _zoned_times(deadline)}
+    found = [m.group(0).removesuffix(" time") for m in _LONE_ZONE.finditer(_spaced(deadline))]
+    for m in _UNKNOWN_ZONE.finditer(unicodedata.normalize("NFKC", deadline)):
+        found.append("".join(itertools.takewhile(lambda word: word not in _NOT_ZONES, re.split("[ _]", m.group(1).lower()))))
+    return any(z != "" and not any(z in p or p in z for p in paired) for z in found)
 
 
 def _has_unmatched_date(deadline: str) -> bool:

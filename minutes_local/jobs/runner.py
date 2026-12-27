@@ -44,11 +44,12 @@ class JobRunner:
     def allowed_types(self) -> list[str]:
         """重ねない設定では、STT と要約を双方向に排他にする。要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る。
         重ねてよいかは、実行中・これから lease するジョブが実際に読む STT モデルで決める（selection.may_overlap）。
-        run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。"""
+        run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。
+        実行中かは、行に加えて実行中のハンドラ（ctx.stt_in_flight・ctx.summary_in_flight）でも見る。行が消えた・待機に戻った試行も、抜けるまで GPU を使う。"""
         types = ["vad_chunk", "merge_transcript"]
         with self.ctx.db.read() as conn:
-            stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"])
-            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"])
+            stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) + self.ctx.stt_in_flight
+            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"]) + self.ctx.summary_in_flight
             overlap = may_overlap(self.ctx, repo.active_stt_models(conn, now_ms()))
         if summary_running == 0 or overlap:
             types.append("transcribe_chunk")
@@ -59,8 +60,9 @@ class JobRunner:
     def _release_idle_stt_models(self, conn: sqlite3.Connection) -> None:
         """重ねない要約を始める前に、待機中の STT のワーカーが抱えるモデルを手放す。ワーカーはジョブが終わってもモデルを抱えたままなので、
         STT が終わるのを待つだけでは LLM の分のメモリが空かない。run_once が lease と同じ書き込みロックの中で呼ぶので、STT は割り込まない。
-        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）"""
-        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) > 0:
+        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）。
+        行が消えた試行（ctx.stt_in_flight）も数える（止めると推論を巻き込む）"""
+        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) + self.ctx.stt_in_flight > 0:
             return
         if not may_overlap(self.ctx, repo.active_stt_models(conn, now_ms())):
             self.ctx.stt.release_models()
@@ -130,7 +132,7 @@ class JobRunner:
         hb = asyncio.create_task(self._heartbeat(job.id))
         started = time.monotonic()
         try:
-            model_used = await handler(self.ctx, job)
+            model_used = await self._run_handler(handler, job)
         except BaseException as exc:  # noqa: BLE001 - JobError に正規化して記録する
             hb.cancel()
             if isinstance(exc, asyncio.CancelledError):
@@ -179,6 +181,17 @@ class JobRunner:
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
         self._publish(events)
+
+    async def _run_handler(self, handler: Handler, job: Job) -> str | None:
+        """ハンドラを実行する。STT と要約は、抜けるまで ctx.stt_in_flight・ctx.summary_in_flight に数える（allowed_types がもう片方を lease しない）。"""
+        stt, summary = int(job.job_type in STT_JOB_TYPES), int(job.job_type == "synthesize_minutes")
+        self.ctx.stt_in_flight += stt
+        self.ctx.summary_in_flight += summary
+        try:
+            return await handler(self.ctx, job)
+        finally:
+            self.ctx.stt_in_flight -= stt
+            self.ctx.summary_in_flight -= summary
 
     async def _on_failure(self, job: Job, err: JobError, duration_ms: int) -> None:
         now = now_ms()

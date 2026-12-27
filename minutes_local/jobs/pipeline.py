@@ -136,7 +136,7 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     meeting = repo.get_meeting(conn, job.meeting_id)
     if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
         return None
-    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND status = 'failed'",
                  (meeting.stt_model_used, next_run_at, now_ms(), job.id))
     return repo.get_job(conn, job.id)
 
@@ -221,7 +221,7 @@ def exclude_failed(conn: sqlite3.Connection, meeting_id: str) -> tuple[list[str]
     ).fetchall()
     for r in rows:
         # updated_at も進める。画面は updated_at の古い行を捨てる
-        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_ms(), r["id"]))
+        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = MAX(updated_at + 1, ?) WHERE id = ?", (now_ms(), r["id"]))
     return [r["id"] for r in rows], ensure_merge_job(conn, meeting_id)
 
 

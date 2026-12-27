@@ -39,3 +39,7 @@ class AppContext:
     events: EventBroker = field(default_factory=lambda: EventBroker())
     downloads: ModelDownloads = field(default_factory=lambda: ModelDownloads())   # モデル取得の状態（§10.2）
     server_version: str = "0.2.0"
+    # 実行中の STT・要約のハンドラの数（JobRunner._run_handler が数える）。STT の再実行・会議の削除・lease 切れの回収がジョブの行を消しても・戻しても
+    # 推論は止まらないので、行が無くても抜けるまで、もう片方を lease しない（JobRunner.allowed_types）
+    stt_in_flight: int = 0
+    summary_in_flight: int = 0
