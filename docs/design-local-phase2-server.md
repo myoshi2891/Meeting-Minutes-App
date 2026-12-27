@@ -1046,6 +1046,9 @@ def count_chunks_by_stt(conn: sqlite3.Connection, meeting_id: str) -> dict[str, 
 
 # ---- processing_jobs ----
 
+# 状態を変える UPDATE と heartbeat は、updated_at を MAX(updated_at + 1, 今) にして必ず進める。画面は、同じジョブの updatedAt の古い行を捨てる
+# （client §11）。今の時刻をそのまま書くと、時計が戻った後の遷移が古い行とみなされ、画面が前の状態のまま止まる
+
 def insert_job(conn: sqlite3.Connection, meeting_id: str, job_type: JobType, chunk_id: str | None = None,
                model_name: str | None = None, max_attempts: int = 5) -> str | None:
     """部分一意インデックスにより既存なら None（冪等）。"""
@@ -1085,7 +1088,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
     placeholders = ",".join("?" for _ in allowed_types)
     row = conn.execute(
         f"""UPDATE processing_jobs
-            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = ?,
+            SET status = 'leased', lease_until = ?, lease_owner = ?, attempts = attempts + 1, updated_at = MAX(updated_at + 1, ?),
                 input_transcript_version = NULL, attempt_stt_model = NULL
             WHERE id = (
               SELECT id FROM processing_jobs
@@ -1102,7 +1105,7 @@ def lease_job(conn: sqlite3.Connection, owner: str, allowed_types: list[str], no
 
 def heartbeat_job(conn: sqlite3.Connection, job_id: str, owner: str, now: int, lease_ms: int = 300_000) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET lease_until = ?, updated_at = ? WHERE id = ? AND lease_owner = ? AND status IN ('leased','processing')",
+        "UPDATE processing_jobs SET lease_until = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND status IN ('leased','processing')",
         (now + lease_ms, now, job_id, owner),
     )
     return cur.rowcount == 1
@@ -1110,7 +1113,7 @@ def heartbeat_job(conn: sqlite3.Connection, job_id: str, owner: str, now: int, l
 
 def mark_processing(conn: sqlite3.Connection, job_id: str, owner: str, model_name: str | None) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'processing', model_name = COALESCE(?, model_name), updated_at = ? WHERE id = ? AND lease_owner = ? AND status = 'leased'",
+        "UPDATE processing_jobs SET status = 'processing', model_name = COALESCE(?, model_name), updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND status = 'leased'",
         (model_name, now_ms(), job_id, owner),
     )
     return cur.rowcount == 1
@@ -1140,7 +1143,7 @@ def finish_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int,
     cur = conn.execute(
         """UPDATE processing_jobs
            SET status = ?, error_class = ?, last_error = ?, next_run_at = COALESCE(?, next_run_at),
-               duration_ms = COALESCE(?, duration_ms), lease_until = NULL, lease_owner = NULL, updated_at = ?
+               duration_ms = COALESCE(?, duration_ms), lease_until = NULL, lease_owner = NULL, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ? AND status != 'cancelled'""",
         (status, error_class, last_error, next_run_at, duration_ms, now_ms(), job_id, owner, attempts),
     )
@@ -1158,7 +1161,7 @@ def fail_exhausted_expired(conn: sqlite3.Connection, now: int) -> list[Job]:
     rows = conn.execute(
         """UPDATE processing_jobs
            SET status = 'failed', error_class = 'INTERNAL', last_error = 'lease expired; attempts exhausted',
-               lease_until = NULL, lease_owner = NULL, updated_at = ?
+               lease_until = NULL, lease_owner = NULL, updated_at = MAX(updated_at + 1, ?)
            WHERE status IN ('leased','processing') AND lease_until IS NOT NULL AND lease_until < ? AND attempts >= max_attempts
            RETURNING *""",
         (now, now),
@@ -1170,7 +1173,7 @@ def sweep_expired(conn: sqlite3.Connection, now: int) -> list[Job]:
     """lease が切れたジョブを pending に戻して返す。返したジョブは呼び出し側がコミット後に配信する（§14）。"""
     rows = conn.execute(
         """UPDATE processing_jobs
-           SET status = 'pending', lease_until = NULL, lease_owner = NULL, last_error = 'lease expired', updated_at = ?
+           SET status = 'pending', lease_until = NULL, lease_owner = NULL, last_error = 'lease expired', updated_at = MAX(updated_at + 1, ?)
            WHERE status IN ('leased','processing') AND lease_until IS NOT NULL AND lease_until < ?
            RETURNING *""",
         (now, now),
@@ -1208,7 +1211,7 @@ def active_stt_models(conn: sqlite3.Connection, now: int, job_types: tuple[str, 
 
 def retry_job(conn: sqlite3.Connection, job_id: str) -> bool:
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = ? WHERE id = ? AND status = 'failed'",
+        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND status = 'failed'",
         (now_ms(), job_id),
     )
     return cur.rowcount == 1
@@ -1272,7 +1275,7 @@ def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attemp
     list_expired_stale_summaries が戻さない（戻すと、§12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る）
     """
     cur = conn.execute(
-        "UPDATE processing_jobs SET status = 'completed', updated_at = ? WHERE id = ? AND lease_owner = ? AND attempts = ?",
+        "UPDATE processing_jobs SET status = 'completed', updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND lease_owner = ? AND attempts = ?",
         (now_ms(), job_id, owner, attempts),
     )
     return cur.rowcount == 1
@@ -1287,7 +1290,7 @@ def mark_job_unreadable(conn: sqlite3.Connection, job_id: str, owner: str, attem
     記録した後に再 PUT が待機に戻したジョブは、試行回数が変わっているので、Runner の finish_job は当たらない
     """
     cur = conn.execute(
-        """UPDATE processing_jobs SET status = 'failed', error_class = 'INVALID_AUDIO', last_error = ?, updated_at = ?
+        """UPDATE processing_jobs SET status = 'failed', error_class = 'INVALID_AUDIO', last_error = ?, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ?""",
         (message[:2000], now_ms(), job_id, owner, attempts),
     )
@@ -1319,7 +1322,7 @@ def requeue_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int
     """
     cur = conn.execute(
         """UPDATE processing_jobs
-           SET status = 'pending', attempts = attempts - 1, lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = ?
+           SET status = 'pending', attempts = attempts - 1, lease_owner = NULL, lease_until = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ? AND lease_owner = ? AND attempts = ?""",
         (now_ms(), job_id, owner, attempts),
     )
@@ -1329,7 +1332,7 @@ def requeue_job(conn: sqlite3.Connection, job_id: str, owner: str, attempts: int
 def reset_job_for_rerun(conn: sqlite3.Connection, meeting_id: str, job_type: JobType) -> None:
     """merge / summary の再実行：同じ行を pending に戻す（基本設計 §8.5）。"""
     conn.execute(
-        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = ? WHERE meeting_id = ? AND job_type = ?",
+        "UPDATE processing_jobs SET status = 'pending', attempts = 0, error_class = NULL, last_error = NULL, next_run_at = 0, updated_at = MAX(updated_at + 1, ?) WHERE meeting_id = ? AND job_type = ?",
         (now_ms(), meeting_id, job_type),
     )
 
@@ -2765,7 +2768,7 @@ def retry_on_smaller_model(conn: sqlite3.Connection, job: Job, ran_with: str | N
     meeting = repo.get_meeting(conn, job.meeting_id)
     if meeting is None or meeting.stt_model_used is None or not is_smaller_stt(meeting.stt_model_used, ran_with):
         return None
-    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+    conn.execute("UPDATE processing_jobs SET status = 'retrying', model_name = ?, next_run_at = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ? AND status = 'failed'",
                  (meeting.stt_model_used, next_run_at, now_ms(), job.id))
     return repo.get_job(conn, job.id)
 
@@ -2850,7 +2853,7 @@ def exclude_failed(conn: sqlite3.Connection, meeting_id: str) -> tuple[list[str]
     ).fetchall()
     for r in rows:
         # updated_at も進める。画面は updated_at の古い行を捨てる
-        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_ms(), r["id"]))
+        conn.execute("UPDATE processing_jobs SET status = 'cancelled', updated_at = MAX(updated_at + 1, ?) WHERE id = ?", (now_ms(), r["id"]))
     return [r["id"] for r in rows], ensure_merge_job(conn, meeting_id)
 
 
@@ -2980,6 +2983,10 @@ class AppContext:
     events: EventBroker = field(default_factory=lambda: EventBroker())
     downloads: ModelDownloads = field(default_factory=lambda: ModelDownloads())   # モデル取得の状態（§10.2）
     server_version: str = "0.2.0"
+    # 実行中の STT・要約のハンドラの数（JobRunner._run_handler が数える）。STT の再実行・会議の削除・lease 切れの回収がジョブの行を消しても・戻しても
+    # 推論は止まらないので、行が無くても抜けるまで、もう片方を lease しない（JobRunner.allowed_types）
+    stt_in_flight: int = 0
+    summary_in_flight: int = 0
 ```
 
 ```python
@@ -3190,11 +3197,12 @@ class JobRunner:
     def allowed_types(self) -> list[str]:
         """重ねない設定では、STT と要約を双方向に排他にする。要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る。
         重ねてよいかは、実行中・これから lease するジョブが実際に読む STT モデルで決める（selection.may_overlap）。
-        run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。"""
+        run_once が lease と同じ書き込みロックの中で呼ぶので、判定と lease の間に別の Runner の lease は入らない。
+        実行中かは、行に加えて実行中のハンドラ（ctx.stt_in_flight・ctx.summary_in_flight）でも見る。行が消えた・待機に戻った試行も、抜けるまで GPU を使う。"""
         types = ["vad_chunk", "merge_transcript"]
         with self.ctx.db.read() as conn:
-            stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"])
-            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"])
+            stt_running = repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) + self.ctx.stt_in_flight
+            summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"]) + self.ctx.summary_in_flight
             overlap = may_overlap(self.ctx, repo.active_stt_models(conn, now_ms()))
         if summary_running == 0 or overlap:
             types.append("transcribe_chunk")
@@ -3205,8 +3213,9 @@ class JobRunner:
     def _release_idle_stt_models(self, conn: sqlite3.Connection) -> None:
         """重ねない要約を始める前に、待機中の STT のワーカーが抱えるモデルを手放す。ワーカーはジョブが終わってもモデルを抱えたままなので、
         STT が終わるのを待つだけでは LLM の分のメモリが空かない。run_once が lease と同じ書き込みロックの中で呼ぶので、STT は割り込まない。
-        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）"""
-        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) > 0:
+        走っている STT があれば何もしない（重ねてよいと判定して lease した要約。判定の後に再試行の時刻が来た STT で、判定が変わることがある）。
+        行が消えた試行（ctx.stt_in_flight）も数える（止めると推論を巻き込む）"""
+        if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) + self.ctx.stt_in_flight > 0:
             return
         if not may_overlap(self.ctx, repo.active_stt_models(conn, now_ms())):
             self.ctx.stt.release_models()
@@ -3276,7 +3285,7 @@ class JobRunner:
         hb = asyncio.create_task(self._heartbeat(job.id))
         started = time.monotonic()
         try:
-            model_used = await handler(self.ctx, job)
+            model_used = await self._run_handler(handler, job)
         except BaseException as exc:  # noqa: BLE001 - JobError に正規化して記録する
             hb.cancel()
             if isinstance(exc, asyncio.CancelledError):
@@ -3325,6 +3334,17 @@ class JobRunner:
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
         self._publish(events)
+
+    async def _run_handler(self, handler: Handler, job: Job) -> str | None:
+        """ハンドラを実行する。STT と要約は、抜けるまで ctx.stt_in_flight・ctx.summary_in_flight に数える（allowed_types がもう片方を lease しない）。"""
+        stt, summary = int(job.job_type in STT_JOB_TYPES), int(job.job_type == "synthesize_minutes")
+        self.ctx.stt_in_flight += stt
+        self.ctx.summary_in_flight += summary
+        try:
+            return await handler(self.ctx, job)
+        finally:
+            self.ctx.stt_in_flight -= stt
+            self.ctx.summary_in_flight -= summary
 
     async def _on_failure(self, job: Job, err: JobError, duration_ms: int) -> None:
         now = now_ms()
@@ -3483,7 +3503,9 @@ class JobRunner:
 
 `allowed_types` は、重ねない設定（`allow_concurrent_stt_and_llm` が `False`）では STT と要約を双方向に排他にする：STT の実行中は要約を、要約の実行中は STT を lease しない（基本設計 §5.2）。この設定は選定中の STT モデルで決めた値なので、`True` でも、実行中か今すぐ lease できる STT ジョブが実際に読むモデル（`repo.active_stt_models`。ジョブの `model_name`、無ければ会議の `stt_model_used`）と、前のジョブで読んで待機中のワーカーが抱えているモデル（`STTExecutor.resident_models`。§16.2）のどれかが、ワーカーの本数分で予算を超えるなら重ねない（`selection.may_overlap`）。選定だけを見ると、再実行で指定した `large-v3`（3 GiB）と 8B 級の LLM（5 GiB）が 6 GiB の GPU で重なる。再試行の時刻が来ていないジョブは数えない（モデル未配置の待機が、ほかの会議の重ねを止め続けない）。判定は `run_once` が lease と同じ書き込みロックの中で行うので、判定と lease の間に別の Runner の lease は入らない。vad と merge は GPU を使わないので止めない。要約の時間だけ、ほかの会議の STT が待つ。
 
-重ねない要約を lease したら、`run_once` は同じ書き込みロックの中で待機中の STT のワーカーを止め、モデルを手放させる（`_release_idle_stt_models`）。ワーカーはジョブが終わってもモデルを抱えたままなので、STT の終わりを待つだけでは、LLM を読み込むときのメモリの合計は重ねたときと変わらない。引き換えに、次の STT はモデルを読み直す。手放した後は `resident_models` が空になるので、一度だけ大きいモデルで再実行したために重ねられなくなった状態も、次の要約で元に戻る。STT が走っている間は止めない（推論を巻き込む）。要約の側の LLM は Ollama の `keep_alive`（5 分）で残るので、要約の直後に始まる STT とは重なりうる（OOM の扱いに任せる。基本設計 §12.2）。
+実行中かは、行（`leased` / `processing`）に加えて実行中のハンドラの数（`ctx.stt_in_flight`・`ctx.summary_in_flight`。`_run_handler` が数える）でも判定する。STT の再実行（§21.3）と会議の削除は実行中のジョブの行も消し、Sweeper は lease の切れた行を待機に戻すが、どれも推論を止めない。lease の検査（§8 `lease_is_current`）が防ぐのは旧い試行が結果を書くことだけで、GPU は推論が終わるまで空かない。行だけで判定すると、要約の途中の再実行で、別の Runner が STT を始める（STT の途中なら要約を始め、待機中のワーカーを止める処理が走っている推論まで止める）。そのため、要約の途中で再実行すると、新しい STT は前の要約の推論が終わるまで待つ。
+
+重ねない要約を lease したら、`run_once` は同じ書き込みロックの中で待機中の STT のワーカーを止め、モデルを手放させる（`_release_idle_stt_models`）。ワーカーはジョブが終わってもモデルを抱えたままなので、STT の終わりを待つだけでは、LLM を読み込むときのメモリの合計は重ねたときと変わらない。引き換えに、次の STT はモデルを読み直す。手放した後は `resident_models` が空になるので、一度だけ大きいモデルで再実行したために重ねられなくなった状態も、次の要約で元に戻る。STT が走っている間は、行が消えた試行も含めて止めない（推論を巻き込む）。要約の側の LLM は Ollama の `keep_alive`（5 分）で残るので、要約の直後に始まる STT とは重なりうる（OOM の扱いに任せる。基本設計 §12.2）。
 
 `run_once` は、lease した STT のジョブのモデルを、同じトランザクションの中で会議のモデルに合わせる（`_follow_downgrade`）。OOM で会議のモデルを落としたとき（§15）、一括更新が変えるのは待機中の行だけで、そのとき実行中・`failed` だったジョブの行には前のモデルが残る。その行は、lease 切れの回収（§14）・OOM 以外の失敗・利用者の再試行で、前のモデルのまま待機に戻る。戻す側で合わせると経路ごとに漏れるので、次に使う側の 1 か所で合わせる。会議のモデルの方が大きいとき（落とした後ではない）は合わせない。
 
@@ -4912,6 +4934,7 @@ def reduce_prompt(partials_json: list[str]) -> str:
 # minutes_local/llm/validate.py
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import unicodedata
@@ -5139,6 +5162,34 @@ _DAY_DATE = re.compile(
     rf"({_DAY}){_DAY_TO_DATE}({_DATE})(?![0-9/])|"
     rf"(?<![0-9/])({_DATE}){_TIME_SUFFIX}(?:{_DAY_DATE_JOINER}({_DAY})|\n((?>{_DAY}))(?!{_DAY_TO_DATE}{_DATE}))"
 )
+# 時刻の隣のタイムゾーン（「5pm JST」「17:00 GMT+9」「17:00+09:00」「5pm Pacific time」「午後5時（日本時間）」「日本時間の午後5時」）。_zoned_times が使う。
+# 期限の表現には足さない（英字の有無で日本語・数字の表現と英語の表現を分けている。_is_japanese_hint）ので、組はここで別に確かめる。
+# 確かめないと、quote の「5pm PST」が deadline の「5pm JST」を裏付けてしまう。換算はしない（「JST」と「UTC+9」「日本時間」は別の表現）。
+# 「-05:00」は時刻の範囲（「10:00-11:00」）と見分けられないので、「UTC」「GMT」の付いたものだけを取る
+# カタカナの地名は続きの先頭からだけ当てる（途中からも当てると、長いカタカナの列で照合の時間が延びる）
+_ZONES_EN = (
+    "utc|gmt|jst|kst|ist|cst|hkt|sgt|pht|ict|wib|pkt|npt|gst|msk|trt|sast|cet|cest|eet|eest|bst|est|edt|cdt|mst|mdt|pst|pdt|"
+    "akst|akdt|hst|hdt|nst|ndt|brt|aest|aedt|acst|acdt|awst|nzst|nzdt"
+)
+_ZONE_JA = (
+    r"(?:(?:日本|東京|韓国|中国|北京|上海|香港|台湾|台北|北米|米国?|英国?|欧州|豪州?|[独仏韓印]|現地|当地|東部|中部|西部|山岳部?|太平洋|大西洋|中央|(?<![ァ-ヶー])[ァ-ヶー]{2,12}){1,3}(?:標準|夏)?時間"
+    r"|(?:日本|北米|米国?|英国?|欧州|豪州?|中国|中央|東部|中部|山岳部?|太平洋|(?<![ァ-ヶー])[ァ-ヶー]{2,12}){0,3}(?:協定世界|世界標準|標準|世界)時)"
+)
+_ZONE_AFTER = re.compile(
+    rf" ?(?:まで(?:に)?)?の?(?:in )?((?:(?:utc|gmt) ?[+-](?:1[0-4]|0?\d)(?::?\d{{2}})?|\+\d{{2}}:?\d{{2}}|{_ZONES_EN}|[ecmp]t|z|(?:[a-z]+ ){{1,3}}time|"
+    rf"(?:pacific|eastern|central|mountain)(?: (?:standard|daylight))?)(?![a-z0-9]|:\d)|{_ZONE_JA})"
+)
+_ZONE_BEFORE = re.compile(rf"((?<![a-z0-9])(?:{_ZONES_EN})|{_ZONE_JA}) ?[のでは]? ?$")
+_ENDS_WITH_TIME = re.compile(rf"(?:{_TIME_EN}|{_TIME})$")
+# 時刻の隣に無くて組にできないタイムゾーン（「5pm Friday EST」「Tokyo time 5pm」）と、時刻の直後の、大文字で始まる知らない語（「5pm XYZ」「5pm New York」
+# 「17:00 Asia/Tokyo」。小文字にする前の文字列で探す）。どちらかが残っていれば deadline 全体を句として求める（_has_unpaired_zone）。
+# 時刻の後ろにふつうに続く、タイムゾーンではない語（「17時MTG」「5pm Friday」）は除く（_NOT_ZONES。除かないと、タイムゾーンの無い期限まで句の一致を求める）
+_LONE_ZONE = re.compile(rf"(?<![a-z0-9])(?:{_ZONES_EN}|[a-z]+ time)(?![a-z0-9])|{_ZONE_JA}")
+_UNKNOWN_ZONE = re.compile(r"(?::\d{2}\s?(?i:[ap]\.?m\.?)|\d\s?(?i:[ap]\.?m\.?)|:\d{2}|[時分半])[\s(]{0,3}([A-Z][A-Za-z]+(?:[ /_][A-Z][A-Za-z]+)*)")
+_NOT_ZONES = frozenset(
+    ("am pm eod eow cob asap mtg pr qa meeting call review deadline zoom teams slack meet sharp today tomorrow tonight yesterday next this last "
+     "by on at in or and to until till before after from for the end of").split()
+) | frozenset(_WEEKDAYS_EN.split("|")) | frozenset(_WEEKDAY_ABBREVIATIONS_EN)
 # 英語の「曜日 + 週」（「friday next week」。後ろの時刻はそのまま残す）。比べる形を「週 + 曜日」にそろえる（_hint_key）
 _EN_DAY_THEN_WEEK = re.compile(rf"({_WEEKDAYS_EN})(?:of)?(next|this)week(.*)")
 
@@ -5250,6 +5301,10 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     「Simon day」が「monday」に当たる）。
     曜日・相対の日と月日の日付を並べた deadline（「Friday 11/20」「金曜11/20」）は、表現のすべてに加えて、その 2 つが quote でも並んでいることを求める
     （_day_dates。語順・区切りは問わない）。quote の「Friday に確認し、11/20 に提出」や「Monday 11/20, Friday 11/27」の寄せ集めは通らない。
+    時刻にタイムゾーンの付いた deadline（「5pm JST」「11月20日午後5時（日本時間）」）は、quote の同じ時刻にも同じタイムゾーンが付いていることを求める（_zoned_times）。
+    quote の「5pm PST」「5pm」や、「5pm JST, 6pm PST」の寄せ集め（「6pm JST」）では通らない。換算はしない（「5pm UTC+9」は「5pm JST」を裏付けない）。
+    タイムゾーンの無い deadline は、quote に付いていても通す（_plain_dates の年と同じ。落とすと「日本時間の午後5時」を「午後5時」と書いた項目まで消える）。既知の制限とする。
+    列挙に無い漢字の地名（「広州時間」）は「終了時間」などと見分けられないので、タイムゾーンとして確かめない（これも既知の制限）
     相対表現を日付に換算した deadline（quote は「来週」、deadline は「11月20日」）は通さない。換算の基準
     （会議の日付・タイムゾーン）をこの検証は持たず、換算の正しさを確かめられない。
     期限の表現を含まない deadline（「次回の定例まで」）は、正規化した文字列がそのまま quote に現れることを求める。
@@ -5277,13 +5332,16 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     wanted = {_hint_key(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))}
     if not wanted:
         return _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
+    # 時刻に付いたタイムゾーンは表現として切り出されない。落とすと、quote の「5pm PST」が deadline の「5pm JST」を裏付ける
+    if not _zoned_times(deadline) <= _zoned_times(quote):
+        return False
     # 組にならない週・月・年・時間帯の修飾（「next week 5pm」の「next week」、「friday afternoon」の「afternoon」）は表現として切り出されないので、
     # 時刻だけで比べると修飾が落ち、quote の「this week 5pm」「this month 5pm」が通る。残っていれば deadline 全体が句として quote に
     # 現れることも求める（期限の表現を含まない deadline と同じ扱い）
     if _EN_UNPAIRED_QUALIFIER.search(_DEADLINE_HINTS.sub("", d)):
         return wanted <= _quote_hints(quote) and _phrase_in(_spaced_sentences(deadline), _spaced_sentences(quote))
-    # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）が残るときも同じ
-    if _has_unmatched_date(deadline):
+    # 期限の表現として切り出せない日付（「Friday, November 20」の「November 20」、「来週金曜(20日)」の「20日」）や、組にできないタイムゾーンが残るときも同じ
+    if _has_unmatched_date(deadline) or _has_unpaired_zone(deadline):
         return wanted <= _quote_hints(quote) and _phrase_in(_plain_dates(deadline), _plain_dates(quote))
     return wanted <= _quote_hints(quote) and _day_dates(deadline) <= _day_dates(quote)
 
@@ -5296,6 +5354,35 @@ def _day_dates(text: str) -> set[tuple[str, str]]:
         for day, date, date_first, day_last, day_after_comma in _DAY_DATE.findall(_SPACE_BESIDE_JA.sub("", joined)):
             pairs.add((_hint_key(day or day_last or day_after_comma), _hint_key(date or date_first)))
     return pairs
+
+
+def _zoned_times(text: str) -> set[tuple[str, str]]:
+    """時刻で終わる期限の表現と、その隣（後ろを優先）のタイムゾーンの組。日付・曜日の付いた時刻は、付いたままの表現（_hint_key）で組にする。
+    前の時刻の後ろに付いたタイムゾーン（「5pm JST, 6pm PST」の「JST」）は、次の時刻の前に付いたものとはみなさない。文の終わりはまたがない。"""
+    pairs: set[tuple[str, str]] = set()
+    for sentence in _sentences(text):
+        s = _SPACE_BESIDE_JA.sub("", _spaced(sentence))
+        used = 0
+        for hint in _DEADLINE_HINTS.finditer(s):
+            if _ENDS_WITH_TIME.search(hint.group(0)) is None:
+                continue
+            after = _ZONE_AFTER.match(s, hint.end())
+            zone = after or _ZONE_BEFORE.search(s, used, hint.start())
+            if zone is not None:
+                pairs.add((_hint_key(hint.group(0)), zone.group(1).removesuffix(" time").replace(" ", "")))
+            used = after.end() if after is not None else hint.end()
+    return pairs
+
+
+def _has_unpaired_zone(deadline: str) -> bool:
+    """時刻のある deadline に、時刻との組（_zoned_times）にできないタイムゾーンがあるか。あれば、切り出した表現だけではタイムゾーンを確かめていない。"""
+    if not any(_ENDS_WITH_TIME.search(m) for m in _DEADLINE_HINTS.findall(_hint_text(deadline))):
+        return False
+    paired = {zone for _, zone in _zoned_times(deadline)}
+    found = [m.group(0).removesuffix(" time") for m in _LONE_ZONE.finditer(_spaced(deadline))]
+    for m in _UNKNOWN_ZONE.finditer(unicodedata.normalize("NFKC", deadline)):
+        found.append("".join(itertools.takewhile(lambda word: word not in _NOT_ZONES, re.split("[ _]", m.group(1).lower()))))
+    return any(z != "" and not any(z in p or p in z for p in paired) for z in found)
 
 
 def _has_unmatched_date(deadline: str) -> bool:
@@ -7252,7 +7339,7 @@ async def put_settings(req: SettingsPutRequest, request: Request) -> Any:
 
 ## 21.4 ジョブとモデル `api/routes_jobs.py` / `api/routes_models.py`
 
-`retry` と `exclude-failed` は、変えたジョブを `job` イベントで流す（`retry` は `pending` に戻した行、`exclude-failed` は `cancelled` にした行と、それで作った merge）。流す行は書き込みトランザクションの中で読んで確定し、コミットの後に流す（§13 と同じ）。流さないと、別の画面は、ワーカーが拾うまで（ほかのジョブが走っている間）`failed` のままになる。待機に戻す処理は `pipeline.retry_failed_job` にあり、録音の修復の後の再開（§14・§21.2）も同じものを使う。`exclude-failed` は `updated_at` も進める（画面は `updatedAt` の古い行を捨てる）。要約の再生成（`pending` に戻した行）と無音 Chunk の手動 STT（作った行。どちらも §21.3）も、同じ `job_events` で流す。
+`retry` と `exclude-failed` は、変えたジョブを `job` イベントで流す（`retry` は `pending` に戻した行、`exclude-failed` は `cancelled` にした行と、それで作った merge）。流す行は書き込みトランザクションの中で読んで確定し、コミットの後に流す（§13 と同じ）。流さないと、別の画面は、ワーカーが拾うまで（ほかのジョブが走っている間）`failed` のままになる。待機に戻す処理は `pipeline.retry_failed_job` にあり、録音の修復の後の再開（§14・§21.2）も同じものを使う。画面は `updatedAt` の古い行を捨てるので、ジョブの状態を変える UPDATE と heartbeat は、`exclude-failed` を含めてどれも `updated_at` を `MAX(updated_at + 1, 今の時刻)` にし、時計が戻っても必ず進める（§8）。要約の再生成（`pending` に戻した行）と無音 Chunk の手動 STT（作った行。どちらも §21.3）も、同じ `job_events` で流す。
 
 STT の再実行（§21.3）はジョブを行ごと作り直し、無音 Chunk の手動 STT（§21.3）は完了済みの merge を消すので、どちらも前の id が消える。`job` イベントは 1 件の今の状態しか伝えないので、会議の今のジョブの全件を `jobs` イベント（`jobs_event`。各行は `job` と同じ形）で流し、画面のジョブを置き換えさせる。1 つのイベントにまとめるのは、「消した」と 1 件ずつの `job` に分けると、長い会議（2 時間・2 系統で約 480 件）ででは購読のキューの上限（256 件。§13 `EventBroker`）を超え、接続を閉じてつなぎ直すことになるため。merge・要約の 1 行だけを消して作り直す経路（`repo.delete_finished_job`。撮り直しの完了の後の merge など）では流さない。会議単位のジョブは種別ごとに 1 行だけなので、画面は作り直した行を受けたときに前の行と入れ替える（ブラウザ側 §11 `putJobs`）。どちらが後に作られたかは `creationSeq`（`processing_jobs.creation_seq`）で決める。`updated_at` は、サーバーの時計が戻ると消えた前の行の方が新しくなる。番号は `AUTOINCREMENT` で振る（ふつうの `rowid` や最大値 + 1 では、一番新しい行を消して作り直したときに同じ番号を使い回す）。既知の制限：撮り直しの完了で merge を消したが、ほかの Chunk が終わっていないので作り直せない間は、消した merge の行が画面に残る。それが `failed` の行なら、画面からの再試行は 422 になる（作り直した行が届くか、つなぎ直すと消える）。
 
@@ -10264,7 +10351,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -10275,7 +10362,7 @@ import pytest
 from minutes_local.config import MAX_CONCURRENT_STT_LIMIT, Settings
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
-from minutes_local.db.models import Job
+from minutes_local.db.models import Job, JobType
 from minutes_local.hw.tiers import SttCandidate
 from minutes_local.jobs import handlers, pipeline, sweeper
 from minutes_local.jobs.context import AppContext
@@ -10285,7 +10372,7 @@ from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.stt.provider import STTRequest, STTSegment
-from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
+from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
 async def _seed(client: httpx.AsyncClient, n: int = 2) -> None:
@@ -10525,6 +10612,40 @@ async def test_oom_downgrades_model_per_meeting(client: httpx.AsyncClient, ctx: 
     assert all(c.model_name == "base" for c in stt_provider.calls[1:])
 
 
+_TRANSITIONS: dict[str, tuple[str, Callable[[Any, Job], object]]] = {
+    "lease": ("pending", lambda c, j: repo.lease_job(c, "w", ["transcribe_chunk"], now_ms())),
+    "heartbeat": ("processing", lambda c, j: repo.heartbeat_job(c, j.id, "w", now_ms())),
+    "mark_processing": ("leased", lambda c, j: repo.mark_processing(c, j.id, "w", None)),
+    "finish": ("processing", lambda c, j: repo.finish_job(c, j.id, "w", 1, "completed")),
+    "committed": ("processing", lambda c, j: repo.mark_job_committed(c, j.id, "w", 1)),
+    "unreadable": ("processing", lambda c, j: repo.mark_job_unreadable(c, j.id, "w", 1, "missing")),
+    "requeue": ("processing", lambda c, j: repo.requeue_job(c, j.id, "w", 1)),
+    "sweep": ("processing", lambda c, j: repo.sweep_expired(c, now_ms())),
+    "exhausted": ("processing", lambda c, j: repo.fail_exhausted_expired(c, now_ms())),
+    "retry": ("failed", lambda c, j: repo.retry_job(c, j.id)),
+    "rerun": ("completed", lambda c, j: repo.reset_job_for_rerun(c, "m", "transcribe_chunk")),
+    "exclude": ("failed", lambda c, j: pipeline.exclude_failed(c, "m")),
+    "smaller_model": ("failed", lambda c, j: pipeline.retry_on_smaller_model(c, j, "small", 0)),
+}
+
+
+@pytest.mark.parametrize("name", list(_TRANSITIONS))
+async def test_every_job_transition_advances_updated_at_when_the_clock_goes_back(ctx: AppContext, name: str) -> None:
+    """時計が戻っても、ジョブの updated_at は遷移のたびに進む。戻ると、画面が後の状態を古い行とみなして捨て、前の状態のまま止まる。"""
+    # Arrange: 前の遷移は、時計が 1 時間進んでいたときに書かれた
+    status, transition = _TRANSITIONS[name]
+    before = now_ms() + 3_600_000
+    async with ctx.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,stt_model_used,created_at,updated_at) "
+                     "VALUES ('m','t','transcribing',0,16000,1,'base',1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,attempts,max_attempts,lease_owner,lease_until,created_at,updated_at) "
+                     "VALUES ('j','m','transcribe_chunk',?,1,1,'w',1,1,?)", (status, before))
+        # Act
+        transition(conn, repo.get_job(conn, "j"))
+        # Assert
+        assert repo.get_job(conn, "j").updated_at == before + 1
+
+
 async def test_allowed_types_excludes_summary_while_stt_running(ctx: AppContext) -> None:
     runner = JobRunner(ctx, {})
     ctx.models.allow_concurrent_stt_and_llm = False
@@ -10553,6 +10674,50 @@ async def test_allowed_types_excludes_stt_while_summary_running(ctx: AppContext,
     assert "transcribe_chunk" not in types and {"vad_chunk", "merge_transcript"} <= set(types)
     ctx.models.allow_concurrent_stt_and_llm = True
     assert "transcribe_chunk" in runner.allowed_types()
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["completes", "fails"])
+@pytest.mark.parametrize("vanished_by", ["rerun", "delete", "lease-expired"])
+@pytest.mark.parametrize(("running", "blocked"), [("synthesize_minutes", "transcribe_chunk"), ("transcribe_chunk", "synthesize_minutes")])
+async def test_exclusion_holds_until_the_handler_ends_even_if_its_row_vanishes(client: httpx.AsyncClient, ctx: AppContext, running: JobType, blocked: str,
+                                                                              vanished_by: str, fails: bool) -> None:
+    """実行中のジョブの行が消えても（STT の再実行・会議の削除・lease 切れの回収）、推論は止まらない。ハンドラが抜けるまで STT と要約を重ねない。"""
+    # Arrange: 重ねない設定で、片方のハンドラが推論の途中
+    ctx.models.allow_concurrent_stt_and_llm = False
+    await create_meeting(client)
+    async with ctx.db.write() as conn:
+        repo.set_meeting_status(conn, "m-1", "transcribed")
+        repo.insert_job(conn, "m-1", running)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def infer(_ctx: AppContext, _job: Job) -> str | None:
+        started.set()
+        await release.wait()
+        if fails:
+            raise JobError("inference failed")
+        return None
+    other = JobRunner(ctx, {}, 1)
+    task = asyncio.create_task(JobRunner(ctx, {running: infer}, 0).run_once())
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        # Act
+        if vanished_by == "rerun":
+            assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+        elif vanished_by == "delete":
+            assert (await delete_meeting(client, "m-1")).status_code == 204
+        else:
+            async with ctx.db.write() as conn:
+                conn.execute("UPDATE processing_jobs SET lease_until = 0")
+            assert await sweep_once(ctx.db, ctx.events) == 1
+        # Assert: 行からは走っていないように見えても、もう片方は始めない
+        with ctx.db.read() as conn:
+            assert repo.count_jobs(conn, None, running, ["leased", "processing"]) == 0
+        assert blocked not in other.allowed_types()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 10)
+    # Assert: ハンドラが抜ければ始められる
+    assert blocked in other.allowed_types()
 
 
 @pytest.mark.parametrize("with_model", [True, False], ids=["server-vad", "browser-vad"])
@@ -14064,6 +14229,78 @@ def test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote(deadline
     assert [reason for r in rejected for reason in r.reasons] == ([] if supported else ["DEADLINE_NOT_IN_TRANSCRIPT"])
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 時刻とタイムゾーンが同じなら通る（括弧・空白・「の」「at」「まで」・前後の語・日本語の語順は問わない）
+    ("5pm JST", "5 p.m. (JST) に提出", True),
+    ("Friday 5pm EST", "by Friday at 5pm EST", True),
+    ("by 5pm JST", "at 5pm JST に提出", True),
+    ("11/20 5pm JST", "11/20 の 5pm JST に提出", True),
+    ("11月20日の午後5時（日本時間）", "日本時間の11月20日午後5時に提出", True),
+    ("明日17時JSTまで", "明日の17時（JST）に提出", True),
+    ("5pm Pacific", "5pm Pacific time に提出", True),
+    ("17:00 GMT+9", "17:00（GMT+9）に提出", True),
+    ("2026-11-20T17:00+09:00", "2026-11-20T17:00+09:00 に提出", True),
+    # タイムゾーンが違う（時刻だけ・日付や曜日の付いた時刻）
+    ("5pm JST", "5pm PST に提出", False),
+    ("17:00 UTC", "17:00 JST に提出", False),
+    ("5pm ET", "5pm PT に提出", False),
+    ("5pm Pacific time", "5pm Eastern time に提出", False),
+    ("5pm Tokyo time", "5pm London time に提出", False),
+    ("Friday 5pm EST", "by Friday 5pm PST", False),
+    ("11/20 5pm JST", "11/20 5pm PST に提出", False),
+    ("明日17時JST", "明日17時PSTに提出", False),
+    ("11月20日午後5時（日本時間）", "11月20日午後5時（米国東部時間）に提出", False),
+    ("日本時間の11月20日午後5時", "太平洋時間の11月20日午後5時に提出", False),
+    ("17:00 UTC", "17:00 UTC+9 に提出", False),
+    ("17:00 GMT+9", "17:00 GMT+9:30 に提出", False),
+    ("2026-11-20T17:00+09:00", "2026-11-20T17:00-09:00 に提出", False),
+    # 別の時刻に付いたタイムゾーンを寄せ集めない
+    ("11/20 5pm JST", "11/20 5pm PST に確認し、11/21 5pm JST に提出", False),
+    ("6pm JST", "5pm JST, 6pm PST に提出", False),
+    # quote に無いタイムゾーンを足した期限は裏付けない。知らない略記も同じ
+    ("5pm JST", "5pm に提出", False),
+    ("2026-11-20 17:00Z", "2026-11-20 17:00 に提出", False),
+    ("5pm XYZ", "5pm JST に提出", False),
+    ("5pm XYZ", "5pm XYZ に提出", True),
+    ("5pm JST, 8am XYZ", "5pm JST に確認し、8am PST に提出", False),
+    ("5pm JST, 8am XYZ", "5pm JST, 8am XYZ に提出", True),
+    # 地名だけのタイムゾーンも、quote に無ければ・違えば落とす
+    ("5pm Tokyo", "5pm London に提出", False),
+    ("5pm Tokyo", "5pm Tokyo time に提出", True),
+    ("5pm New York", "5pm に提出", False),
+    ("17:00 Asia/Tokyo", "17:00 に提出", False),
+    ("17:00 Asia/Tokyo", "17:00 (Asia/Tokyo) に提出", True),
+    ("5:30 PM AoE", "5:30 PM に提出", False),
+    ("午後5時（米時間）", "午後5時に提出", False),
+    ("米東部時間の午後5時", "豪東部時間の午後5時に提出", False),
+    ("午後5時（米東部時間）", "米東部時間の午後5時に提出", True),
+    ("5pm JST Friday", "5pm JST on Friday に提出", True),
+    # 時刻の後ろに続く、タイムゾーンではない語は従来どおり
+    ("17時MTGまで", "17時のMTGまでに提出", True),
+    ("11/20 17:00 MTG", "11/20 17:00 の定例MTGに提出", True),
+    ("5pm EOD", "EOD, 5pm に提出", True),
+    ("5pm Friday", "5pm on Friday に提出", True),
+    # 換算はしない（同じ時差でも、書き方が違えば別の表現）
+    ("5pm JST", "5pm UTC+9 に提出", False),
+    # タイムゾーンの無い期限は、quote に付いていても従来どおり通す。時刻の範囲・時間の長さはタイムゾーンではない
+    ("午後5時", "日本時間の午後5時に提出", True),
+    ("10:00-11:00", "10:00から11:00に提出", True),
+    ("11/20 at 5pm sharp", "11/20 5pm に提出", True),
+    ("終了時間17時", "終了時間を17時にして提出", True),
+])
+def test_deadline_time_zone_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """期限の時刻にタイムゾーンが付いていれば、quote の同じ時刻にも同じものが付いていることを求める（段 5）。落とすと、「5pm PST」が「5pm JST」を裏付ける。"""
+    # Arrange
+    sid = "ffffffff-6666-4000-8000-000000000006"
+    text = f"鈴木さんが {quote}します"
+    evidence = {"quote": text, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(text)}}
+    item = {"task": "提出", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: text}))
+    # Assert
+    assert ("DEADLINE_NOT_IN_TRANSCRIPT" not in [reason for r in rejected for reason in r.reasons]) is supported
+
+
 def test_deadline_era_must_match_the_quote() -> None:
     """元号の付いた日付は元号まで 1 つの表現。quote の令和 8 年は deadline の平成 8 年の同じ月日を裏付けない（段 5）。"""
     # Arrange
@@ -15623,6 +15860,7 @@ async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, mo
 @pytest.mark.parametrize(("overlap", "stt_status", "released"), [
     (False, None, True), (True, None, False),
     (False, "processing", False),          # 判定の間に状態が変わっても、走っている STT のワーカーは止めない
+    (False, "handler", False),             # 行が消えた試行（STT の再実行・会議の削除）の推論も止めない
 ])
 async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
                                                                             overlap: bool, stt_status: str | None, released: bool) -> None:
@@ -15633,7 +15871,9 @@ async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx
         conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
                      "VALUES ('m','t','transcribed',0,16000,1,1,1)")
         conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
-        if stt_status is not None:
+        if stt_status == "handler":
+            ctx.stt_in_flight = 1
+        elif stt_status is not None:
             conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('stt','m','transcribe_chunk',?,1,1)",
                          (stt_status,))
     events: list[str] = []
@@ -17317,10 +17557,11 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | STT の結果をコミットした後・`finish_job` の前に落ちた試行は、回数切れでも回収せず、merge を止めない（§14） | `test_committed_transcribe_is_not_recovered_and_does_not_block_the_merge`、完了のイベントは `test_committed_transcribe_publishes_completion_even_when_finish_job_raises` |
 | Overlap は、前の Chunk の終わりが今の Chunk の始まりと一致するときだけ付ける（§16.4） | `test_transcribe_overlaps_only_with_audio_that_ends_where_the_chunk_starts` |
 | 作り直したジョブの番号（`creation_seq`）は、消した前のジョブより必ず大きい（§21.4） | `test_recreated_job_gets_a_larger_creation_seq` |
+| ジョブの `updated_at` は、時計が戻っても遷移のたびに必ず進む（§8・§21.4） | `test_every_job_transition_advances_updated_at_when_the_clock_goes_back` |
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
 | 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
 | 担当者は、quote に名前として現れるときだけ通す（ラテン文字の名前は語の境目で比べ、「token」の中の「Ken」・「in a」の「Ina」では通さない。日本語は部分文字列で比べ、「田中さん」の「田中」は通す。基本設計 §12.5 段 4） | `test_assignee_must_appear_as_a_name_in_the_quote` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・年度と月日が別の句にあるもの・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・年度と月日が別の句にあるもの・タイムゾーンの違う（または `quote` に無い）時刻・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote`、`test_deadline_time_zone_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | 反映した要約の版は、`null` で消し、省略で残す（§21.3） | `test_notes_put_distinguishes_null_from_an_omitted_summary_version` |
 | STT の再実行の途中で受け付けた要約の再生成は、再実行の merge の後に 1 回だけ走る（会議は `transcribing` のまま。前の版は読める。§14） | `test_summary_regeneration_waits_for_an_unfinished_rerun` |
@@ -17359,6 +17600,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | 大文字小文字だけが違う ID は、録音のディレクトリが同じになるときだけ断り、録音のディレクトリを共有する会議を消さない | `test_create_rejects_an_id_that_differs_only_in_case`、`test_create_accepts_a_case_variant_that_has_its_own_directory`、`test_delete_does_not_remove_recordings_shared_with_another_meeting` |
 | 設定値の検証・存在しない会議 | `test_settings_are_validated_and_model_can_be_reset_to_auto`、`test_exclude_failed_on_unknown_meeting_is_404` |
 | STT 実行中は要約を、要約の実行中は STT を lease しない（重ねてよいときを除く。ジョブが実際に読むモデルで決める） | `test_allowed_types_excludes_summary_while_stt_running`、`test_allowed_types_excludes_stt_while_summary_running`、`test_overlap_follows_the_model_the_job_will_load`、`test_waiting_job_does_not_block_overlap_before_it_can_run` |
+| 実行中のジョブの行が消えても・待機に戻っても（STT の再実行・会議の削除・lease 切れの回収）、推論が終わるまで STT と要約を重ねない（§13 `_run_handler`） | `test_exclusion_holds_until_the_handler_ends_even_if_its_row_vanishes`、`test_summary_that_cannot_overlap_starts_after_idle_workers_release` |
 | 待機中のワーカーが抱えるモデルも予算に数え、重ねない要約の前に手放す（§13） | `test_overlap_counts_a_model_left_in_an_idle_worker`、`test_summary_that_cannot_overlap_starts_after_idle_workers_release`、`test_pool_reports_and_releases_the_models_its_workers_hold` |
 | 外部通信ゼロ（モジュール規則・Ollama への要求はプロキシを通らない） | `test_httpx_only_in_allowed_modules`・`test_network_modules_only_in_allowed_modules`・`test_ollama_requests_do_not_go_through_a_configured_proxy` |
 | ワーカーは DB を触らない（どの import の形でも見つける） | `test_stt_worker_does_not_import_db`、`test_db_import_is_detected_in_every_form` |
