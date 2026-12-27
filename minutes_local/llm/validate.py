@@ -246,12 +246,13 @@ def parse_draft(content: str) -> MeetingSummaryDraft:
     """段 1〜2。"""
     try:
         data = json.loads(content)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:      # JSONDecodeError（ValueError の子）と、読み取りの上限（整数の桁数・入れ子の深さ）を超えた出力
         raise SchemaValidationError(f"not JSON: {e}") from e
     try:
         return MeetingSummaryDraft.model_validate(data)
     except ValidationError as e:
-        raise SchemaValidationError(f"schema mismatch: {e.errors()[:3]}") from e
+        # 入力（LLM の出力）は載せない。会議の中身が last_error に残り、深い入れ子では文字列にするだけで RecursionError になる
+        raise SchemaValidationError(f"schema mismatch: {e.errors(include_input=False)[:3]}") from e
 
 
 class SegmentIndex:
