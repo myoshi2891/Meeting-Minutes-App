@@ -469,6 +469,36 @@ def _phrase_in(phrase: str, quote: str) -> bool:
     return re.search(before + body + after, quote) is not None
 
 
+# ラテン文字（アクセント付きを含む。NFKC・小文字の後）と数字。名前がこの文字で始まる・終わるときだけ、外側にこの文字が続かないことを求める（_name_in）
+_LATIN_ALNUM = r"[a-z0-9\u00df-\u00f6\u00f8-\u024f\u1e00-\u1eff]"
+
+
+def _name_in(name: str, quote: str) -> bool:
+    """担当者の name が、quote に名前として現れるか（段 4）。
+
+    normalize は空白を落とすので、その形の部分文字列で比べると、「Ken」が「token」に、「Ina」が「in a」に当たる。区切りを空白で残した形（_spaced）で比べ、
+    ラテン文字の名前は、語の途中・語をまたいだ並びでは通さない（「Suzukiさん」「Ken's」は通る。日本語の文字と記号は語の境目）。
+    期限の _phrase_in は使わない（文字の間のどこにでも空白を許すので、「in a」が「Ina」に当たる）。
+    日本語は語の境目を文字から決められないので部分文字列で比べ（「田中」は「田中さん」に当たる）、日本語の文字の隣の空白・中黒の有無は問わない
+    （「田中 太郎」と「田中太郎」）。文の終わりでは分けない（分けると「Dr. Smith」が「Dr Smith」に当たらない）
+    """
+    s = _spaced(name).strip()
+    if s == "":
+        return False
+    latin = re.compile(_LATIN_ALNUM)
+    parts = [re.escape(s[0])]
+    for i in range(1, len(s)):
+        if s[i] == " ":
+            continue
+        gap = s[i - 1] == " "
+        before = s[i - 2] if gap else s[i - 1]      # _spaced は区切りの並びを空白 1 つにする
+        joiner = (" " if gap else "") if latin.match(before) and latin.match(s[i]) else " ?"
+        parts.append(joiner + re.escape(s[i]))
+    head = f"(?<!{_LATIN_ALNUM})" if latin.match(s[0]) else ""
+    tail = f"(?!{_LATIN_ALNUM})" if latin.match(s[-1]) else ""
+    return re.search(head + "".join(parts) + tail, _spaced(quote)) is not None
+
+
 def _resolved_span(span: EvidenceSpan, index: SegmentIndex) -> EvidenceSpan:
     """保存する根拠位置の segmentId を完全 ID にする（sourceSegmentIds と同じ形。位置はそのまま。§11.5）。
 
@@ -565,11 +595,11 @@ def validate(draft: MeetingSummaryDraft, index: SegmentIndex) -> tuple[MeetingSu
         # 担当者・期限は引用元セグメント全体ではなく quote に現れることを求める。
         # セグメント全体を根拠にすると、同じセグメントに出てくる別人の名前を
         # 担当者として書いた項目が通ってしまう（v4.0 §66.1 の典型的な失敗）
-        evidence = quote_norm
-        if a.assignee and normalize(a.assignee) not in evidence:
+        # どちらも正規化前の quote で比べる（語・句の境目を見る。_name_in・_deadline_supported）。根拠位置で落ちた（quote_norm が空）なら quote を根拠にしない
+        evidence = a.quote if quote_norm else ""
+        if a.assignee and not _name_in(a.assignee, evidence):
             reasons.append("ASSIGNEE_NOT_IN_TRANSCRIPT")            # 段 4（v4.0 §63）
-        # 期限は正規化前の quote で比べる（句の境目を見る。_deadline_supported）。根拠位置で落ちた（evidence が空）なら quote を根拠にしない
-        if a.deadline and not _deadline_supported(a.deadline, a.quote if evidence else ""):
+        if a.deadline and not _deadline_supported(a.deadline, evidence):
             reasons.append("DEADLINE_NOT_IN_TRANSCRIPT")            # 段 5
         if not quote_reasons and not _supported_by(a.task, quote_norm):
             reasons.append("CLAIM_NOT_SUPPORTED")

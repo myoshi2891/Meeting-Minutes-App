@@ -378,8 +378,10 @@ def mark_job_committed(conn: sqlite3.Connection, job_id: str, owner: str, attemp
 
     lease は外さない。続く Runner の finish_job（lease_owner と attempts の条件）がそのまま当たり、所要時間とモデル名を記録して
     lease を外す。finish_job の前にワーカーが落ちても、Sweeper（leased / processing だけを見る）はこの行を拾わないので、
-    コミット済みの結果を作り直さず、failed にもしない。使うのは STT（handle_transcribe。failed のジョブは merge を止める）と
-    要約（handle_summary）。要約では、その後に transcript の版が進んでも
+    コミット済みの結果を作り直さず、failed にもしない。使うのは STT（handle_transcribe。failed のジョブは merge を止める）・
+    merge（handle_merge。戻すと版だけが進み、要約まで終えた会議が transcribed に戻る）・要約（handle_summary）。
+    結果をコミットした merge は completed なので、その後に終わった撮り直し・手動 STT は、Runner の記録を待たずに
+    この行を消して merge を作り直せる（delete_finished_job）。要約では、その後に transcript の版が進んでも
     list_expired_stale_summaries が戻さない（戻すと、§12.7 で利用者の操作に限る「進んだ後の再生成」が自動で走る）
     """
     cur = conn.execute(

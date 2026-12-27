@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from ..config import Thresholds
 from ..db import repo
 from ..db.models import AudioChunk, Segment
-from .dedupe import Candidate, decide_pair
+from .dedupe import Candidate, Decision, decide_pair
 from .normalize import normalize, normalize_words, segment_refs
 
 
@@ -47,6 +47,14 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
     （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
     cands = sorted(_candidates(segments, chunks or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
+    dropped: list[tuple[Candidate, Candidate]] = []      # 外した順の（外した行, 代わりに残した行）
+
+    def decide(a: Candidate, b: Candidate) -> Decision:
+        if chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms):
+            return "keep_both"
+        return decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
+                           containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
             continue
@@ -54,15 +62,24 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            if reason[b.id] != "kept" or (chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms)):
+            if reason[b.id] != "kept":
                 continue
-            d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
-                            containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+            d = decide(a, b)
             if d == "keep_a":
                 reason[b.id] = f"dup_of:{a.id}"
+                dropped.append((b, a))
             elif d == "keep_b":
                 reason[a.id] = f"dup_of:{b.id}"
+                dropped.append((a, b))
                 break
+    # 代わりに残した行が、後で別の行に置き換わっていれば、外した行を見直す。置き換えた行の重複とは限らない（同じ Chunk の別の発話など）ので、
+    # 外したままにすると、その発話がどの行にも残らない。残っている行のどれかの重複なら外したまま（指す先だけを変える）、どれとも重複しなければ残す。
+    # 後に外した行から見る（代わりの行が見直しで戻れば、その重複は外したままでよい）。残した行はもう外さないので、1 回で終わる
+    for lost, winner in reversed(dropped):
+        if reason[winner.id] == "kept":
+            continue
+        cover = next((k for k in cands if reason[k.id] == "kept" and decide(lost, k) != "keep_both"), None)
+        reason[lost.id] = "kept" if cover is None else f"dup_of:{cover.id}"
     return reason
 
 

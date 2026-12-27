@@ -158,9 +158,9 @@ class JobRunner:
                     # 作った merge は下で流す（流さないと lease されるまで pending の行がイベントに出ない）
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id)
                 if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
-                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
-                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
-                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # merge の書き込みのコミット後に置いた撮り直しは、この merge では入れ替わっていない。handle_merge が結果と一緒に
+                    # completed にする（repo.mark_job_committed）ので、撮り直しの完了がこの行を消して merge を作り直し、ok は False になる。
+                    # ここには来ないはずだが、入れ替え待ちを残したまま終えないよう、念のため作り直す。
                     # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
@@ -170,11 +170,11 @@ class JobRunner:
                 if followup is not None:
                     events += self._job_events(conn, followup)
         except Exception:
-            # STT と要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # STT・merge・要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が processing・summarizing のまま止まる）。
             # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
             # 失敗は隠さず、そのまま送出する
-            if job.job_type in ("transcribe_chunk", "synthesize_minutes"):
+            if job.job_type in ("transcribe_chunk", "merge_transcript", "synthesize_minutes"):
                 self._publish_job(job.id)
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
@@ -321,7 +321,7 @@ class JobRunner:
             self.ctx.events.publish(meeting_id, event)
 
     def _publish_job(self, job_id: str) -> None:
-        """コミットの後に読み直して流す。ハンドラが結果（STT・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
+        """コミットの後に読み直して流す。ハンドラが結果（STT・merge・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
         経路（_execute）だけが使う。その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
         try:
             with self.ctx.db.read() as conn:

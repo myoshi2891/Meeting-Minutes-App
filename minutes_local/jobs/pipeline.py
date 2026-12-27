@@ -175,13 +175,13 @@ def restart_unreadable_jobs(conn: sqlite3.Connection, chunk_id: str) -> list[str
 def rerun_merge_for_staged(conn: sqlite3.Connection, job: Job) -> str | None:
     """failed で確定した merge の後に、入れ替え待ちの撮り直しを公開する merge を作る。戻り値は作った merge の id（作らなければ None）。
 
-    merge の書き込み（入れ替えと版）をコミットした後・finish_job の前に lease が切れ、Sweeper が回数切れで failed にすることがある。
-    その間（processing）にコミットした撮り直しは staged に置かれ（handle_transcribe）、Runner が merge の完了を記録するときに
-    作り直す merge が入れ替える前提だが、完了は記録されない。failed の行が一意制約で ensure_merge_job を止めるので、
-    作り直さないと利用者が merge を再試行するまで撮り直しは公開されない。
+    merge の実行中（processing。書き込みの前）にコミットした撮り直しは staged に置かれ（handle_transcribe）、その merge が入れ替える前提だが、
+    merge が書き込みの前に落ち続けて（Sweeper の回数切れ）・失敗して failed になると入れ替わらない。failed の行が一意制約で
+    ensure_merge_job を止めるので、作り直さないと利用者が merge を再試行するまで撮り直しは公開されない。
+    書き込みをコミットした merge はここに来ない（handle_merge が一緒に completed にする。repo.mark_job_committed）。
     作るのは、この merge が終わる前に置いた撮り直しがあるときだけ（stage_replacement が控えた merge の id。
     has_replacements_staged_during）。前後は時刻ではなく id で決める（同じミリ秒・時計の巻き戻しでも取り違えない）。
-    書き込みの前に落ち続けて回数切れになった merge もこれに当たり 1 度は作り直すが、撮り直しが控えたのは前の行の id なので、
+    1 度は作り直すが、撮り直しが控えたのは前の行の id なので、
     作り直した行も落ちて回数切れになれば作らない（落ち続ける merge を際限なく作り直さない。§8 fail_exhausted_expired の意図）。
     作り直した行も回数切れになったら、自動では作り直さない（has_replacements_staged_during が一致しない）。入れ替え待ちは staged に
     残り、transcript は前の版のまま待つ（受け入れた遅れ。失われはしない）。公開するのは、利用者による failed の merge の再試行か、後の

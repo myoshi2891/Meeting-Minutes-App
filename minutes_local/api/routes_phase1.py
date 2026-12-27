@@ -10,6 +10,9 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -22,6 +25,7 @@ from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from ..jobs import pipeline
 from ..jobs.context import AppContext
+from ..jobs.handlers import _read_off_loop
 from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, sync_directories, write_atomic
 from .common import error_body, get_ctx, same_directory
 from .routes_jobs import job_events
@@ -33,6 +37,10 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 # finalize 前の状態。これ以外の会議には新しい Chunk を足さず、確定値も書き換えない
 OPEN_STATUSES = ("created", "recording", "finalizing")
+# PUT が登録済みの録音を書き込みロックの中で確かめ直す読み取りの上限（秒）と枠（_recheck_under_lock）。上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と
+# 同じで、ブラウザの PUT の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠は読み取りのスレッドが終わるまで返らず、ジョブの枠とは分ける
+PUT_RECHECK_TIMEOUT_S = 10.0
+_put_recheck_slots = threading.BoundedSemaphore(2)
 
 
 class CreateMeetingRequest(BaseModel):
@@ -333,7 +341,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
                 if e.errno == errno.ENOSPC:
                     return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
                 raise
-        elif not await asyncio.to_thread(pipeline.chunk_file_intact, ctx.settings.data_dir, registered):
+        elif not await _recheck_under_lock(partial(pipeline.chunk_file_intact, ctx.settings.data_dir, registered), registered.id):
             # 待つ間に同じ内容が登録された。200 を返すのは録音があるときだけなので、無い・壊れていれば書き戻す（上の再送と同じ）
             failed = _restore_chunk_file(ctx, conn, registered, data)
             if failed is not None:
@@ -359,6 +367,17 @@ def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
     """トランザクションの中で確定した job イベント（routes_jobs.job_events）を、コミットの後に流す。"""
     for target, event in events:
         ctx.events.publish(target, event)
+
+
+async def _recheck_under_lock(check: Callable[[], bool], what: str) -> bool:
+    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は全体を読む照合）。
+
+    ロックの中で読むのは、確かめてから応答・書き戻しをするまでに、削除や別の修復を割り込ませないため。読み取りが止まる（取り外し中の記憶装置など）と、
+    ロックを待つ書き込み（ほかの PUT・ジョブの記録・lease の延長）がすべて止まるので、PUT_RECHECK_TIMEOUT_S で打ち切る。
+    打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
+    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）
+    """
+    return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
 
 
 def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:

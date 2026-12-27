@@ -172,12 +172,13 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None,
+                         timeout_s: float | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
-    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    timeout_s（省略すれば CHUNK_READ_TIMEOUT_S）で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（slots。省略すればジョブの _read_slots、起動時の照合は sweeper._resume_read_slots、PUT の確かめ直しは routes_phase1._put_recheck_slots）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする
     （枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。ReadSlotBusyError は TIMEOUT として記録し、
     回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、無事なファイルのジョブを回数切れにしない）。
@@ -186,6 +187,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
     slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
+    limit_s = CHUNK_READ_TIMEOUT_S if timeout_s is None else timeout_s
     if not slots.acquire(blocking=False):
         raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:
@@ -196,7 +198,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     future.add_done_callback(lambda _f: slots.release())
     read = asyncio.wrap_future(future)
     try:
-        done, _pending = await asyncio.wait({read}, timeout=CHUNK_READ_TIMEOUT_S)
+        done, _pending = await asyncio.wait({read}, timeout=limit_s)
     except BaseException:
         read.cancel()   # 呼び出し側の取り消し。読み取りのスレッドは止められないので、結果を捨てる
         raise
@@ -205,7 +207,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
         # 上限の後に Future の状態を見ると、直後に失敗で終わった読み取りの OSError（TimeoutError を含む）を投げ直し、
         # 呼び出し側の except OSError が打ち切りを読めないファイルとして確かめ直しへ進めてしまう
         read.cancel()   # 後から終わった結果・例外は捨てる（取り出されない例外の警告を出さない）
-        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}")
+        raise JobTimeoutError(f"chunk read exceeded {limit_s:.0f}s: {what}")
     # 上限の前に終わった。読み取り自体の例外（InvalidWavError・OSError。ETIMEDOUT の TimeoutError も）はそのまま投げ直す
     return read.result()
 
@@ -334,9 +336,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         current = repo.get_chunk(conn, chunk.id)
         # STT の再実行（§12 request_rerun_stt）は Chunk を pending に戻すが、前の行は消さない。merge を通った行があれば撮り直しと同じ扱い
         replaced = current is not None and (current.stt_status == "completed" or repo.has_merged_segments(conn, chunk.id))
-        # 実行中（leased / processing）の merge があれば、初めての完了（手動 STT。§21 transcribe_silent_chunk）でも staged に置く。
-        # その merge の書き込みの後にコミットすると版に入らず、ensure_merge_job も一意制約で merge を作れない。
-        # staged なら、Runner が merge の完了を記録するときに入れ替え待ち（has_replacements）を見て作り直す
+        # まだ書き込んでいない実行中（leased / processing）の merge があれば、初めての完了（手動 STT。§21 transcribe_silent_chunk）でも staged に
+        # 置く。その merge が版を上げるのと同じトランザクションで入れ替え、失敗して failed になっても、入れ替え待ちを見て作り直せる
+        # （pipeline.rerun_merge_for_staged）。書き込みをコミットした merge は completed なのでここでは数えず、下の delete_finished_job で消して作り直す
         merge_running = repo.count_jobs(conn, chunk.meeting_id, "merge_transcript", ["leased", "processing"]) > 0
         if replaced or merge_running:
             # 前の結果は公開中の版（merged_version）に載っていることがある。ここで消すと、作り直す merge がコミットするまで
@@ -383,7 +385,15 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
         created = pipeline.on_merge_completed(conn, job.meeting_id)
+        # ジョブも同じトランザクションで completed にする（STT・要約と同じ。lease は Runner の finish_job が外す）。finish_job の前にワーカーが落ちて
+        # Sweeper が merge を戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）
+        repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        committed = repo.get_job(conn, job.id)
     ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
+    # コミットした行をここで流す。この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直す
+    # （repo.delete_finished_job）。消えた行の完了は Runner からは流れず、画面の merge が processing のまま残る
+    if committed is not None:
+        ctx.events.publish(job.meeting_id, {"type": "job", "job": committed.model_dump()})
     # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
     if created is not None:
         _publish_created_job(ctx, created)
