@@ -1638,9 +1638,9 @@ class JobRunner:
                     # 作ったジョブは下で流す（流さないと lease されるまで pending の行がイベントに出ない）
                     followup = pipeline.ensure_merge_job(conn, job.meeting_id, self.ctx.diarization_active)
                 if ok and job.job_type == "merge_transcript" and repo.has_replacements(conn, job.meeting_id):
-                    # merge の書き込みのコミット後・この完了の記録の前（processing の間）にコミットした撮り直しは、この merge では
-                    # 入れ替わっていない。handle_transcribe の delete_finished_job は processing の行を消さず、ensure_merge_job も
-                    # 一意制約で作れないので、完了を記録した今、作り直す（作らないと撮り直しは次の merge まで公開されない）。
+                    # merge の書き込みのコミット後に置いた撮り直しは、この merge では入れ替わっていない。handle_merge が結果と一緒に
+                    # completed にする（repo.mark_job_committed）ので、撮り直しの完了がこの行を消して merge を作り直し、ok は False になる。
+                    # ここには来ないはずだが、入れ替え待ちを残したまま終えないよう、念のため作り直す。
                     # 消す前に完了を記録した行を控える。消した後は行を引けず、完了のイベントが流れない
                     removed = repo.get_job(conn, job.id)
                     repo.delete_finished_job(conn, job.meeting_id, "merge_transcript")
@@ -1652,11 +1652,11 @@ class JobRunner:
                 if followup is not None:
                     events += self._job_events(conn, followup)
         except Exception:
-            # STT と要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
+            # STT・merge・要約は、ハンドラが結果と一緒に completed をコミット済み（repo.mark_job_committed）。この記録が失敗しても行は
             # Sweeper の対象にならず、ここで流さないと完了のイベントがどこからも流れない（画面が processing・summarizing のまま止まる）。
             # このトランザクションはロールバックしたので、中で読んだ行は使えず、読み直した行を流す（_publish_job）。
             # 失敗は隠さず、そのまま送出する
-            if job.job_type in ("transcribe_chunk", "synthesize_minutes"):
+            if job.job_type in ("transcribe_chunk", "merge_transcript", "synthesize_minutes"):
                 self._publish_job(job.id)
             raise
         # どちらもコミットの後に流す（コミット前に流すと、購読側が読み直したときに行がまだない・ロールバックで消える）
@@ -1821,7 +1821,7 @@ class JobRunner:
             self.ctx.events.publish(meeting_id, event)
 
     def _publish_job(self, job_id: str) -> None:
-        """コミットの後に読み直して流す。ハンドラが結果（STT・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
+        """コミットの後に読み直して流す。ハンドラが結果（STT・merge・要約の完了、録音を読めなかった失敗）をコミットした後に、Runner の記録が失敗した
         経路（_execute）だけが使う。その記録のトランザクションはロールバックしたので、中で読んだ行は使えない。"""
         try:
             with self.ctx.db.read() as conn:
@@ -2377,7 +2377,7 @@ from dataclasses import dataclass
 from ..config import Thresholds
 from ..db import repo, repo_phase3
 from ..db.models import AudioChunk, Segment
-from .dedupe import Candidate, decide_pair
+from .dedupe import Candidate, Decision, decide_pair
 from .echo import detect_echo
 from .normalize import normalize, normalize_words, segment_refs
 
@@ -2417,6 +2417,14 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
     （渡さなければ、どの Chunk の間も比べ、先に始まる側を残す）。"""
     cands = sorted(_candidates(segments, chunks or {}), key=lambda c: (c.start_ms, c.end_ms, c.id))
     reason: dict[str, str] = {c.id: "kept" for c in cands}
+    dropped: list[tuple[Candidate, Candidate]] = []      # 外した順の（外した行, 代わりに残した行）
+
+    def decide(a: Candidate, b: Candidate) -> Decision:
+        if chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms):
+            return "keep_both"
+        return decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
+                           containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+
     for i, a in enumerate(cands):
         if reason[a.id] != "kept":
             continue
@@ -2424,15 +2432,24 @@ def resolve_source(segments: list[Segment], th: Thresholds, chunks: Mapping[str,
             b = cands[j]
             if b.start_ms > a.end_ms + th.merge_window_ms:
                 break
-            if reason[b.id] != "kept" or (chunks is not None and not _near_shared_boundary(a, b, chunks, th.merge_window_ms)):
+            if reason[b.id] != "kept":
                 continue
-            d = decide_pair(a, b, overlap_ratio=th.merge_time_overlap_ratio, text_similarity=th.merge_text_similarity,
-                            containment_min=th.merge_containment_min_ratio, containment_max=th.merge_containment_max_ratio)
+            d = decide(a, b)
             if d == "keep_a":
                 reason[b.id] = f"dup_of:{a.id}"
+                dropped.append((b, a))
             elif d == "keep_b":
                 reason[a.id] = f"dup_of:{b.id}"
+                dropped.append((a, b))
                 break
+    # 代わりに残した行が、後で別の行に置き換わっていれば、外した行を見直す。置き換えた行の重複とは限らない（同じ Chunk の別の発話など）ので、
+    # 外したままにすると、その発話がどの行にも残らない。残っている行のどれかの重複なら外したまま（指す先だけを変える）、どれとも重複しなければ残す。
+    # 後に外した行から見る（代わりの行が見直しで戻れば、その重複は外したままでよい）。残した行はもう外さないので、1 回で終わる
+    for lost, winner in reversed(dropped):
+        if reason[winner.id] == "kept":
+            continue
+        cover = next((k for k in cands if reason[k.id] == "kept" and decide(lost, k) != "keep_both"), None)
+        reason[lost.id] = "kept" if cover is None else f"dup_of:{cover.id}"
     return reason
 
 
@@ -3796,7 +3813,7 @@ def _ownership_denied(path: str, user_id: str, ctx: AppContext) -> bool:
 
 Phase 2 と同じく、作成は、大文字小文字だけが違う ID の会議と録音のディレクトリが同じ実体になるときに断り（比べるのは利用者の階層なので、別の利用者の会議とは重ならない）、PUT は本文を受け取る前に見た会議の行（世代）のままかを確かめ、確定は照合の後もファイルが残っているかを確かめる（Phase 2 §21.2）。確定の直前に欠けていた Chunk は `missing` にしてから 409 を返し、`GET /chunks` が `registered=false` を返してブラウザに再送させる（§2.4 逆同期）。作成と削除で比べる録音のディレクトリは、どちらも所有者の階層（`recordings/{userId}/{meetingId}/`）で作る。
 
-登録済み Chunk の再送も Phase 2 と同じく、照合（スレッド）の後に書き込みロックの中で会議の世代・Chunk の行・録音の有無を確かめ直してから `200` を返す（`_settle_registered_chunk`。待つ間に同じ内容が登録された PUT も同じ関数を通る。録音が無事なら、ディレクトリを同期してから返すのも Phase 2 と同じ）。Phase 3 に固有なのは圧縮で、照合の間に圧縮が WAV を別のファイルへ切り替えることがある。ロックの前に照合できなかった・照合したファイルが今の行と違うときは、今の行のファイルをもう一度照合し、無事なら書き戻さない（圧縮済みの Chunk を WAV に戻さない）。書き戻すときは WAV のパスへ書いて行を `codec='wav'` に戻し、圧縮済みのパスへ WAV を書かない。
+登録済み Chunk の再送も Phase 2 と同じく、照合（スレッド）の後に書き込みロックの中で会議の世代・Chunk の行・録音の有無を確かめ直してから `200` を返す（`_settle_registered_chunk`。待つ間に同じ内容が登録された PUT も同じ関数を通る。録音が無事なら、ディレクトリを同期してから返すのも Phase 2 と同じ）。Phase 3 に固有なのは圧縮で、照合の間に圧縮が WAV を別のファイルへ切り替えることがある。ロックの前に照合できなかった・照合したファイルが今の行と違うときは、今の行のファイルをもう一度照合し、無事なら書き戻さない（圧縮済みの Chunk を WAV に戻さない）。ロックの中の照合は、Phase 2 と同じく `PUT_RECHECK_TIMEOUT_S` で打ち切る（`_recheck_under_lock`。圧縮済みの Chunk の復号も含む）。打ち切ったら、ロックを手放して `500` を返し、書き戻さない。書き戻すときは WAV のパスへ書いて行を `codec='wav'` に戻し、圧縮済みのパスへ WAV を書かない。
 
 ```python
 # minutes_local/api/routes_phase1.py
@@ -3811,6 +3828,9 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -3823,6 +3843,7 @@ from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from ..jobs import live, pipeline
 from ..jobs.context import AppContext
+from ..jobs.handlers import _read_off_loop
 from ..storage.files import (InvalidWavError, chunk_relative_path, meeting_dir, parse_wav_header, read_pcm, sha256_hex,
                              sync_directories, write_atomic)
 from ..storage.rebuild import write_meeting_json
@@ -3836,6 +3857,10 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 # finalize 前の状態。これ以外の会議には新しい Chunk を足さず、確定値も書き換えない
 OPEN_STATUSES = ("created", "recording", "finalizing")
+# PUT が登録済みの録音を書き込みロックの中で確かめ直す読み取りの上限（秒）と枠（_recheck_under_lock）。上限はジョブの確かめ直し（handlers.VAD_RECHECK_TIMEOUT_S）と
+# 同じで、ブラウザの PUT の期限（30 秒）より短い。普段はロックの中なので 1 件ずつ。枠は読み取りのスレッドが終わるまで返らず、ジョブの枠とは分ける
+PUT_RECHECK_TIMEOUT_S = 10.0
+_put_recheck_slots = threading.BoundedSemaphore(2)
 
 
 class CreateMeetingRequest(BaseModel):
@@ -4160,6 +4185,17 @@ def _publish(ctx: AppContext, events: list[tuple[str, dict[str, Any]]]) -> None:
         ctx.events.publish(target, event)
 
 
+async def _recheck_under_lock(check: Callable[[], bool], what: str) -> bool:
+    """登録済みの録音が無事かを、書き込みロックの中で確かめ直す（check は全体を読む照合）。
+
+    ロックの中で読むのは、確かめてから応答・書き戻しをするまでに、削除や別の修復を割り込ませないため。読み取りが止まる（取り外し中の記憶装置など）と、
+    ロックを待つ書き込み（ほかの PUT・ジョブの記録・lease の延長）がすべて止まるので、PUT_RECHECK_TIMEOUT_S で打ち切る。
+    打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
+    成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）
+    """
+    return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
+
+
 async def _settle_registered_chunk(ctx: AppContext, conn: sqlite3.Connection, meeting: Meeting, chunk: AudioChunk, data: bytes,
                                    checked: bool) -> AudioChunk | JSONResponse:
     """登録済みの Chunk の録音が確かにある状態にして、その行を返す。書き込みロックの中で呼ぶ。data は同じ内容（呼び出し側が sha256 の一致を確かめた）。
@@ -4171,7 +4207,7 @@ async def _settle_registered_chunk(ctx: AppContext, conn: sqlite3.Connection, me
     if checked:
         present = not await asyncio.to_thread(pipeline.missing_chunk_files, ctx.settings.data_dir, [chunk])
     else:
-        present = await asyncio.to_thread(_stored_chunk_intact, ctx, chunk)
+        present = await _recheck_under_lock(partial(_stored_chunk_intact, ctx, chunk), chunk.id)
     if present:
         failed = await _sync_stored(ctx, chunk.local_path)       # 書き直さずに成功を返す前に同期する（Phase 2 §21.2）
         if failed is not None:
@@ -4954,14 +4990,15 @@ def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
     return future
 
 
-async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None) -> _T:
+async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.BoundedSemaphore | None = None,
+                         timeout_s: float | None = None) -> _T:
     """ジョブの音声の読み取り（sha256 の照合・復号を含む）を、イベントループの外のデーモンのスレッドで行う。
 
     ループで読むと、止まった記憶装置（取り外し中など）の読み取りが API・SSE・heartbeat まで止める。
     fn はループと共有するもの（ctx.db.read() の _read_conn など）を使わない。止まった fn がそれを握ると、ループ側が待ってループごと止まる
     （read_chunk_pcm の行の読み直しは専用の接続。_lookup_chunk_isolated）。
-    CHUNK_READ_TIMEOUT_S で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
-    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots、起動時の照合は Phase 2 の sweeper._resume_read_slots）は読み取りのスレッドが実際に終わったときに返す。
+    timeout_s（省略すれば CHUNK_READ_TIMEOUT_S）で打ち切って JobTimeoutError（TIMEOUT。Runner が再試行する）にする。無事か分からないので missing にしない。
+    枠（slots。省略すれば確定のジョブの _read_slots。Live STT は _live_read_slots、圧縮は _compress_read_slots、起動時の照合は Phase 2 の sweeper._resume_read_slots、PUT の確かめ直しは routes_phase1._put_recheck_slots）は読み取りのスレッドが実際に終わったときに返す。
     枠が無ければ読み取りを始めずに ReadSlotBusyError にする（枠が空くのを待たない。待つと、止まった読み取りが枠を占める間、待つ Runner も止まる）。
     ReadSlotBusyError は TIMEOUT として記録し、回数（max_attempts）を使わずに 5 分ごとに再試行する（ジョブのファイルを読んでいないので、
     無事なファイルのジョブを回数切れにしない。確定のジョブ・Live STT・圧縮のどの枠でも同じ。ただし STT が Overlap に使う前の Chunk の読み取りは、
@@ -4969,6 +5006,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     無いときは回数を使う（そのジョブのファイルは最初の読み取りで読めなかった）。fn の例外（InvalidWavError・OSError）はそのまま投げ直す
     """
     slots = _read_slots if slots is None else slots   # 返す先を取った時点のものに固定する
+    limit_s = CHUNK_READ_TIMEOUT_S if timeout_s is None else timeout_s
     if not slots.acquire(blocking=False):
         raise ReadSlotBusyError(f"chunk read skipped: all read workers are busy ({what})")
     try:
@@ -4979,7 +5017,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     future.add_done_callback(lambda _f: slots.release())
     read = asyncio.wrap_future(future)
     try:
-        done, _pending = await asyncio.wait({read}, timeout=CHUNK_READ_TIMEOUT_S)
+        done, _pending = await asyncio.wait({read}, timeout=limit_s)
     except BaseException:
         read.cancel()   # 呼び出し側の取り消し。読み取りのスレッドは止められないので、結果を捨てる
         raise
@@ -4988,7 +5026,7 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
         # 上限の後に Future の状態を見ると、直後に失敗で終わった読み取りの OSError（TimeoutError を含む）を投げ直し、
         # 呼び出し側の except OSError が打ち切りを読めないファイルとして確かめ直しへ進めてしまう
         read.cancel()   # 後から終わった結果・例外は捨てる（取り出されない例外の警告を出さない）
-        raise JobTimeoutError(f"chunk read exceeded {CHUNK_READ_TIMEOUT_S:.0f}s: {what}")
+        raise JobTimeoutError(f"chunk read exceeded {limit_s:.0f}s: {what}")
     # 上限の前に終わった。読み取り自体の例外（InvalidWavError・OSError。ETIMEDOUT の TimeoutError も）はそのまま投げ直す
     return read.result()
 
@@ -5285,8 +5323,8 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # トランザクションでジョブも完了にするので、今は起きない）と、STT の再実行（request_rerun_stt。前の行を残して pending に戻す）。再実行では、分離が有効なら
         # その後の分離が話者の無い segments に前のラベルへ合わせて付ける（handle_diarize の作り直しの経路）
         previous = repo_phase3.segments_of_chunk(conn, chunk.id) if replaced else []
-        # 実行中の merge があれば、初めての完了（手動 STT）でも staged に置く。その merge の書き込みの後にコミットすると版に入らず、
-        # 一意制約で merge も作れない。Runner が merge の完了で入れ替え待ちを見て作り直す（Phase 2 §12 handle_transcribe）。
+        # まだ書き込んでいない実行中の merge があれば、初めての完了（手動 STT）でも staged に置く。書き込みをコミットした merge は completed なので
+        # 数えず、下の delete_finished_job で消して作り直す（Phase 2 §12 handle_transcribe）。
         # 話者分離を作り直すとき（初めての完了）は、on_transcribe_completed が実行中の merge の行を消す（書く前なら書かせない）。
         # 分離は staged 行にも話者を付け、その完了後の merge が入れ替える
         merge_running = repo.count_jobs(conn, chunk.meeting_id, "merge_transcript", ["leased", "processing"]) > 0
@@ -5673,7 +5711,13 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         repo_phase3.save_language_ratio(conn, job.meeting_id, repo_phase3.language_ratio(conn, job.meeting_id))
         created = pipeline.on_merge_completed(conn, job.meeting_id)
         repo.record_metric(conn, "merge_echo", report.echo, meeting_id=job.meeting_id)
+        # ジョブも同じトランザクションで completed にする（STT・要約と同じ。Phase 2 §20 handle_merge）
+        repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
+        committed = repo.get_job(conn, job.id)
     ctx.events.publish(job.meeting_id, {"type": "transcript_version", "transcriptVersion": report.transcript_version})
+    # この後・Runner の完了の記録の前に終わった撮り直し・手動 STT は、completed のこの行を消して merge を作り直すので、ここで流す（Phase 2 §20）
+    if committed is not None:
+        ctx.events.publish(job.meeting_id, {"type": "job", "job": committed.model_dump()})
     # 作った要約もコミットの後に流す（handle_transcribe の merge と同じ。流さないと lease されるまでイベントに出ない）
     if created is not None:
         _publish_created_job(ctx, created)
@@ -8552,7 +8596,7 @@ import sqlite3
 import sys
 import threading
 import types
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from pathlib import Path
 
 import httpx
@@ -8568,6 +8612,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.prompts import MIXED_NOTE_JA, SYSTEM_EN, SYSTEM_JA
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.storage import models_dir
+from minutes_local.storage.model_lock import model_files_lock
 from minutes_local.stt.language import FakeLanguageDetector, FasterWhisperLanguageDetector, LanguageGuess, resolve_chunk_language
 from tests.conftest import create_meeting, finalize, put_chunk, sine_pcm
 
@@ -8591,12 +8636,21 @@ def test_model_is_not_replaced_while_language_detection_loads_it(tmp_path: Path,
         (final / fname).write_bytes(b"old")
         (staging / fname).write_bytes(b"new")
     publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
+    at_lock = threading.Event()          # 置き換えがロックまで来たことを確かめてから、待っているかを見る（Phase 2 test_stt_runtime.py と同じ）
+
+    def announced(models: Path, name: str, *, exclusive: bool) -> AbstractContextManager[None]:
+        at_lock.set()
+        return model_files_lock(models, name, exclusive=exclusive)
+    monkeypatch.setattr(models_dir, "model_files_lock", announced)
     read: list[bytes] = []
+    waiting: list[bool] = []
 
     def slow_model(path: str, **_: object) -> object:
         read.append((Path(path) / "config.json").read_bytes())
         publisher.start()
+        assert at_lock.wait(5)
         publisher.join(timeout=0.5)      # 置き換えが読み込みを待たなければ、ここで終わる
+        waiting.append(publisher.is_alive())
         read.append((Path(path) / "model.bin").read_bytes())
         return object()
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=slow_model))
@@ -8604,7 +8658,8 @@ def test_model_is_not_replaced_while_language_detection_loads_it(tmp_path: Path,
     FasterWhisperLanguageDetector(tmp_path, "tiny", "int8")._load()
     publisher.join(timeout=5)
     # Assert
-    assert read == [b"old", b"old"] and (final / "model.bin").read_bytes() == b"new"
+    assert waiting == [True] and read == [b"old", b"old"]
+    assert (final / "model.bin").read_bytes() == b"new"
 
 
 async def test_auto_detects_per_chunk_and_mixed_summary_language(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner,
@@ -10686,7 +10741,9 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | 見放したスレッドが枠を持つ間に来た・待っている分離は、待たずに `failed` にして merge へ進む。STT は止めず、枠が空いて STT と重なるなら `pending` に戻す（§9 `allowed_types`・§21 `_acquire_diarize_slot`） | `test_pending_diarize_fails_over_to_merge_while_an_abandoned_thread_holds_the_slot`、`test_diarize_waiting_for_the_slot_gives_up_when_its_holder_is_abandoned`、`test_diarize_returns_to_pending_when_the_slot_frees_up_while_stt_is_running` |
 | STT と分離の時間切れの係数は、区分ではなく実行デバイスで選ぶ（Apple Silicon は `gpu_*` でも CPU。§21 `handle_transcribe`・`_diarize_timeout_s`） | `test_stt_timeout_follows_device_not_tier`（Phase 2）、`test_diarize_timeout_follows_provider_device_not_tier`、長さは `test_diarize_timeout_counts_gaps_in_each_source_timeline` |
 | 分離の読み込みは、Chunk ごとにその source の残りの上限を渡し、上限を超える音声は全量を PCM にする前に断る（読む量を WAV はヘッダ + PCM、圧縮ファイルは最悪の符号化の大きさ `max_encoded_bytes` で止め、圧縮ファイルはさらに上限 + 1 サンプルで止めた復号で判定。§16 `read_pcm`・§21 `_load_and_diarize`） | `test_read_pcm_rejects_audio_longer_than_limit_before_decoding_all`、`test_read_pcm_bounds_compressed_file_read_before_decoding`、`test_flac_worst_case_bound_admits_incompressible_audio`、`test_diarize_reads_each_chunk_within_remaining_timeline_budget` |
-| merge が書き込みをコミットした後に回数切れで failed になっても、その merge が終わる前に置いた撮り直しは作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§8 `rerun_merge_for_staged`。Phase 2 のテストを Phase 3 の pipeline で実行） | `test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`（Phase 2 §23） |
+| 書き込みをコミットした merge は、同じトランザクションで `completed` にするので回収しない。その後に終わった撮り直しと、書き込みの前に failed になった merge の実行中に置いた撮り直しは、作り直した merge が公開する（同じミリ秒でも）。落ち続ける merge は際限なく作り直さない（§8 `rerun_merge_for_staged`・§21 `handle_merge`。Phase 2 のテストを Phase 3 の pipeline で実行） | `test_committed_merge_is_not_recovered_and_does_not_reopen_the_meeting`、`test_committed_merge_expiring_after_staged_retry_schedules_followup_merge`、`test_merge_failing_without_commit_is_not_recreated_endlessly`（Phase 2 §23） |
+| 登録済みの録音を書き込みロックの中で照合する読み取り（復号を含む）が止まったら、上限で打ち切ってロックを手放し、`500` を返す（成功も書き戻しもしない。§20.2 `_recheck_under_lock`） | Phase 2 `test_phase1_server_compat.py` の `test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_write_lock`（Phase 3 の routes でも通る） |
+| 重複として残した行が別の行に置き換わったら、外した行を見直す（§14 `resolve_source`） | Phase 2 `test_overlap_and_merge.py` の `test_rows_dropped_for_a_replaced_row_are_reconsidered`・`test_separate_utterance_survives_the_merge_when_its_cover_is_replaced`（Phase 3 の merger でも通る） |
 | 分離失敗 / モデル未配置 / プロセスごと落ち続けても merge へ | `test_diarize_failure_does_not_block_merge`、`test_diarize_model_missing_does_not_wait`、`test_diarize_that_keeps_crashing_does_not_block_merge` |
 | 実 Provider：無音 Chunk を挟んでも話者区間の時刻がずれない、上限は `max_speakers`、一時ファイルはデータディレクトリの中 | `test_assemble_timeline_pads_gaps_with_silence`、`test_pyannote_provider_keeps_absolute_time_across_skipped_chunk`、`test_speaker_after_silent_chunk_is_not_shifted` |
 | エコー除去（英語は単語単位で比べる） | `test_echo_from_system_is_dropped_on_mic`、`test_english_echo_is_compared_by_words` |
