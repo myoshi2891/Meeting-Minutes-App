@@ -480,6 +480,7 @@ async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, mo
 @pytest.mark.parametrize(("overlap", "stt_status", "released"), [
     (False, None, True), (True, None, False),
     (False, "processing", False),          # 判定の間に状態が変わっても、走っている STT のワーカーは止めない
+    (False, "handler", False),             # 行が消えた試行（STT の再実行・会議の削除）の推論も止めない
 ])
 async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
                                                                             overlap: bool, stt_status: str | None, released: bool) -> None:
@@ -490,7 +491,9 @@ async def test_summary_that_cannot_overlap_starts_after_idle_workers_release(ctx
         conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
                      "VALUES ('m','t','transcribed',0,16000,1,1,1)")
         conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m','synthesize_minutes','pending',1,1)")
-        if stt_status is not None:
+        if stt_status == "handler":
+            ctx.stt_in_flight = 1
+        elif stt_status is not None:
             conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('stt','m','transcribe_chunk',?,1,1)",
                          (stt_status,))
     events: list[str] = []

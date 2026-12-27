@@ -7,7 +7,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ import pytest
 from minutes_local.config import MAX_CONCURRENT_STT_LIMIT, Settings
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
-from minutes_local.db.models import Job
+from minutes_local.db.models import Job, JobType
 from minutes_local.hw.tiers import SttCandidate
 from minutes_local.jobs import handlers, pipeline, sweeper
 from minutes_local.jobs.context import AppContext
@@ -28,7 +28,7 @@ from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.stt.provider import STTRequest, STTSegment
-from tests.conftest import create_meeting, finalize, put_chunk, silence_pcm, sine_pcm
+from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
 async def _seed(client: httpx.AsyncClient, n: int = 2) -> None:
@@ -268,6 +268,40 @@ async def test_oom_downgrades_model_per_meeting(client: httpx.AsyncClient, ctx: 
     assert all(c.model_name == "base" for c in stt_provider.calls[1:])
 
 
+_TRANSITIONS: dict[str, tuple[str, Callable[[Any, Job], object]]] = {
+    "lease": ("pending", lambda c, j: repo.lease_job(c, "w", ["transcribe_chunk"], now_ms())),
+    "heartbeat": ("processing", lambda c, j: repo.heartbeat_job(c, j.id, "w", now_ms())),
+    "mark_processing": ("leased", lambda c, j: repo.mark_processing(c, j.id, "w", None)),
+    "finish": ("processing", lambda c, j: repo.finish_job(c, j.id, "w", 1, "completed")),
+    "committed": ("processing", lambda c, j: repo.mark_job_committed(c, j.id, "w", 1)),
+    "unreadable": ("processing", lambda c, j: repo.mark_job_unreadable(c, j.id, "w", 1, "missing")),
+    "requeue": ("processing", lambda c, j: repo.requeue_job(c, j.id, "w", 1)),
+    "sweep": ("processing", lambda c, j: repo.sweep_expired(c, now_ms())),
+    "exhausted": ("processing", lambda c, j: repo.fail_exhausted_expired(c, now_ms())),
+    "retry": ("failed", lambda c, j: repo.retry_job(c, j.id)),
+    "rerun": ("completed", lambda c, j: repo.reset_job_for_rerun(c, "m", "transcribe_chunk")),
+    "exclude": ("failed", lambda c, j: pipeline.exclude_failed(c, "m")),
+    "smaller_model": ("failed", lambda c, j: pipeline.retry_on_smaller_model(c, j, "small", 0)),
+}
+
+
+@pytest.mark.parametrize("name", list(_TRANSITIONS))
+async def test_every_job_transition_advances_updated_at_when_the_clock_goes_back(ctx: AppContext, name: str) -> None:
+    """時計が戻っても、ジョブの updated_at は遷移のたびに進む。戻ると、画面が後の状態を古い行とみなして捨て、前の状態のまま止まる。"""
+    # Arrange: 前の遷移は、時計が 1 時間進んでいたときに書かれた
+    status, transition = _TRANSITIONS[name]
+    before = now_ms() + 3_600_000
+    async with ctx.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,stt_model_used,created_at,updated_at) "
+                     "VALUES ('m','t','transcribing',0,16000,1,'base',1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,attempts,max_attempts,lease_owner,lease_until,created_at,updated_at) "
+                     "VALUES ('j','m','transcribe_chunk',?,1,1,'w',1,1,?)", (status, before))
+        # Act
+        transition(conn, repo.get_job(conn, "j"))
+        # Assert
+        assert repo.get_job(conn, "j").updated_at == before + 1
+
+
 async def test_allowed_types_excludes_summary_while_stt_running(ctx: AppContext) -> None:
     runner = JobRunner(ctx, {})
     ctx.models.allow_concurrent_stt_and_llm = False
@@ -296,6 +330,50 @@ async def test_allowed_types_excludes_stt_while_summary_running(ctx: AppContext,
     assert "transcribe_chunk" not in types and {"vad_chunk", "merge_transcript"} <= set(types)
     ctx.models.allow_concurrent_stt_and_llm = True
     assert "transcribe_chunk" in runner.allowed_types()
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["completes", "fails"])
+@pytest.mark.parametrize("vanished_by", ["rerun", "delete", "lease-expired"])
+@pytest.mark.parametrize(("running", "blocked"), [("synthesize_minutes", "transcribe_chunk"), ("transcribe_chunk", "synthesize_minutes")])
+async def test_exclusion_holds_until_the_handler_ends_even_if_its_row_vanishes(client: httpx.AsyncClient, ctx: AppContext, running: JobType, blocked: str,
+                                                                              vanished_by: str, fails: bool) -> None:
+    """実行中のジョブの行が消えても（STT の再実行・会議の削除・lease 切れの回収）、推論は止まらない。ハンドラが抜けるまで STT と要約を重ねない。"""
+    # Arrange: 重ねない設定で、片方のハンドラが推論の途中
+    ctx.models.allow_concurrent_stt_and_llm = False
+    await create_meeting(client)
+    async with ctx.db.write() as conn:
+        repo.set_meeting_status(conn, "m-1", "transcribed")
+        repo.insert_job(conn, "m-1", running)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def infer(_ctx: AppContext, _job: Job) -> str | None:
+        started.set()
+        await release.wait()
+        if fails:
+            raise JobError("inference failed")
+        return None
+    other = JobRunner(ctx, {}, 1)
+    task = asyncio.create_task(JobRunner(ctx, {running: infer}, 0).run_once())
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        # Act
+        if vanished_by == "rerun":
+            assert (await client.post("/v1/meetings/m-1/transcript/rerun", json={"sttModel": None})).status_code == 202
+        elif vanished_by == "delete":
+            assert (await delete_meeting(client, "m-1")).status_code == 204
+        else:
+            async with ctx.db.write() as conn:
+                conn.execute("UPDATE processing_jobs SET lease_until = 0")
+            assert await sweep_once(ctx.db, ctx.events) == 1
+        # Assert: 行からは走っていないように見えても、もう片方は始めない
+        with ctx.db.read() as conn:
+            assert repo.count_jobs(conn, None, running, ["leased", "processing"]) == 0
+        assert blocked not in other.allowed_types()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 10)
+    # Assert: ハンドラが抜ければ始められる
+    assert blocked in other.allowed_types()
 
 
 @pytest.mark.parametrize("with_model", [True, False], ids=["server-vad", "browser-vad"])

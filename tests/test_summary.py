@@ -875,6 +875,78 @@ def test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote(deadline
     assert [reason for r in rejected for reason in r.reasons] == ([] if supported else ["DEADLINE_NOT_IN_TRANSCRIPT"])
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 時刻とタイムゾーンが同じなら通る（括弧・空白・「の」「at」「まで」・前後の語・日本語の語順は問わない）
+    ("5pm JST", "5 p.m. (JST) に提出", True),
+    ("Friday 5pm EST", "by Friday at 5pm EST", True),
+    ("by 5pm JST", "at 5pm JST に提出", True),
+    ("11/20 5pm JST", "11/20 の 5pm JST に提出", True),
+    ("11月20日の午後5時（日本時間）", "日本時間の11月20日午後5時に提出", True),
+    ("明日17時JSTまで", "明日の17時（JST）に提出", True),
+    ("5pm Pacific", "5pm Pacific time に提出", True),
+    ("17:00 GMT+9", "17:00（GMT+9）に提出", True),
+    ("2026-11-20T17:00+09:00", "2026-11-20T17:00+09:00 に提出", True),
+    # タイムゾーンが違う（時刻だけ・日付や曜日の付いた時刻）
+    ("5pm JST", "5pm PST に提出", False),
+    ("17:00 UTC", "17:00 JST に提出", False),
+    ("5pm ET", "5pm PT に提出", False),
+    ("5pm Pacific time", "5pm Eastern time に提出", False),
+    ("5pm Tokyo time", "5pm London time に提出", False),
+    ("Friday 5pm EST", "by Friday 5pm PST", False),
+    ("11/20 5pm JST", "11/20 5pm PST に提出", False),
+    ("明日17時JST", "明日17時PSTに提出", False),
+    ("11月20日午後5時（日本時間）", "11月20日午後5時（米国東部時間）に提出", False),
+    ("日本時間の11月20日午後5時", "太平洋時間の11月20日午後5時に提出", False),
+    ("17:00 UTC", "17:00 UTC+9 に提出", False),
+    ("17:00 GMT+9", "17:00 GMT+9:30 に提出", False),
+    ("2026-11-20T17:00+09:00", "2026-11-20T17:00-09:00 に提出", False),
+    # 別の時刻に付いたタイムゾーンを寄せ集めない
+    ("11/20 5pm JST", "11/20 5pm PST に確認し、11/21 5pm JST に提出", False),
+    ("6pm JST", "5pm JST, 6pm PST に提出", False),
+    # quote に無いタイムゾーンを足した期限は裏付けない。知らない略記も同じ
+    ("5pm JST", "5pm に提出", False),
+    ("2026-11-20 17:00Z", "2026-11-20 17:00 に提出", False),
+    ("5pm XYZ", "5pm JST に提出", False),
+    ("5pm XYZ", "5pm XYZ に提出", True),
+    ("5pm JST, 8am XYZ", "5pm JST に確認し、8am PST に提出", False),
+    ("5pm JST, 8am XYZ", "5pm JST, 8am XYZ に提出", True),
+    # 地名だけのタイムゾーンも、quote に無ければ・違えば落とす
+    ("5pm Tokyo", "5pm London に提出", False),
+    ("5pm Tokyo", "5pm Tokyo time に提出", True),
+    ("5pm New York", "5pm に提出", False),
+    ("17:00 Asia/Tokyo", "17:00 に提出", False),
+    ("17:00 Asia/Tokyo", "17:00 (Asia/Tokyo) に提出", True),
+    ("5:30 PM AoE", "5:30 PM に提出", False),
+    ("午後5時（米時間）", "午後5時に提出", False),
+    ("米東部時間の午後5時", "豪東部時間の午後5時に提出", False),
+    ("午後5時（米東部時間）", "米東部時間の午後5時に提出", True),
+    ("5pm JST Friday", "5pm JST on Friday に提出", True),
+    # 時刻の後ろに続く、タイムゾーンではない語は従来どおり
+    ("17時MTGまで", "17時のMTGまでに提出", True),
+    ("11/20 17:00 MTG", "11/20 17:00 の定例MTGに提出", True),
+    ("5pm EOD", "EOD, 5pm に提出", True),
+    ("5pm Friday", "5pm on Friday に提出", True),
+    # 換算はしない（同じ時差でも、書き方が違えば別の表現）
+    ("5pm JST", "5pm UTC+9 に提出", False),
+    # タイムゾーンの無い期限は、quote に付いていても従来どおり通す。時刻の範囲・時間の長さはタイムゾーンではない
+    ("午後5時", "日本時間の午後5時に提出", True),
+    ("10:00-11:00", "10:00から11:00に提出", True),
+    ("11/20 at 5pm sharp", "11/20 5pm に提出", True),
+    ("終了時間17時", "終了時間を17時にして提出", True),
+])
+def test_deadline_time_zone_must_match_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """期限の時刻にタイムゾーンが付いていれば、quote の同じ時刻にも同じものが付いていることを求める（段 5）。落とすと、「5pm PST」が「5pm JST」を裏付ける。"""
+    # Arrange
+    sid = "ffffffff-6666-4000-8000-000000000006"
+    text = f"鈴木さんが {quote}します"
+    evidence = {"quote": text, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(text)}}
+    item = {"task": "提出", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: text}))
+    # Assert
+    assert ("DEADLINE_NOT_IN_TRANSCRIPT" not in [reason for r in rejected for reason in r.reasons]) is supported
+
+
 def test_deadline_era_must_match_the_quote() -> None:
     """元号の付いた日付は元号まで 1 つの表現。quote の令和 8 年は deadline の平成 8 年の同じ月日を裏付けない（段 5）。"""
     # Arrange
