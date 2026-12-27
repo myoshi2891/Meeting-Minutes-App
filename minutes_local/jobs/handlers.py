@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from typing import TypeVar
 
 from ..db import repo
@@ -220,19 +221,19 @@ async def _write_off_loop(fn: Callable[[], _T]) -> _T:
 
     ループで書くと、止まった記憶装置（取り外し中など）が、読み取りの API・SSE まで止める。読み取り（_read_off_loop）と違って上限を付けず、
     呼び出し側が取り消されても、終わるまで抜けない。書き込みのスレッドは止められないので、先に抜けてロックを手放すと、その間に削除・作り直しされた
-    会議の場所へ、後からの rename が前の録音を置く。取り消しは、終わった後に伝える（取り消しは終わるまで何度も届きうるので、そのたびに待ち直す）
+    会議の場所へ、後からの rename が前の録音を置く。取り消しは、終わった後に伝える
     """
     work = asyncio.wrap_future(_start_daemon_read(fn, "storage-write"))
-    cancelled: asyncio.CancelledError | None = None
-    while not work.done():
-        try:
-            await asyncio.wait({work})
-        except asyncio.CancelledError as e:
-            cancelled = e
-    if cancelled is not None:
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        # 取り消しは、この要求が終わるまで何度でも届く（anyio はイベントループの 1 周ごとに送り直す）。最初の 1 つを下で伝えるので、残りは捨てて待ち直す
+        while not work.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
         if work.exception() is not None:      # 取り出さない例外の警告を出さず、記録に残す
             log.error("a write failed after its request was cancelled: %s", work.exception())
-        raise cancelled
+        raise
     return work.result()
 
 

@@ -8,23 +8,34 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 
 from ..db import repo
 from ..db.connection import flush_commits
 from ..db.models import Meeting
-from .files import sync_directories
+from .files import sha256_file, sync_directories
 
 log = logging.getLogger(__name__)
 
 # recordings/ の中に置く。外（データディレクトリの直下）だと、recordings が別のボリュームへのリンクのとき rename できず、削除が必ず失敗する。
 # 「.」で始まる名前は会議 ID・利用者 ID になりえない（SAFE_ID）
 DELETED_DIR = ".deleted"
+
+# 会議の世代の形：repo.insert_meeting が振る UUID か、移行（db/migrate.py）が振る 16 進 32 桁。控えは外部入力で、世代は .deleted/ の下の
+# パスになるので、この形のものだけを使う
+_GENERATION = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{32}")
+_SNAPSHOT_READ_BYTES = 4 * 1024 * 1024      # 控えを読む上限。書くのは大きくても数百 KB。超えるものは途中で切れて JSON にならず、読めない控えになる
+_AUDIO = (".wav", ".flac", ".fake")         # 録音の拡張子（圧縮は Phase 3）。名前が連番のものだけを録音とみなす（書きかけの .part・.DS_Store などは違う）
+
+# 会議の行に登録済みの録音：(source, 拡張子を除いたファイル名) → ファイルの sha256
+RegisteredAudio = Mapping[tuple[str, str], Collection[str | None]]
 
 
 def _set_aside_entries(recordings_dir: Path) -> list[Path]:
@@ -43,10 +54,52 @@ def is_set_aside(recordings_dir: Path, generation: str) -> bool:
     return _entry(recordings_dir, generation) is not None
 
 
-def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
+def generation_of(directory: Path) -> str | None:
+    """directory の録音がどの世代の会議のものか。控え（meeting.json）に書いてある世代を返す。
+
+    分からなければ None：控えが無い・読めない、世代が書かれていない（Phase 1 が書いた）、別の会議の控え（手で写したディレクトリ）
+    """
+    try:
+        with (directory / "meeting.json").open("rb") as f:
+            snapshot = json.loads(f.read(_SNAPSHOT_READ_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("meetingId") != directory.name:
+        return None
+    generation = snapshot.get("generation")
+    return generation if isinstance(generation, str) and _GENERATION.fullmatch(generation) else None
+
+
+def registered_audio(conn: sqlite3.Connection, meeting_id: str) -> RegisteredAudio:
+    """会議の行に登録済みの録音。put_back・set_aside に渡す（会議の行を消す前に読む）。"""
+    # sha256_flac は Phase 3 が足す列（圧縮後のファイルの sha256。sha256 は元の WAV の値）
+    return {(c.source, f"{c.sequence_no:06d}"): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
+
+
+def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
+    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。"""
+    audio = [p for source in ("mic", "system") for p in (directory / source).glob("*")
+             if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
+    return [sha256_file(p) in registered.get((p.parent.name, p.stem), ()) for p in audio]
+
+
+def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
+    """既にある directory の録音が、generation の会議のものだと確かめられるか。確かめられなければ False。
+
+    控えに世代があれば、それで決める。無いとき（退けている間に Chunk の PUT だけが作り直したディレクトリには、控えが無い）は、録音がすべて
+    会議の行に登録済みの内容かで決める。古いバックアップから DB を戻すと、行は前の世代に戻るのに、同じ ID で録り直した録音が場所を占めている
+    """
+    found = generation_of(directory)
+    if found is not None:
+        return found == generation
+    return all(_are_registered(directory, registered))
+
+
+def set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
     """会議の録音のディレクトリを、消し始める前に退ける。既に無ければ何もしない。失敗したら元のまま OSError を送出する。
 
-    会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す
+    会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す。
+    directory にあるのが別の世代の録音だけなら、動かさない（この会議の録音ではないので、消さずに残す。退けてあった分だけを discard が消す）
     """
     try:
         os.lstat(directory)
@@ -55,8 +108,16 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
     if directory.is_symlink():
         # rmtree はリンクを消さない。退けた後に分かっても、会議の行はもう無い
         raise OSError(f"recordings directory is a symbolic link: {directory}")
+    if generation_of(directory) not in (None, generation):
+        ours = _are_registered(directory, registered or {})
+        if not any(ours):
+            log.warning("%s holds a recording of another generation than %r; it is not deleted", directory, generation)
+            return
+        if not all(ours):
+            # この会議の録音を残したまま、削除に成功したことにはしない。登録していない録音を巻き込んで消すこともしない
+            raise OSError(f"recordings directory mixes registered and unknown recordings: {directory}")
     # 前の削除が退けたまま戻せなかった録音が残っていれば、先に合わせる（残したままだと、下の rename が中身のある場所に当たって必ず失敗する）
-    put_back(recordings_dir, directory, generation)
+    put_back(recordings_dir, directory, generation, registered)
     target = recordings_dir / DELETED_DIR / generation
     target.parent.mkdir(exist_ok=True)
     directory.rename(target)
@@ -69,11 +130,18 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
         raise
 
 
-def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
-    """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。"""
+def put_back(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
+    """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。
+
+    directory が既にあれば、同じ世代の録音だと確かめられたときだけ合わせる（_belongs_to）。確かめられなければ、どちらも動かさない。
+    混ぜると、DB を元に戻しても分けられず、重なった番号の退けた録音は失われる
+    """
     try:
         entry = _entry(recordings_dir, generation)
         if entry is None:
+            return
+        if directory.is_dir() and not _belongs_to(directory, generation, registered or {}):
+            log.error("recordings of generation %r stay in %s: %s is not known to hold the same recording", generation, entry, directory)
             return
         # 親が無いことがある：Phase 3 への移行は録音の場所を利用者ごと（recordings/local/…）に変えるので、移行の前に落ちた削除を戻す時点では、まだ無い
         directory.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +151,7 @@ def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
 
 
 def _move_back(source: Path, target: Path) -> None:
-    """source を target へ移す。target が既にあれば、target に無いものだけを移す。
+    """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
     退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送（meeting.json）が、同じ場所を作り直していることがある。
     そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
@@ -117,7 +185,7 @@ def put_back_kept(conn: sqlite3.Connection, recordings_dir: Path, directory_of: 
         if meeting is None:
             gone.append(entry)
         else:
-            put_back(recordings_dir, directory_of(meeting), entry.name)
+            put_back(recordings_dir, directory_of(meeting), entry.name, registered_audio(conn, meeting.id))
     return gone
 
 

@@ -46,7 +46,17 @@ class _Worker:
         import multiprocessing as mp
         self.pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))   # プロセスは最初の submit で始まる
         self.model: str | None = None    # 最後に渡したモデル。ワーカーは 1 つだけを、ジョブが終わっても抱える（FasterWhisperProvider）
+        # 抱えている可能性のあるモデル。前のモデルを手放すのは、渡した時点ではなく、ワーカーが次のモデルを読み始めるとき。いつ手放したかは
+        # 外から見えないので、次のモデルでの推論が成功するまで（_release_when_done）、前のモデルも残っているとみなす
+        self.held: set[str] = set()
         self.busy = False
+
+    def reuse_rank(self, model: str) -> int:
+        """model の推論をどのワーカーで始めるかの順（小さいほど先）。読み直しとメモリを増やさないよう、同じモデルを抱えたもの →
+        別のモデルを抱えたもの（読み直しで置き換わる）→ まだ使っていないものの順にする"""
+        if self.model is None:
+            return 2
+        return 0 if self.model == model else 1
 
 
 class PoolExecutor:
@@ -92,17 +102,14 @@ class PoolExecutor:
             raise OOMError("stt worker process died (killed by the OS or crashed)") from e
 
     async def _start(self, req: STTRequest) -> tuple[_Worker, Future[STTResult]]:
-        """空いているワーカーで推論を始める。無ければ空くまで待つ（ふつうは Runner の数と同じ本数なので待たない）。
-
-        読み直しとメモリを増やさないよう、同じモデルを抱えたもの → 別のモデルを抱えたもの（読み直しで置き換わる）→ まだ使っていないものの順に選ぶ
-        """
+        """空いているワーカー（_Worker.reuse_rank の順）で推論を始める。無ければ空くまで待つ（ふつうは Runner の数と同じ本数なので待たない）。"""
         while True:
             idle = [w for w in self._workers if not w.busy]
             if not idle:
                 self._freed.clear()
                 await self._freed.wait()
                 continue
-            worker = min(idle, key=lambda w: 0 if w.model == req.model_name else 1 if w.model is not None else 2)
+            worker = min(idle, key=lambda w: w.reuse_rank(req.model_name))
             try:
                 future = worker.pool.submit(self._fn, req)
             except BrokenProcessPool:
@@ -110,12 +117,20 @@ class PoolExecutor:
                 continue
             worker.busy = True
             worker.model = req.model_name    # 結果を待たずに記録する。推論が失敗しても、読み込んだモデルはワーカーに残る
+            worker.held.add(req.model_name)
             future.add_done_callback(partial(self._release_when_done, asyncio.get_running_loop(), worker))
             return worker, future
 
-    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, _future: Future[STTResult]) -> None:
-        """推論が実際に終わったときに、worker を空きにする。待つ側が取り消されても、ワーカーは走り続けるので空きにしない。プールの管理スレッドが呼ぶ。"""
+    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, future: Future[STTResult]) -> None:
+        """推論が実際に終わったときに、worker を空きにする。待つ側が取り消されても、ワーカーは走り続けるので空きにしない。プールの管理スレッドが呼ぶ。
+
+        成功していれば、ワーカーが抱えるのは今のモデルだけになった。失敗からは分からない（読み始める前に失敗したのかもしれない）ので、減らさない
+        """
+        succeeded = not future.cancelled() and future.exception() is None
+
         def free() -> None:
+            if succeeded and worker.model is not None:
+                worker.held = {worker.model}
             worker.busy = False
             self._freed.set()
         try:
@@ -134,8 +149,9 @@ class PoolExecutor:
         return True
 
     def resident_models(self) -> Collection[str]:
-        """ワーカーが抱えている可能性のあるモデル。ワーカーは最後に使った 1 つをジョブの後も手放さない（FasterWhisperProvider）。"""
-        return frozenset(w.model for w in self._workers if w.model is not None)
+        """ワーカーが抱えている可能性のあるモデル。ワーカーは最後に使った 1 つをジョブの後も手放さない（FasterWhisperProvider）。
+        別のモデルに替えている間は、前のモデルも含む（_Worker.held）。"""
+        return frozenset().union(*(w.held for w in self._workers))
 
     def release_models(self) -> None:
         """ワーカーを止めてモデルのメモリを空ける。次の STT は新しいワーカーで読み直す。STT が走っていないときに呼ぶ（走っていれば巻き込む）。

@@ -92,8 +92,9 @@ async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[
                     return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
                 # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
                 # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                registered = deletion.registered_audio(conn, meeting_id)      # 行を消す前に読む
                 repo.delete_meeting(conn, meeting_id)
-                deletion.set_aside(recordings_dir, recordings, m.generation)
+                deletion.set_aside(recordings_dir, recordings, m.generation, registered)
                 moved = recordings
             elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
                 # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す

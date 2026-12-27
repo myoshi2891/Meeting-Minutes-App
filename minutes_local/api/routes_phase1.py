@@ -108,9 +108,10 @@ def _meeting_json(m: Meeting) -> bytes:
     """meeting.json（録音メタデータの控え、Phase 1 §13）。作成・再送・確定のどこで書いても同じ形にする。
 
     作成時の要求（req）から書くと、確定後に控えが失われて再送されたとき確定値のない控えに戻る。DB の会議行を正とする。
+    世代（generation）は、DB を古いバックアップに戻した後に、録音が行と同じ世代のものかを確かめるのに使う（storage/deletion.py generation_of）。
     """
     return json.dumps({
-        "meetingId": m.id, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
+        "meetingId": m.id, "generation": m.generation, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
         "nativeSampleRate": m.native_sample_rate, "consentConfirmedAt": m.consent_confirmed_at,
         "endedAtEpochMs": m.ended_at, "totalAudioFrames": m.total_audio_frames,
         "stopReason": m.stop_reason, "stopDetectedAtEpochMs": m.stop_detected_at,

@@ -62,4 +62,6 @@ def probe_in_worker(req: STTRequest) -> STTResult:
         time.sleep(3)           # 無事に終わるが、並行した要求の失敗より後まで走る
     if req.model_name == "die":
         os._exit(1)             # OS に殺された・ネイティブ層で落ちた
+    if req.model_name == "fail":
+        raise RuntimeError("inference failed")      # ワーカーは落ちずに、この要求だけが失敗する
     return STTResult(segments=(), language=None, model_name=req.model_name)
