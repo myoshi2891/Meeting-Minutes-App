@@ -757,6 +757,47 @@ async def test_put_of_a_chunk_registered_and_finalized_while_waiting_is_idempote
     assert sha256_hex((ctx.settings.data_dir / r.json()["path"]).read_bytes()) == sha256_hex(wav)
 
 
+async def test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_write_lock(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """待つ間に登録された録音を確かめ直す読み取り（書き込みロックの中）が止まったら、上限で打ち切ってロックを手放す。止まったままだと、ほかの PUT も
+    ジョブの記録も lease の延長もすべて待つ。無事か分からないので、成功も返さず、壊れているとみなして書き戻しもしない。"""
+    # Arrange: 登録された録音の読み取りが止まる（取り外し中の記憶装置など）
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    wav = build_wav(sine_pcm(1))
+    path = recording_dir(ctx, "m-1") / "mic/000000.wav"
+    registered = AudioChunk(id=repo.new_id(), meeting_id="m-1", source="mic", sequence_no=0, start_offset_ms=0, end_offset_ms=1000,
+                            duration_ms=1000, sample_count=16000, size_bytes=len(wav),
+                            local_path=path.relative_to(ctx.settings.data_dir).as_posix(), sha256=sha256_hex(wav), created_at=0)
+    owner, name = (routes_phase1, "_stored_chunk_intact") if hasattr(routes_phase1, "_stored_chunk_intact") else (pipeline, "chunk_file_intact")
+    resume = threading.Event()
+
+    def stalled(*_args: object) -> bool:
+        resume.wait(timeout=10)
+        return False
+    monkeypatch.setattr(routes_phase1, "PUT_RECHECK_TIMEOUT_S", 0.05, raising=False)
+    reads = _count_calls(monkeypatch, repo, "get_chunk_by_key")
+    with monkeypatch.context() as m:
+        m.setattr(owner, name, stalled)
+        async with ctx.db.write() as conn:
+            putting = asyncio.create_task(_raw_put(client))
+            await _wait_until(lambda: reads[0] >= 1)
+            repo.upsert_chunk(conn, registered)
+            write_atomic(ctx.settings.data_dir, registered.local_path, wav)
+        written_at = path.stat().st_mtime_ns
+        try:
+            # Act
+            r = await asyncio.wait_for(putting, timeout=5)
+            async with ctx.db.write() as conn:      # 読み取りは止まったまま。ロックは空いている
+                repo.set_meeting_status(conn, "m-1", "recording")
+        finally:
+            resume.set()
+    # Assert: 再試行できる失敗。録音には触れない。読めるようになれば、再送は成功する
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+    assert path.stat().st_mtime_ns == written_at
+    assert (await _raw_put(client)).status_code == 200
+
+
 async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""

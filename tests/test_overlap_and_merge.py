@@ -140,6 +140,57 @@ def test_resolve_source_is_deterministic_and_marks_dups() -> None:
     assert r1["s1"] == "kept" and r1["s4"] == "kept"
 
 
+@pytest.mark.parametrize("separate_start_ms", [27100, 26900], ids=["starts-after", "starts-before"])
+def test_rows_dropped_for_a_replaced_row_are_reconsidered(separate_start_ms: int) -> None:
+    """重複として残した行（a）が、後で別の行（c）に置き換わったら、a の重複として外した行（x）を見直す。x と c は同じ Chunk の別の発話なので、
+    x を外したままにすると、どの行にも残らない。x が a より先に始まる（x の番で a に負けた）ときも同じ。"""
+    # Arrange: 前の Chunk の a は、後の Chunk の x（a の前半）と c（言い直した全文。確信度が高い）の両方に重なる
+    th = Thresholds()
+    segs = [_seg("a", "c0", 27000, 31000, "来週までに仕様書を更新して共有します", 0.6),
+            _seg("x", "c1", separate_start_ms, 28500, "来週までに仕様書", 0.5),
+            _seg("c", "c1", 28500, 31500, "来週までに仕様書を更新して共有します", 0.9)]
+    # Act / Assert
+    expected = {"a": "dup_of:c", "x": "kept", "c": "kept"}
+    assert resolve_source(segs, th) == expected
+    assert resolve_source(list(reversed(segs)), th) == expected
+
+
+def test_reconsidered_row_stays_dropped_when_another_kept_row_covers_it() -> None:
+    """見直した行が、残っている別の行の重複なら外したままにする（指すのは残っている行）。どちらも残さない・どちらも外す、にはしない。"""
+    # Arrange: x と y は同じ発話（続いた 2 つの Chunk）。どちらも a の重複として外れ、a は c に置き換わる
+    th = Thresholds()
+    segs = [_seg("a", "c1", 27000, 31000, "来週までに仕様書を更新して共有します", 0.6),
+            _seg("x", "c0", 27100, 28500, "来週までに仕様書", 0.5),
+            _seg("y", "c2", 27200, 28500, "来週までに仕様書", 0.5),
+            _seg("c", "c0", 28500, 31500, "来週までに仕様書を更新して共有します", 0.9)]
+    # Act
+    result = resolve_source(segs, th)
+    # Assert
+    assert (result["a"], result["c"]) == ("dup_of:c", "kept")
+    assert sorted((result["x"], result["y"])) in (["dup_of:y", "kept"], ["dup_of:x", "kept"])
+    assert result["x"] != "dup_of:x" and result["y"] != "dup_of:y"
+
+
+async def test_separate_utterance_survives_the_merge_when_its_cover_is_replaced(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """上の見直しは、続いた Chunk の境界だけを比べる本番の経路（run_merge）でも効く。外れた行はどの版にも載らず、transcript から発話が消える。"""
+    # Arrange
+    await create_meeting(client)
+    for seq in range(2):
+        await put_chunk(client, "m-1", seq, sine_pcm(1))
+    async with ctx.db.write() as conn:
+        first, second = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, first.id, end_offset_ms=second.start_offset_ms)      # 続いた Chunk
+        for index, (sid, chunk, start, end, text, conf) in enumerate((
+                ("a", first, 27000, 31000, "来週までに仕様書を更新して共有します", 0.6), ("x", second, 27100, 28500, "来週までに仕様書", 0.5),
+                ("c", second, 28500, 31500, "来週までに仕様書を更新して共有します", 0.9))):
+            conn.execute("INSERT INTO transcript_segments (id,meeting_id,chunk_id,source,segment_index,start_ms,end_ms,text,confidence,created_at) "
+                         "VALUES (?,'m-1',?,'mic',?,?,?,?,?,0)", (sid, chunk.id, index, start, end, text, conf))
+        # Act
+        run_merge(conn, "m-1", ctx.settings.thresholds)
+        # Assert
+        assert [s.id for s in repo.list_segments(conn, "m-1", merged_version=1)] == ["x", "c"]
+
+
 def test_english_overlap_is_deduplicated_by_words() -> None:
     """英語の重複は単語単位の類似度で見つける。保存する normalized_text には空白が無く、それを分けると全文が 1 語になって、1 語違うだけで 0 になる。"""
     # Arrange: normalized_text は本番と同じ normalize の結果。8 語のうち 1 語だけ違う組と、別の発話の組

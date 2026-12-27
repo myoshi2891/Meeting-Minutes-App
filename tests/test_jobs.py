@@ -720,6 +720,26 @@ async def test_committed_transcribe_publishes_completion_even_when_finish_job_ra
     assert events[-1] == ("transcribe_chunk", "completed")
 
 
+async def test_committed_merge_publishes_completion_even_when_finish_job_raises(
+        client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """merge のコミット後に Runner の完了の記録が失敗しても、job（completed）と meeting_status を流す（STT・要約と同じ。Sweeper も拾わない行）。"""
+    # Arrange
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "merge_transcript")
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+
+    def locked(*_args: Any, **_kwargs: Any) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(repo, "finish_job", locked)
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await runner.run_once()
+    # Assert
+    events = [(e["job"]["job_type"], e["job"]["status"]) if e["type"] == "job" else (e["type"], e.get("status")) for e in published]
+    assert events[-2:] == [("merge_transcript", "completed"), ("meeting_status", "transcribed")]
+
+
 @pytest.mark.parametrize("job_type", ["vad_chunk", "transcribe_chunk"])
 async def test_unreadable_job_publishes_its_failure_even_when_finish_job_raises(
         client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, monkeypatch: pytest.MonkeyPatch, job_type: str) -> None:
@@ -911,6 +931,35 @@ async def test_committed_transcribe_is_not_recovered_and_does_not_block_the_merg
     assert after is not None and after.status == "completed"
     assert meeting is not None and meeting.status == "completed"
     assert len(chunk_ids) == 2
+
+
+@pytest.mark.parametrize("exhausted", [False, True], ids=["attempts-left", "last-attempt"])
+async def test_committed_merge_is_not_recovered_and_does_not_reopen_the_meeting(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                exhausted: bool) -> None:
+    """merge が書き込みをコミットした後・finish_job の前にワーカーが落ちて lease が切れても、Sweeper は merge を戻さず、failed にもしない。
+    戻すと、同じ内容で版だけが進み、要約まで終えた会議が transcribed に戻る（要約ジョブは一意制約で作り直されない）。"""
+    # Arrange: merge のコミットの直後にワーカーが落ち、lease が切れる前に要約まで終わる
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, "merge_transcript")
+    async with ctx.db.write() as conn:
+        merge = repo.lease_job(conn, "w-dead", ["merge_transcript"], now_ms())
+        assert merge is not None and repo.mark_processing(conn, merge.id, "w-dead", None)
+    await handlers.handle_merge(ctx, merge)
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE id = ?", (merge.id,))
+        if exhausted:
+            conn.execute("UPDATE processing_jobs SET max_attempts = attempts WHERE id = ?", (merge.id,))
+    # Act
+    swept = await sweep_once(ctx.db, ctx.events)
+    await runner.run_until_idle()
+    # Assert
+    with ctx.db.read() as conn:
+        after = repo.get_job(conn, merge.id)
+        meeting = repo.get_meeting(conn, "m-1")
+    assert swept == 0
+    assert after is not None and after.status == "completed"
+    assert meeting is not None and (meeting.status, meeting.transcript_version) == ("completed", 1)
 
 
 async def _expire_as_uncommitted(ctx: AppContext, job: Job) -> None:
@@ -1189,16 +1238,16 @@ async def _stage_retry_while_merge_runs(client: httpx.AsyncClient, ctx: AppConte
 
 async def test_committed_merge_expiring_after_staged_retry_schedules_followup_merge(
         client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, stt_provider: FakeSTTProvider) -> None:
-    """merge が書き込みをコミットした後・finish_job の前に撮り直しが staged に置かれ、lease 切れの回数切れで failed になっても、
-    作り直した merge が撮り直しを入れ替える（§14。failed の行が一意制約で ensure_merge_job を止めたままにしない）。"""
+    """merge が書き込みをコミットした後・finish_job の前にワーカーが落ちても、その間に置いた撮り直しは、作り直した merge が入れ替える（§14）。
+    コミットした merge は completed なので、撮り直しの完了がその行を消して merge を作り直す（Sweeper の回収を待たない）。"""
     # Arrange
     await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=True)
-    # Act: Sweeper が回数切れの merge を回収し、作り直した merge を実行する
-    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Act: Sweeper が回収するものは無い。作り直した merge を実行する
+    assert await sweep_once(ctx.db, ctx.events) == 0
     with ctx.db.read() as conn:
         merges = [j.status for j in repo.list_jobs(conn, "m-1") if j.job_type == "merge_transcript"]
     await runner.run_until_idle()
-    # Assert: 回収の直後に merge が pending で作り直され、版 2 は新しい結果だけになる
+    # Assert: merge は作り直されて pending。版 2 は新しい結果だけになる
     with ctx.db.read() as conn:
         meeting = repo.get_meeting(conn, "m-1")
         latest = [s.text for s in repo.list_segments(conn, "m-1", merged_version=2)]
@@ -1238,8 +1287,8 @@ async def test_failed_merge_replaced_for_staged_retry_still_publishes_its_failur
         monkeypatch: pytest.MonkeyPatch) -> None:
     """ハンドラの失敗で merge が failed になり、入れ替え待ちの撮り直しのために後続処理がその行を消して作り直しても、
     失敗のイベントを流す（§12 rerun_merge_for_staged。消した後は行を引けないので、消す前に控えた行を流す）。"""
-    # Arrange: merge の間に撮り直しを置き、merge のワーカー（Runner）が回数を使い切った最後の試行で失敗する
-    leased = await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=True)
+    # Arrange: merge の間に撮り直しを置き、merge のワーカー（Runner）が回数を使い切った最後の試行で、書き込みの前に失敗する
+    leased = await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=False)
     with ctx.db.read() as conn:
         merge = repo.get_job(conn, leased.id)   # 回数を使い切った max_attempts を持たせる（lease 時点の Job は前の上限のまま）
     assert merge is not None

@@ -10,7 +10,7 @@ import sys
 import threading
 import types
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -35,6 +35,7 @@ from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest
 from minutes_local.storage import models_dir
+from minutes_local.storage.model_lock import model_files_lock
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
@@ -1319,25 +1320,42 @@ def _staged_replacement(models: Path) -> None:
         (staging / fname).write_bytes(b"new")
 
 
+def _lock_attempt(monkeypatch: pytest.MonkeyPatch, module: str, name: str) -> threading.Event:
+    """module がモデル name のファイルのロックを取りに行く直前に立つ Event。待たせたい相手がロックまで来たことを確かめてから、待っているかを見る
+    （来ていないだけのスレッドを、待たされていると取り違えない）。"""
+    reached = threading.Event()
+
+    def announced(models: Path, requested: str, *, exclusive: bool) -> AbstractContextManager[None]:
+        if requested == name:
+            reached.set()
+        return model_files_lock(models, requested, exclusive=exclusive)
+    monkeypatch.setattr(f"{module}.model_files_lock", announced)
+    return reached
+
+
 def test_model_is_not_replaced_while_it_is_being_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """読み込みの途中では置き換えない。置き換えると、設定は前のモデル・重みは新しいモデル（か、ファイルが無い）で読み込みが続く。"""
     # Arrange: 読み込みは、設定を読んだ後に置き換えが始まり、それから重みを読む
     _staged_replacement(tmp_path)
     publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
+    at_lock = _lock_attempt(monkeypatch, "minutes_local.storage.models_dir", "tiny")
     read: list[bytes] = []
+    waiting: list[bool] = []
 
     def slow_model(path: str, **_: object) -> object:
         read.append((Path(path) / "config.json").read_bytes())
         publisher.start()
+        assert at_lock.wait(5)
         publisher.join(timeout=0.5)      # 置き換えが読み込みを待たなければ、ここで終わる
+        waiting.append(publisher.is_alive())
         read.append((Path(path) / "model.bin").read_bytes())
         return object()
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=slow_model))
     # Act
     FasterWhisperProvider()._load(_req(tmp_path, "tiny"))
     publisher.join(timeout=5)
-    # Assert: 読み込みは前のモデルでそろい、置き換えはその後に終わる
-    assert read == [b"old", b"old"]
+    # Assert: 置き換えはロックで待ち、読み込みは前のモデルでそろう。置き換えはその後に終わる
+    assert waiting == [True] and read == [b"old", b"old"]
     assert set(_contents(models_dir.whisper_model_dir(tmp_path, "tiny")).values()) == {b"new"}
 
 
@@ -1359,15 +1377,17 @@ def test_model_load_started_during_the_replacement_waits_for_it(tmp_path: Path, 
         WhisperModel=lambda path, **_: loaded.append((Path(path) / "model.bin").read_bytes())))
     publisher = threading.Thread(target=models_dir.publish_whisper_model, args=(tmp_path, "tiny", tmp_path), daemon=True)
     loader = threading.Thread(target=lambda: FasterWhisperProvider()._load(_req(tmp_path, "tiny")), daemon=True)
+    at_lock = _lock_attempt(monkeypatch, "minutes_local.stt.faster_whisper_provider", "tiny")
     # Act
     publisher.start()
     assert placed.wait(5)
     loader.start()
+    assert at_lock.wait(5)
     FasterWhisperProvider()._load(_req(tmp_path, "base"))
     loader.join(timeout=0.3)
-    during = list(loaded)
+    waiting, during = loader.is_alive(), list(loaded)
     resume.set()
     publisher.join(timeout=5)
     loader.join(timeout=5)
     # Assert
-    assert during == [b"other"] and loaded == [b"other", b"new"]
+    assert waiting and during == [b"other"] and loaded == [b"other", b"new"]

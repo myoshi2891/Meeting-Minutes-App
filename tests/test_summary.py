@@ -1289,6 +1289,45 @@ def test_english_deadline_hints_need_word_boundaries_in_the_quote() -> None:
     assert reasons_for("tomorrow", "鈴木さんはtomorrowに提出") == []
 
 
+@pytest.mark.parametrize(("assignee", "quote", "supported"), [
+    # ラテン文字の名前は、別の語の途中・語をまたいだ並びでは通さない
+    ("Ken", "We need a new token by Friday", False),
+    ("Al", "Submit the final report", False),
+    ("Ina", "Put it in a box", False),
+    ("Mary Ann", "Rosemary announced the plan", False),
+    ("Jos", "José will submit it", False),
+    ("Lena", "Élena will submit it", False),
+    # 句読点・所有格・大文字・日本語との境目では通る
+    ("Ken", "Token rotation: Ken will do it", True),
+    ("ken", "Ken's team will submit it", True),
+    ("Mary Ann", "Mary Ann, please submit it", True),
+    ("Dr. Smith", "Dr. Smith will submit it", True),
+    ("Dr. Smith", "Dr Smith will submit it", True),
+    ("José", "José will submit it", True),
+    ("Suzuki", "Suzukiさんが提出します", True),
+    ("鈴木Ken", "鈴木 Kenさんが提出します", True),
+    # 日本語は語の境目を決められないので、部分文字列で比べる。姓と名の間の空白・中黒は問わない
+    ("田中", "田中さんが提出します", True),
+    ("田中 太郎", "担当は田中太郎です", True),
+    ("田中太郎", "担当は田中 太郎です", True),
+    ("ジョン・スミス", "ジョンスミスさんが提出します", True),
+    ("佐藤", "田中さんが提出します", False),
+    # 記号だけの担当者は名前ではない
+    ("…", "田中さんが提出します", False),
+])
+def test_assignee_must_appear_as_a_name_in_the_quote(assignee: str, quote: str, supported: bool) -> None:
+    """担当者は quote に名前として現れることを求める（段 4）。normalize は空白を落とすので、その形で比べると「Ken」が「token」に当たる。"""
+    # Arrange
+    sid = "edededed-9999-4000-8000-000000000008"
+    evidence = {"quote": quote, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(quote)}}
+    item = {"task": quote, "assignee": assignee, "deadline": None, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    accepted, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: quote}))
+    # Assert
+    assert [a.assignee for a in accepted.actionItems] == ([assignee] if supported else [])
+    assert [r.reasons for r in rejected] == ([] if supported else [["ASSIGNEE_NOT_IN_TRANSCRIPT"]])
+
+
 def test_deadline_without_hints_matches_only_a_whole_phrase() -> None:
     """期限の表現を含まない deadline は句全体で比べる。「next week」は「next weekend」の先頭に当たっても通さない（段 5）。"""
     def reasons_for(deadline: str, quote: str) -> list[str]:
