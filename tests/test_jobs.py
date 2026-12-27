@@ -7,7 +7,8 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -766,23 +767,60 @@ async def test_unreadable_job_publishes_its_failure_even_when_finish_job_raises(
     assert events[-1] == (job_type, "failed", "INVALID_AUDIO")
 
 
-async def test_publish_created_job_logs_instead_of_raising_after_commit(
-        client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """コミット後の配信で例外が出ても Runner へ伝えない。伝えると、書き込みを終えた試行が失敗として記録・再試行される（§13）。"""
+@pytest.mark.parametrize(("job_type", "created_type"), [
+    ("vad_chunk", "transcribe_chunk"), ("transcribe_chunk", "merge_transcript"), ("merge_transcript", "synthesize_minutes")])
+async def test_created_job_is_published_without_reading_after_the_commit(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                         monkeypatch: pytest.MonkeyPatch, job_type: str, created_type: str) -> None:
+    """ハンドラが作ったジョブのイベントは、作ったトランザクションの中で確定する。コミットの後に読み直すと、その読み取りの失敗で
+    pending のイベントが流れず、画面は lease されるまで待ちのジョブを知らない（§13）。"""
+    # Arrange: 作ったジョブが見えるようになった（コミットした）後の読み取りは、すべて失敗する
+    await _seed(client, 1)
+    await _run_until_job(ctx, runner, job_type)
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    real_read = ctx.db.read
+
+    @contextmanager
+    def failing_after_commit() -> Iterator[sqlite3.Connection]:
+        with real_read() as conn:
+            if any(j.job_type == created_type for j in repo.list_jobs(conn, "m-1")):
+                raise sqlite3.OperationalError("database is locked")
+            yield conn
+    monkeypatch.setattr(ctx.db, "read", failing_after_commit)
+    # Act
+    assert await runner.run_once() is True
+    # Assert: 作ったジョブと、そのときの会議の状態が流れる
+    at = [i for i, e in enumerate(published) if e["type"] == "job" and (e["job"]["job_type"], e["job"]["status"]) == (created_type, "pending")]
+    assert len(at) == 1 and published[at[0] + 1]["type"] == "meeting_status"
+
+
+@pytest.mark.parametrize(("job_type", "failing"), [
+    ("vad_chunk", "transcribe_chunk"), ("transcribe_chunk", "merge_transcript"),       # 作ったジョブのイベント
+    ("merge_transcript", "transcript_version"), ("synthesize_minutes", "summary_version")])
+async def test_failed_notification_does_not_rerun_a_committed_job(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                  monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+                                                                  job_type: str, failing: str) -> None:
+    """コミットの後の配信の失敗を Runner へ伝えない。伝えると、completed にした行が retrying に戻り（lease は Runner が外すまで残っている）、
+    終わった merge・要約をもう一度行って版だけが進む。"""
     # Arrange
     await _seed(client, 1)
-    async with ctx.db.write() as conn:
-        job_id = repo.insert_job(conn, "m-1", "merge_transcript")
-    assert job_id is not None
+    await _run_until_job(ctx, runner, job_type)
+    published: list[str] = []
 
-    def boom(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("publish failed")
-    monkeypatch.setattr(ctx.events, "publish", boom)
+    def publish(_meeting_id: str, event: dict[str, Any]) -> None:
+        if failing in (event["type"], event.get("job", {}).get("job_type")):
+            raise RuntimeError("publish failed")
+        published.append(event["type"])
+    monkeypatch.setattr(ctx.events, "publish", publish)
     # Act
     with caplog.at_level(logging.ERROR):
-        handlers._publish_created_job(ctx, job_id)
-    # Assert: 例外は記録だけされる
+        assert await runner.run_once() is True
+    # Assert: ジョブは完了のまま。失敗は記録し、ほかのイベントは流す
+    with ctx.db.read() as conn:
+        [job] = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == job_type]
+    assert (job.status, job.error_class) == ("completed", None)
     assert any(r.exc_info is not None and "publish failed" in str(r.exc_info[1]) for r in caplog.records)
+    assert "job" in published
 
 
 @pytest.mark.parametrize("job_type", ["vad_chunk", "merge_transcript"])

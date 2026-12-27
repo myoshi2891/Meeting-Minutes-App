@@ -184,16 +184,16 @@ async def test_create_meeting_rejects_negative_or_zero_numbers(client: httpx.Asy
 async def test_create_meeting_writes_meeting_json_and_resend_does_not_overwrite_finalized_snapshot(client: httpx.AsyncClient, ctx: AppContext) -> None:
     path = recording_dir(ctx, "m-1") / "meeting.json"
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 201
-    created = json.loads(path.read_text())
+    created = json.loads(path.read_text(encoding="utf-8"))
     assert {k: created[k] for k in MEETING} == MEETING
     assert created["endedAtEpochMs"] is None and created["stopReason"] is None      # 確定時と同じ形（確定値は null）
     await finalize(client, "m-1", mic=0)
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 200     # 確定後の再送
-    finalized = json.loads(path.read_text())
+    finalized = json.loads(path.read_text(encoding="utf-8"))
     assert finalized["endedAtEpochMs"] == 1                                          # 確定値を持つ控えのまま
     path.unlink()
     assert (await client.post("/v1/meetings", json=MEETING)).status_code == 200     # 失われていれば書き直す
-    assert json.loads(path.read_text()) == finalized                                 # 作成時の内容ではなく、DB の確定値から書く
+    assert json.loads(path.read_text(encoding="utf-8")) == finalized                                 # 作成時の内容ではなく、DB の確定値から書く
 
 
 async def test_put_chunk_rejects_bad_key_and_headers(client: httpx.AsyncClient) -> None:
@@ -307,7 +307,7 @@ async def test_finalize_publishes_status_even_when_snapshot_write_fails(client: 
 
     assert (await client.post("/v1/meetings/m-1/finalize", json=body)).status_code == 200   # 再送で控えを書き直す
     assert [e["type"] for e in published] == ["meeting_status"]                              # 同じ遷移を 2 度流さない
-    assert json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())["endedAtEpochMs"] == 2000
+    assert json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))["endedAtEpochMs"] == 2000
 
 
 async def test_corrupt_file_blocks_finalize_until_resend_repairs_it(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -798,6 +798,83 @@ async def test_stalled_recheck_of_a_chunk_registered_while_waiting_releases_the_
     assert (await _raw_put(client)).status_code == 200
 
 
+@pytest.mark.parametrize(("operation", "stalled"), [
+    ("resend", "presence-check"), ("resend", "directory-sync"), ("registered-while-waiting", "directory-sync"),
+    ("finalize", "presence-check"), ("finalize", "directory-sync"), ("reregister", "directory-sync"),
+])
+async def test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge(client: httpx.AsyncClient, ctx: AppContext,
+                                                                           monkeypatch: pytest.MonkeyPatch, operation: str, stalled: str) -> None:
+    """登録済みの録音の有無の確かめ直しとディレクトリの同期も、止まったら上限で打ち切ってロックを手放す。同期できたか分からないので、
+    成功を返さず、行も会議も変えず、ジョブも作らない。動くようになれば、再送は成功する。"""
+    # Arrange: 登録済みの録音（ファイルは無事だが、欠損の印が付いている）。確かめ直しか同期が止まる（取り外し中の記憶装置など）
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    async with ctx.db.write() as conn:
+        [row] = repo.list_chunks(conn, "m-1")
+        repo.update_chunk(conn, row.id, save_status="missing")
+        row = repo.get_chunk(conn, row.id)
+        if operation == "registered-while-waiting":
+            conn.execute("DELETE FROM audio_chunks WHERE id = ?", (row.id,))
+
+    async def send() -> httpx.Response:
+        if operation == "finalize":
+            return await finalize(client, "m-1", mic=1)
+        if operation == "reregister":
+            return await client.post("/v1/meetings", json=MEETING)
+        if operation == "resend":
+            return await _raw_put(client)
+        with monkeypatch.context() as counting:
+            reads = _count_calls(counting, repo, "get_chunk_by_key")
+            async with ctx.db.write() as conn:
+                putting = asyncio.create_task(_raw_put(client))
+                await _wait_until(lambda: reads[0] >= 1)
+                repo.upsert_chunk(conn, row)
+            return await putting
+
+    def state() -> tuple[str, str, int]:
+        with ctx.db.read() as conn:
+            return (repo.get_meeting(conn, "m-1").status, repo.get_chunk_by_key(conn, "m-1", "mic", 0).save_status,
+                    len(repo.list_jobs(conn, "m-1")))
+    resume = threading.Event()
+
+    def stall(*_args: object) -> list[AudioChunk]:
+        resume.wait(timeout=10)
+        return []
+    owner, name = (pipeline, "missing_chunk_files") if stalled == "presence-check" else (routes_phase1, "sync_directories")
+    with monkeypatch.context() as m:
+        m.setattr(routes_phase1, "PUT_RECHECK_TIMEOUT_S", 0.05)
+        m.setattr(owner, name, stall)
+        try:
+            # Act
+            r = await asyncio.wait_for(send(), timeout=3)
+            async with ctx.db.write() as conn:      # 止まったまま。ロックは空いている
+                repo.set_meeting_status(conn, "m-1", "recording")
+        finally:
+            resume.set()
+    # Assert
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+    assert state() == ("recording", "missing", 0)
+    again = await (client.post("/v1/meetings", json=MEETING) if operation == "reregister"
+                   else finalize(client, "m-1", mic=1) if operation == "finalize" else _raw_put(client))
+    assert again.status_code == 200
+
+
+async def test_parallel_reregistrations_do_not_run_out_of_sync_workers(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """登録の再送の同期はロックの外なので重なる。ブラウザが同時に開く接続の数（6 本）までは、枠が足りずに失敗させない。"""
+    # Arrange: 6 件の同期が同時に走るまで、どれも終わらない
+    from minutes_local.api import routes_phase1
+    meetings = [{**MEETING, "meetingId": f"m-{i}"} for i in range(6)]
+    for meeting in meetings:
+        assert (await client.post("/v1/meetings", json=meeting)).status_code == 201
+    together = threading.Barrier(len(meetings), timeout=5)
+    monkeypatch.setattr(routes_phase1, "sync_directories", lambda *_args: together.wait())
+    # Act
+    results = await asyncio.gather(*(client.post("/v1/meetings", json=meeting) for meeting in meetings))
+    # Assert
+    assert [r.status_code for r in results] == [200] * len(meetings)
+
+
 async def test_put_does_not_store_a_chunk_of_a_meeting_deleted_while_waiting(client: httpx.AsyncClient, ctx: AppContext,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
     """PUT が書き込みロックを待つ間に会議が消えたら 404 を返し、消えた会議の録音を作らない。"""
@@ -1030,7 +1107,7 @@ async def test_concurrent_finalize_keeps_first_result_in_db_and_snapshot(client:
     with ctx.db.read() as conn:
         m = repo.get_meeting(conn, "m-1")
     assert m.ended_at in (2000, 3000) and m.total_audio_frames == m.ended_at       # 片方の値だけがそろって残る
-    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())
+    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))
     assert (snapshot["endedAtEpochMs"], snapshot["totalAudioFrames"]) == (m.ended_at, m.total_audio_frames)
 
 
@@ -1048,7 +1125,7 @@ async def test_stop_metadata_is_stored_and_first_finalize_wins(client: httpx.Asy
     with ctx.db.read() as conn:
         m = repo.get_meeting(conn, "m-1")
     assert (m.stop_reason, m.stop_detected_at) == ("mic_ended", 1800)
-    snapshot = json.loads(path.read_text())
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
     assert (snapshot["stopReason"], snapshot["stopDetectedAtEpochMs"]) == ("mic_ended", 1800)
 
 
@@ -1065,7 +1142,7 @@ async def test_invalid_stop_metadata_is_rejected_and_legacy_request_stays_unknow
     # 旧クライアントで確定済みの理由を、後から届いた値で埋めない
     late = {**base, "stopReason": "manual", "stopDetectedAtEpochMs": 1800}
     assert (await client.post("/v1/meetings/m-1/finalize", json=late)).status_code == 200
-    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text())
+    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))
     assert snapshot["stopReason"] is None and snapshot["stopDetectedAtEpochMs"] is None
 
 

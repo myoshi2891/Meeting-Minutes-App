@@ -1214,6 +1214,53 @@ def test_shared_weekday_does_not_hide_a_different_calendar_date(deadline: str, q
 
 
 @pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 別の句の曜日と日付を寄せ集めない
+    ("Friday 11/20", "Suzuki reviews it on Friday, and the draft is due 11/20", False),
+    ("Friday, 11/20", "Suzuki reviews it Friday and ships by 11/20", False),
+    ("Friday 11/20", "Suzuki ships it Monday 11/20 and reviews it Friday 11/27", False),
+    ("Friday 11/20", "Monday 11/20, Friday 11/27", False),
+    ("Friday 11/20 5pm", "Suzuki submits it 11/20 5pm and reviews it Friday", False),
+    ("Friday 5pm 11/20", "Suzuki reviews it Friday 5pm and ships it 11/20", False),
+    ("next Friday 2026-11-20", "Suzuki reviews it next Friday; 2026-11-20 is the deadline", False),
+    ("Friday - 11/20", "Suzuki reviews it Friday and ships it 11/20", False),
+    ("Friday 11/20", "Suzuki reviews it Friday. 11/20 is the ship date", False),
+    ("tomorrow 11/20", "Suzuki reviews it tomorrow and ships it 11/20", False),
+    ("11/20 Friday", "11/20に確認し、Fridayに提出", False),
+    ("Friday 11月20日", "Fridayに確認し、11月20日に提出", False),
+    ("金曜11/20", "金曜に確認し、11/20に提出", False),
+    ("明日(11/20)", "明日確認し、11/20に提出", False),
+    # 同じ組なら、区切り・括弧・語順・前置詞の違いを問わない
+    ("Friday 11/20", "Suzuki will submit it by Friday 11/20", True),
+    ("Friday 11/20", "Suzuki will submit it by Friday, 11/20.", True),
+    ("by Friday, 11/20", "Suzuki will submit it on Friday (11/20)", True),
+    ("Friday 11/20", "Suzuki will submit it by 11/20 Friday", True),
+    ("11/20 (Friday)", "Suzuki will submit it by Friday 11/20", True),
+    ("Friday 11/20 5pm", "Suzuki will submit it Friday 11/20 at 5pm", True),
+    ("next Friday 2026-11-20", "Suzuki will submit it next Friday, 2026-11-20", True),
+    ("Friday 11/27", "Monday 11/20, Friday 11/27", True),
+    ("Friday 11/20", "The review is 11/19, Friday 11/20 is the deadline", True),
+    ("Friday 11/27", "11/20 (Monday), 11/27 (Friday)", True),
+    ("Friday 11/20", "Suzuki will submit it by 11/20, Friday", True),
+    ("11/19 Friday", "The review is 11/19, Friday 11/20 is the deadline", False),
+    ("11/19 (金曜)", "11/19、金曜日11/20に提出", False),
+    ("11/20金曜", "鈴木さんが11/20、金曜までに提出", True),
+    # 読点の後ろの日付に自分の曜日が付いていれば、前の曜日とは組にしない
+    ("11/23 (Monday)", "Suzuki reviews it Friday, 11/23 (Monday) is the deadline", True),
+    ("Friday 11/23", "Suzuki reviews it Friday, 11/23 (Monday) is the deadline", False),
+    ("11/23月曜", "確認は金曜、11/23月曜が期限", True),
+    ("金曜11/23", "確認は金曜、11/23(月曜)が期限", False),
+    ("金曜(11/20)", "鈴木さんが金曜日、11/20までに提出", True),
+    ("金曜11/20", "鈴木さんが金曜の11/20までに提出", True),
+    # 組の片方だけの期限は、組の付いた quote で裏付けられる
+    ("Friday", "Suzuki will submit it by Friday 11/20", True),
+    ("11/20", "Suzuki will submit it by Friday 11/20", True),
+])
+def test_weekday_and_numeric_date_must_be_paired_in_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """曜日・相対の日と月日の日付を並べた deadline は、quote でもその 2 つが並んでいることを求める（段 5）。"""
+    assert _deadline_supported(deadline, quote) is supported
+
+
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
     # 時刻・日付が同じでも、略記の曜日が違う・quote に無いなら通さない
     ("Fri. 5pm", "Suzuki will submit it Mon. 5pm", False),
     ("Fri 5pm", "Suzuki will submit it by 5pm", False),
