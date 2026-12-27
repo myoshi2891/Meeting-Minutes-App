@@ -2438,7 +2438,18 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
 | 2 | コミットし、ディスクに残す（`Database.flush`。§6）。`synchronous = NORMAL` の WAL はコミットのたびには同期しないので、そのまま消すと、電源断で行だけが戻りうる | コミットに失敗したら 1 と同じ。落ちたら、次の起動が行の有無で決め、行の削除をディスクに残してから消す（下の `settle_deletions`） |
 | 3 | 退けた録音を消す（`discard`） | 会議は残らない。録音は退けたまま残り、同じ `DELETE` の送り直しか、次の起動で消す |
 
-退けた録音を戻せないまま（`put_back` の rename も失敗）会議が残ると、次の起動までに、Chunk の再送や会議の登録の再送が同じディレクトリを作り直すことがある。中身のあるディレクトリへの rename は必ず失敗するので、`put_back` は、行き先が既にあれば無いファイルだけを移す（`_move_back`）。行き先にあるファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（`meeting.json` は今の行の内容）なので、上書きしない。もう一度の削除（`set_aside`）も、残っている分を先に戻してから退ける。戻すまでの間、残りの録音は読めず、一覧では `registered: false` になる。戻す先の親が無ければ作る（Phase 3 への移行は、録音の場所を `recordings/local/…` に変える）。
+退けた録音を戻せないまま（`put_back` の rename も失敗）会議が残ると、次の起動までに、Chunk の再送や会議の登録の再送が同じディレクトリを作り直すことがある。中身のあるディレクトリへの rename は必ず失敗するので、`put_back` は、行き先が既にあれば、同じ世代の録音だと確かめてから（下）、無いファイルだけを移す（`_move_back`）。行き先にあるファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（`meeting.json` は今の行の内容）なので、上書きしない。もう一度の削除（`set_aside`）も、残っている分を先に戻してから退ける。戻すまでの間、残りの録音は読めず、一覧では `registered: false` になる。戻す先の親が無ければ作る（Phase 3 への移行は、録音の場所を `recordings/local/…` に変える）。
+
+行き先の録音が、行と同じ世代のものとは限らない。会議を削除して同じ ID で録り直した後に、DB だけを削除の前のバックアップに戻すと、行は前の世代に戻るのに、その場所は後の世代の録音が占めている（Phase 3 の復旧。Phase 3 server §18）。確かめずに合わせると、2 つの録音が 1 つのディレクトリに混ざり、重なった番号の退けた録音は消え、DB を元に戻しても分けられない。そこで `put_back` は次の順に確かめ（`_belongs_to`）、確かめられなければ、どちらも動かさずに記録する。
+
+| 行き先の `meeting.json` | 同じ世代とみなす条件 |
+| --- | --- |
+| 世代（`generation`）が書いてある | 退けた録音の世代と同じ |
+| 無い・読めない・世代が無い（Phase 1 が書いた）・別の会議の控え | 行き先の録音がすべて、会議の行に登録済みの内容（sha256）と一致する。退けている間に Chunk の PUT だけが作り直したディレクトリには控えが無いので、世代だけで決めると、正しい復旧まで止まる |
+
+`meeting.json` は手で編集・破損しうるので、`generation_of` は、会議 ID がディレクトリの名前と同じで、世代がサーバーの振る形（UUID か 16 進 32 桁）のときだけ使う（世代は `.deleted/` の下のパスになる）。
+
+削除（`set_aside`）も、行き先の控えが別の世代を示していれば、登録済みの内容と比べて決める。1 つも一致しなければ、その場所の録音には触れずに会議の行と退けてあった録音だけを消す（録り直した録音は画面に出ておらず、利用者が消そうとしたものではない。Phase 3 の `doctor --rebuild` で会議に戻せる）。すべて一致すれば、控えの世代がずれているだけなので消す。混ざっていれば（ブラウザが同じ録音を送り直し、前の世代と同じ内容に新しい Chunk が加わったときなど）`500` にして何も消さない：この会議の録音を残したまま `204` を返さず（確認項目書 DL-01）、登録の無い録音を巻き込んで消すこともしない。控えから世代が分からず、退けた録音とも合わせられなかったときも、`500` になる。どちらも、その場所の録音を `recordings/` の外へ移せば削除できる（手順は Phase 3 server §2.4）。
 
 `settle_deletions` は、`serve` がロックを取って `build_context` を終えた後、要求を受け付ける前に呼ぶ（§22）。退けた録音の世代の会議の行が残っていれば元へ戻し、無ければ消す。消す前に、段 2 と同じ同期（`db.connection.flush_commits`。§6）をここでも行う：前のプロセスがコミットの直後・同期の前に落ちていると、行の削除は次のプロセスから見えるのに、まだディスクに残っていない。見えたことだけを根拠に消すと、その後の電源断で行だけが戻り、録音の無い会議が残る。同期できなければ（DB が使用中・ディスク満杯など）録音を消さず、次の起動に回す。SQLite はトランザクションの中では同期できないので、`settle_deletions` はトランザクションの外で呼ぶ。中で呼ぶ処理（Phase 3 の `rebuild`）は、録音を戻すだけの `put_back_kept` を使う。片付けられないもの・`.deleted/` の一覧を読めないとき（権限など）は記録して残し、起動は止めない（削除の要求では、読めないことを「無い」とみなさず `500` にする）。退ける場所を `recordings/` の中に置くのは、`recordings/` を別のボリュームへのリンクにしていても rename できるようにするため（外に置くと、削除が必ず失敗する）。「.」で始まる名前は会議 ID になりえない（§21.2）。空き容量が無く行の削除を書けなければ、何も消えない（`507`。§21.1）。
 
@@ -2453,23 +2464,34 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 
 from ..db import repo
 from ..db.connection import flush_commits
 from ..db.models import Meeting
-from .files import sync_directories
+from .files import sha256_file, sync_directories
 
 log = logging.getLogger(__name__)
 
 # recordings/ の中に置く。外（データディレクトリの直下）だと、recordings が別のボリュームへのリンクのとき rename できず、削除が必ず失敗する。
 # 「.」で始まる名前は会議 ID・利用者 ID になりえない（SAFE_ID）
 DELETED_DIR = ".deleted"
+
+# 会議の世代の形：repo.insert_meeting が振る UUID か、移行（db/migrate.py）が振る 16 進 32 桁。控えは外部入力で、世代は .deleted/ の下の
+# パスになるので、この形のものだけを使う
+_GENERATION = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{32}")
+_SNAPSHOT_READ_BYTES = 4 * 1024 * 1024      # 控えを読む上限。書くのは大きくても数百 KB。超えるものは途中で切れて JSON にならず、読めない控えになる
+_AUDIO = (".wav", ".flac", ".fake")         # 録音の拡張子（圧縮は Phase 3）。名前が連番のものだけを録音とみなす（書きかけの .part・.DS_Store などは違う）
+
+# 会議の行に登録済みの録音：(source, 拡張子を除いたファイル名) → ファイルの sha256
+RegisteredAudio = Mapping[tuple[str, str], Collection[str | None]]
 
 
 def _set_aside_entries(recordings_dir: Path) -> list[Path]:
@@ -2488,10 +2510,52 @@ def is_set_aside(recordings_dir: Path, generation: str) -> bool:
     return _entry(recordings_dir, generation) is not None
 
 
-def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
+def generation_of(directory: Path) -> str | None:
+    """directory の録音がどの世代の会議のものか。控え（meeting.json）に書いてある世代を返す。
+
+    分からなければ None：控えが無い・読めない、世代が書かれていない（Phase 1 が書いた）、別の会議の控え（手で写したディレクトリ）
+    """
+    try:
+        with (directory / "meeting.json").open("rb") as f:
+            snapshot = json.loads(f.read(_SNAPSHOT_READ_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("meetingId") != directory.name:
+        return None
+    generation = snapshot.get("generation")
+    return generation if isinstance(generation, str) and _GENERATION.fullmatch(generation) else None
+
+
+def registered_audio(conn: sqlite3.Connection, meeting_id: str) -> RegisteredAudio:
+    """会議の行に登録済みの録音。put_back・set_aside に渡す（会議の行を消す前に読む）。"""
+    # sha256_flac は Phase 3 が足す列（圧縮後のファイルの sha256。sha256 は元の WAV の値）
+    return {(c.source, f"{c.sequence_no:06d}"): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
+
+
+def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
+    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。"""
+    audio = [p for source in ("mic", "system") for p in (directory / source).glob("*")
+             if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
+    return [sha256_file(p) in registered.get((p.parent.name, p.stem), ()) for p in audio]
+
+
+def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
+    """既にある directory の録音が、generation の会議のものだと確かめられるか。確かめられなければ False。
+
+    控えに世代があれば、それで決める。無いとき（退けている間に Chunk の PUT だけが作り直したディレクトリには、控えが無い）は、録音がすべて
+    会議の行に登録済みの内容かで決める。古いバックアップから DB を戻すと、行は前の世代に戻るのに、同じ ID で録り直した録音が場所を占めている
+    """
+    found = generation_of(directory)
+    if found is not None:
+        return found == generation
+    return all(_are_registered(directory, registered))
+
+
+def set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
     """会議の録音のディレクトリを、消し始める前に退ける。既に無ければ何もしない。失敗したら元のまま OSError を送出する。
 
-    会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す
+    会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す。
+    directory にあるのが別の世代の録音だけなら、動かさない（この会議の録音ではないので、消さずに残す。退けてあった分だけを discard が消す）
     """
     try:
         os.lstat(directory)
@@ -2500,8 +2564,16 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
     if directory.is_symlink():
         # rmtree はリンクを消さない。退けた後に分かっても、会議の行はもう無い
         raise OSError(f"recordings directory is a symbolic link: {directory}")
+    if generation_of(directory) not in (None, generation):
+        ours = _are_registered(directory, registered or {})
+        if not any(ours):
+            log.warning("%s holds a recording of another generation than %r; it is not deleted", directory, generation)
+            return
+        if not all(ours):
+            # この会議の録音を残したまま、削除に成功したことにはしない。登録していない録音を巻き込んで消すこともしない
+            raise OSError(f"recordings directory mixes registered and unknown recordings: {directory}")
     # 前の削除が退けたまま戻せなかった録音が残っていれば、先に合わせる（残したままだと、下の rename が中身のある場所に当たって必ず失敗する）
-    put_back(recordings_dir, directory, generation)
+    put_back(recordings_dir, directory, generation, registered)
     target = recordings_dir / DELETED_DIR / generation
     target.parent.mkdir(exist_ok=True)
     directory.rename(target)
@@ -2514,11 +2586,18 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str) -> None:
         raise
 
 
-def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
-    """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。"""
+def put_back(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
+    """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。
+
+    directory が既にあれば、同じ世代の録音だと確かめられたときだけ合わせる（_belongs_to）。確かめられなければ、どちらも動かさない。
+    混ぜると、DB を元に戻しても分けられず、重なった番号の退けた録音は失われる
+    """
     try:
         entry = _entry(recordings_dir, generation)
         if entry is None:
+            return
+        if directory.is_dir() and not _belongs_to(directory, generation, registered or {}):
+            log.error("recordings of generation %r stay in %s: %s is not known to hold the same recording", generation, entry, directory)
             return
         # 親が無いことがある：Phase 3 への移行は録音の場所を利用者ごと（recordings/local/…）に変えるので、移行の前に落ちた削除を戻す時点では、まだ無い
         directory.parent.mkdir(parents=True, exist_ok=True)
@@ -2528,7 +2607,7 @@ def put_back(recordings_dir: Path, directory: Path, generation: str) -> None:
 
 
 def _move_back(source: Path, target: Path) -> None:
-    """source を target へ移す。target が既にあれば、target に無いものだけを移す。
+    """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
     退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送（meeting.json）が、同じ場所を作り直していることがある。
     そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
@@ -2562,7 +2641,7 @@ def put_back_kept(conn: sqlite3.Connection, recordings_dir: Path, directory_of: 
         if meeting is None:
             gone.append(entry)
         else:
-            put_back(recordings_dir, directory_of(meeting), entry.name)
+            put_back(recordings_dir, directory_of(meeting), entry.name, registered_audio(conn, meeting.id))
     return gone
 
 
@@ -3638,7 +3717,7 @@ class JobRunner:
 
 `_heartbeat` は、延長の書き込みが失敗しても（DB のロック・ディスク満杯。`sqlite3.Error`）記録して次の周で続ける。1 回の失敗で終わると、走っているジョブの lease が切れ、Sweeper が戻して二重に実行する。lease（5 分）は延長の間隔（60 秒）より長いので、続けて失敗しなければ間に合う。
 
-`allowed_types` は、重ねない設定（`allow_concurrent_stt_and_llm` が `False`）では STT と要約を双方向に排他にする：STT の実行中は要約を、要約の実行中は STT を lease しない（基本設計 §5.2）。この設定は選定中の STT モデルで決めた値なので、`True` でも、実行中か今すぐ lease できる STT ジョブが実際に読むモデル（`repo.active_stt_models`。ジョブの `model_name`、無ければ会議の `stt_model_used`）と、前のジョブで読んで待機中のワーカーが抱えているモデル（`STTExecutor.resident_models`。§16.2）のどれかが、ワーカーの本数分で予算を超えるなら重ねない（`selection.may_overlap`）。選定だけを見ると、再実行で指定した `large-v3`（3 GiB）と 8B 級の LLM（5 GiB）が 6 GiB の GPU で重なる。再試行の時刻が来ていないジョブは数えない（モデル未配置の待機が、ほかの会議の重ねを止め続けない）。判定は `run_once` が lease と同じ書き込みロックの中で行うので、判定と lease の間に別の Runner の lease は入らない。vad と merge は GPU を使わないので止めない。要約の時間だけ、ほかの会議の STT が待つ。LLM も、選定中のものだけでなく、実行中の要約が使っているもの（`ctx.llm_in_flight`）のどれとも載ることを求める。推論中に設定（`PUT /v1/settings`）やモデルの画面（`GET /v1/models`）で選定が変わっても、走っているのは前の LLM なので、選定だけで決めると予算を超えて STT を始める。
+`allowed_types` は、重ねない設定（`allow_concurrent_stt_and_llm` が `False`）では STT と要約を双方向に排他にする：STT の実行中は要約を、要約の実行中は STT を lease しない（基本設計 §5.2）。この設定は選定中の STT モデルで決めた値なので、`True` でも、実行中か今すぐ lease できる STT ジョブが実際に読むモデル（`repo.active_stt_models`。ジョブの `model_name`、無ければ会議の `stt_model_used`）と、ワーカーが前のジョブで読んで抱えているモデル（`STTExecutor.resident_models`。別のモデルに替えている間は、前のモデルも含む。§16.2）のどれかが、ワーカーの本数分で予算を超えるなら重ねない（`selection.may_overlap`）。選定だけを見ると、再実行で指定した `large-v3`（3 GiB）と 8B 級の LLM（5 GiB）が 6 GiB の GPU で重なる。再試行の時刻が来ていないジョブは数えない（モデル未配置の待機が、ほかの会議の重ねを止め続けない）。判定は `run_once` が lease と同じ書き込みロックの中で行うので、判定と lease の間に別の Runner の lease は入らない。vad と merge は GPU を使わないので止めない。要約の時間だけ、ほかの会議の STT が待つ。LLM も、選定中のものだけでなく、実行中の要約が使っているもの（`ctx.llm_in_flight`）のどれとも載ることを求める。推論中に設定（`PUT /v1/settings`）やモデルの画面（`GET /v1/models`）で選定が変わっても、走っているのは前の LLM なので、選定だけで決めると予算を超えて STT を始める。
 
 実行中かは、行（`leased` / `processing`）に加えて実行中のハンドラの数（`ctx.stt_in_flight`・`ctx.summary_in_flight`。`_run_handler` が数える）でも判定する。STT の再実行（§21.3）と会議の削除は実行中のジョブの行も消し、Sweeper は lease の切れた行を待機に戻すが、どれも推論を止めない。lease の検査（§8 `lease_is_current`）が防ぐのは旧い試行が結果を書くことだけで、GPU は推論が終わるまで空かない。行だけで判定すると、要約の途中の再実行で、別の Runner が STT を始める（STT の途中なら要約を始め、待機中のワーカーを止める処理が走っている推論まで止める）。そのため、要約の途中で再実行すると、新しい STT は前の要約の推論が終わるまで待つ。
 
@@ -4050,6 +4129,8 @@ def probe_in_worker(req: STTRequest) -> STTResult:
         time.sleep(3)           # 無事に終わるが、並行した要求の失敗より後まで走る
     if req.model_name == "die":
         os._exit(1)             # OS に殺された・ネイティブ層で落ちた
+    if req.model_name == "fail":
+        raise RuntimeError("inference failed")      # ワーカーは落ちずに、この要求だけが失敗する
     return STTResult(segments=(), language=None, model_name=req.model_name)
 ```
 
@@ -4063,6 +4144,8 @@ def probe_in_worker(req: STTRequest) -> STTResult:
 | ワーカーの異常終了 | `OOM`（1 段落として再試行）。そのワーカーを作り直す | そのまま走り続ける |
 | 待機中のワーカーの異常終了 | 次のジョブが始めるときに気づき、作り直してから走らせる（そのジョブの失敗にしない） | そのまま走り続ける |
 | 待つ側の取り消し | ワーカーは推論が実際に終わるまで空きにしない（次のジョブを、走っている推論の後ろに並べない） | そのまま走り続ける |
+
+`resident_models` は、要約と重ねてよいかの判定（§13）に、ワーカーが抱えている可能性のあるモデルを答える。ワーカーが前のモデルを手放すのは、別のモデルの要求を渡した時点ではなく、次のモデルを読み始めるとき（`FasterWhisperProvider._load`）で、いつ手放したかは外から見えない。そこで、次のモデルでの推論が成功するまで、前のモデルも数える（`_Worker.held`）。渡した時点で前のモデルを忘れると、大きいモデルから小さいモデルに替える間、小さい方だけを見て、大きい方が残るメモリに LLM を重ねる。失敗した要求からは、読み始める前に失敗したのかが分からないので減らさない。残した分は、次の成功か、ワーカーの作り直し（`release_models` を含む）で消える。引き換えに、モデルを替えた直後の 1 件の間は、実際には載る要約も待たせることがある。
 
 ```python
 # minutes_local/stt/executor.py
@@ -4113,7 +4196,17 @@ class _Worker:
         import multiprocessing as mp
         self.pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))   # プロセスは最初の submit で始まる
         self.model: str | None = None    # 最後に渡したモデル。ワーカーは 1 つだけを、ジョブが終わっても抱える（FasterWhisperProvider）
+        # 抱えている可能性のあるモデル。前のモデルを手放すのは、渡した時点ではなく、ワーカーが次のモデルを読み始めるとき。いつ手放したかは
+        # 外から見えないので、次のモデルでの推論が成功するまで（_release_when_done）、前のモデルも残っているとみなす
+        self.held: set[str] = set()
         self.busy = False
+
+    def reuse_rank(self, model: str) -> int:
+        """model の推論をどのワーカーで始めるかの順（小さいほど先）。読み直しとメモリを増やさないよう、同じモデルを抱えたもの →
+        別のモデルを抱えたもの（読み直しで置き換わる）→ まだ使っていないものの順にする"""
+        if self.model is None:
+            return 2
+        return 0 if self.model == model else 1
 
 
 class PoolExecutor:
@@ -4159,17 +4252,14 @@ class PoolExecutor:
             raise OOMError("stt worker process died (killed by the OS or crashed)") from e
 
     async def _start(self, req: STTRequest) -> tuple[_Worker, Future[STTResult]]:
-        """空いているワーカーで推論を始める。無ければ空くまで待つ（ふつうは Runner の数と同じ本数なので待たない）。
-
-        読み直しとメモリを増やさないよう、同じモデルを抱えたもの → 別のモデルを抱えたもの（読み直しで置き換わる）→ まだ使っていないものの順に選ぶ
-        """
+        """空いているワーカー（_Worker.reuse_rank の順）で推論を始める。無ければ空くまで待つ（ふつうは Runner の数と同じ本数なので待たない）。"""
         while True:
             idle = [w for w in self._workers if not w.busy]
             if not idle:
                 self._freed.clear()
                 await self._freed.wait()
                 continue
-            worker = min(idle, key=lambda w: 0 if w.model == req.model_name else 1 if w.model is not None else 2)
+            worker = min(idle, key=lambda w: w.reuse_rank(req.model_name))
             try:
                 future = worker.pool.submit(self._fn, req)
             except BrokenProcessPool:
@@ -4177,12 +4267,20 @@ class PoolExecutor:
                 continue
             worker.busy = True
             worker.model = req.model_name    # 結果を待たずに記録する。推論が失敗しても、読み込んだモデルはワーカーに残る
+            worker.held.add(req.model_name)
             future.add_done_callback(partial(self._release_when_done, asyncio.get_running_loop(), worker))
             return worker, future
 
-    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, _future: Future[STTResult]) -> None:
-        """推論が実際に終わったときに、worker を空きにする。待つ側が取り消されても、ワーカーは走り続けるので空きにしない。プールの管理スレッドが呼ぶ。"""
+    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, future: Future[STTResult]) -> None:
+        """推論が実際に終わったときに、worker を空きにする。待つ側が取り消されても、ワーカーは走り続けるので空きにしない。プールの管理スレッドが呼ぶ。
+
+        成功していれば、ワーカーが抱えるのは今のモデルだけになった。失敗からは分からない（読み始める前に失敗したのかもしれない）ので、減らさない
+        """
+        succeeded = not future.cancelled() and future.exception() is None
+
         def free() -> None:
+            if succeeded and worker.model is not None:
+                worker.held = {worker.model}
             worker.busy = False
             self._freed.set()
         try:
@@ -4201,8 +4299,9 @@ class PoolExecutor:
         return True
 
     def resident_models(self) -> Collection[str]:
-        """ワーカーが抱えている可能性のあるモデル。ワーカーは最後に使った 1 つをジョブの後も手放さない（FasterWhisperProvider）。"""
-        return frozenset(w.model for w in self._workers if w.model is not None)
+        """ワーカーが抱えている可能性のあるモデル。ワーカーは最後に使った 1 つをジョブの後も手放さない（FasterWhisperProvider）。
+        別のモデルに替えている間は、前のモデルも含む（_Worker.held）。"""
+        return frozenset().union(*(w.held for w in self._workers))
 
     def release_models(self) -> None:
         """ワーカーを止めてモデルのメモリを空ける。次の STT は新しいワーカーで読み直す。STT が走っていないときに呼ぶ（走っていれば巻き込む）。
@@ -6065,6 +6164,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from typing import TypeVar
 
 from ..db import repo
@@ -6277,19 +6377,19 @@ async def _write_off_loop(fn: Callable[[], _T]) -> _T:
 
     ループで書くと、止まった記憶装置（取り外し中など）が、読み取りの API・SSE まで止める。読み取り（_read_off_loop）と違って上限を付けず、
     呼び出し側が取り消されても、終わるまで抜けない。書き込みのスレッドは止められないので、先に抜けてロックを手放すと、その間に削除・作り直しされた
-    会議の場所へ、後からの rename が前の録音を置く。取り消しは、終わった後に伝える（取り消しは終わるまで何度も届きうるので、そのたびに待ち直す）
+    会議の場所へ、後からの rename が前の録音を置く。取り消しは、終わった後に伝える
     """
     work = asyncio.wrap_future(_start_daemon_read(fn, "storage-write"))
-    cancelled: asyncio.CancelledError | None = None
-    while not work.done():
-        try:
-            await asyncio.wait({work})
-        except asyncio.CancelledError as e:
-            cancelled = e
-    if cancelled is not None:
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        # 取り消しは、この要求が終わるまで何度でも届く（anyio はイベントループの 1 周ごとに送り直す）。最初の 1 つを下で伝えるので、残りは捨てて待ち直す
+        while not work.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
         if work.exception() is not None:      # 取り出さない例外の警告を出さず、記録に残す
             log.error("a write failed after its request was cancelled: %s", work.exception())
-        raise cancelled
+        raise
     return work.result()
 
 
@@ -6829,7 +6929,7 @@ Phase 1 §12 の 5 エンドポイント。リクエスト／レスポンス形�
 | 確定の対象 | 照合した会議の行（世代 `generation`）と Chunk の行（`id` と `sha256` の集合）のまま。照合は書き込みロックの外で行うので、確定のトランザクションの中で確かめ直す | 会議が削除された・同じ ID で作り直されたなら `404 NOT_FOUND`、Chunk の行が増えた・入れ替わったなら `409 CONFLICT_CHUNKS_MISSING` |
 | 確定の録音 | 照合の後も全 Chunk のファイルが残っている（`pipeline.missing_chunk_files`。確定のトランザクションの中で、有無だけを見る。`PUT_RECHECK_TIMEOUT_S` で打ち切る） | `409 CONFLICT_CHUNKS_MISSING`（打ち切ったら `500`。確定しない）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）と、行はそのままで録音が欠ける |
 | 確定の前の同期 | 録音を載せているディレクトリ（source ごとに 1 つ）を、同じトランザクションの中で、`verified` にする前に同期する（`_sync_chunk_directories`。上限は、ディレクトリごとではなく全体で `PUT_RECHECK_TIMEOUT_S`） | 同期できない・打ち切ったなら `500`、満杯なら `507`。`verified` にも確定にもせず、ジョブも作らない。書き戻しが rename の後の同期に失敗した Chunk（PUT は `500`）も、ファイルは見えていて一覧では `registered: true` になるので、ブラウザは送り直さずに確定へ進む。確定の成功を見て手元の録音を消すと、電源断で両方を失う |
-| `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直し、あればディレクトリを同期してから返す（Chunk の再送と同じ上限で打ち切り、`500` を返す。書き込みロックの外で重なるので、枠は分ける：`_reregister_sync_slots`）。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く。会議の行をコミットした後に、書き込みロックを取り直し、会議の世代が同じことを確かめてから書く（`_write_meeting_json`）。その間に会議が削除・作り直しされていれば書かない（書くと、消した録音のディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。確定はコミット済みなので `200` のまま | ディスク不足は `507 INSUFFICIENT_STORAGE` |
+| `meeting.json` | 会議の作成時に書く。再送時はファイルがないときだけ書き直し、あればディレクトリを同期してから返す（Chunk の再送と同じ上限で打ち切り、`500` を返す。書き込みロックの外で重なるので、枠は分ける：`_reregister_sync_slots`）。確定時に確定値で上書きする。どの経路も DB の会議行から同じ形（`_meeting_json`、確定前の確定値は `null`）で書く。会議の世代（`generation`）も書く：DB を古いバックアップに戻した後に、そこにある録音が行と同じ世代のものかを確かめるのに使う（§10.4。Phase 1 が書いた控えには無い）。会議の行をコミットした後に、書き込みロックを取り直し、会議の世代が同じことを確かめてから書く（`_write_meeting_json`）。その間に会議が削除・作り直しされていれば書かない（書くと、消した録音のディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。確定はコミット済みなので `200` のまま | ディスク不足は `507 INSUFFICIENT_STORAGE` |
 
 Phase 2 で加えた挙動：`frameClockDriftMs` の保存（基本設計 §16.3.1。欠落・非数値・float にできない値は無視。`wallClockStartEpochMs` が無い・SQLite の INTEGER に収まらないときは、受け取った時刻（Chunk の `created_at` と同じ値）で記録し、Chunk の長さは足さない（足すと未来の時刻になる）。計測値のために録音の保存を止めない。`_sync_sample`）、`GET /v1/health` の `freeDiskBytes`（要求のたびに読む。読めなければ 0）、確定時のジョブ生成（§12）、`meeting_status` の通知。通知は**この要求が状態を進めたときだけ**流す（確定済み会議への再送で `transcribing` を流すと、`completed` の会議の画面が処理中へ戻る）。通知は `meeting.json` の書き出しより先に行う（書き出しが `507` で終わっても遷移はコミット済みで、再送では状態を進めないため通知の機会がなくなる）。Chunk が 0 件の会議も確定でき、vad ジョブがないので `on_finalized` がその場で merge を判定する（§12）。
 
@@ -6944,9 +7044,10 @@ def _meeting_json(m: Meeting) -> bytes:
     """meeting.json（録音メタデータの控え、Phase 1 §13）。作成・再送・確定のどこで書いても同じ形にする。
 
     作成時の要求（req）から書くと、確定後に控えが失われて再送されたとき確定値のない控えに戻る。DB の会議行を正とする。
+    世代（generation）は、DB を古いバックアップに戻した後に、録音が行と同じ世代のものかを確かめるのに使う（storage/deletion.py generation_of）。
     """
     return json.dumps({
-        "meetingId": m.id, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
+        "meetingId": m.id, "generation": m.generation, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
         "nativeSampleRate": m.native_sample_rate, "consentConfirmedAt": m.consent_confirmed_at,
         "endedAtEpochMs": m.ended_at, "totalAudioFrames": m.total_audio_frames,
         "stopReason": m.stop_reason, "stopDetectedAtEpochMs": m.stop_detected_at,
@@ -7465,8 +7566,9 @@ async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[
                     return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
                 # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
                 # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                registered = deletion.registered_audio(conn, meeting_id)      # 行を消す前に読む
                 repo.delete_meeting(conn, meeting_id)
-                deletion.set_aside(recordings_dir, recordings, m.generation)
+                deletion.set_aside(recordings_dir, recordings, m.generation, registered)
                 moved = recordings
             elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
                 # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
@@ -9260,8 +9362,10 @@ async def test_non_ascii_credentials_are_rejected_not_an_error(ctx: AppContext, 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(ctx, TOKEN)), base_url=BASE) as c:
         denied = await c.get("/v1/meetings", headers=headers)
         health = await c.get("/v1/health", headers=headers)
-    assert denied.status_code == 401 and denied.json()["code"] == "UNAUTHORIZED"
-    assert health.status_code == 200 and "capabilities" not in health.json()
+    assert denied.status_code == 401
+    assert denied.json()["code"] == "UNAUTHORIZED"
+    assert health.status_code == 200
+    assert "capabilities" not in health.json()
 
 
 async def test_preflight_is_answered_without_token_for_dev_origin_only(ctx: AppContext) -> None:
@@ -10081,11 +10185,14 @@ async def test_stalled_write_does_not_block_the_server(client: httpx.AsyncClient
         # Act: 書き込みの途中で、別の要求に答えられる
         listed = await asyncio.wait_for(client.get("/v1/meetings"), timeout=1)
         # Assert: 書き終わるまで、書き込みロックは手放さない（会議の削除と入れ替わらない）
-        assert listed.status_code == 200 and not written.is_set() and ctx.db._lock.locked()
+        assert listed.status_code == 200
+        assert not written.is_set()
+        assert ctx.db._lock.locked()
     finally:
         resume.set()
         response = await asyncio.wait_for(task, 5)
-    assert response.status_code in (200, 201) and written.is_set()
+    assert response.status_code in (200, 201)
+    assert written.is_set()
 
 
 async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -10113,7 +10220,8 @@ async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: h
     # Assert
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(putting, 5)
-    assert still_locked and (await asyncio.wait_for(deleting, 5)).status_code == 204
+    assert still_locked
+    assert (await asyncio.wait_for(deleting, 5)).status_code == 204
     assert not recording_dir(ctx, "m-1").exists()
 
 
@@ -10252,7 +10360,8 @@ def test_mac_flush_failure_is_not_reported_as_saved(tmp_path: Path, monkeypatch:
     monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=broken))
     with pytest.raises(OSError):
         write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
-    assert list(tmp_path.rglob("*.wav")) == [] and list(tmp_path.rglob("*.part")) == []
+    assert list(tmp_path.rglob("*.wav")) == []
+    assert list(tmp_path.rglob("*.part")) == []
 
 
 def test_checkpoints_are_flushed_past_the_drive_cache(ctx: AppContext) -> None:
@@ -10613,7 +10722,8 @@ def test_unreadable_ancestors_do_not_stop_the_start(tmp_path: Path, monkeypatch:
     # Act
     fd = acquire_data_dir_lock(tmp_path / "data")
     # Assert
-    assert fd is not None and tmp_path.stat().st_ino in synced
+    assert fd is not None
+    assert tmp_path.stat().st_ino in synced
     os.close(fd)
 
 
@@ -13077,8 +13187,9 @@ async def test_expired_summary_returns_the_meeting_to_a_readable_status(client: 
     async def lost(_ctx: AppContext, _job: Job) -> str | None:
         raise asyncio.CancelledError
     if started:
+        losing = JobRunner(ctx, {"synthesize_minutes": lost})
         with pytest.raises(asyncio.CancelledError):
-            await JobRunner(ctx, {"synthesize_minutes": lost}).run_once()
+            await losing.run_once()
     async with ctx.db.write() as conn:
         if not started:
             assert repo.lease_job(conn, "w-dead", ["synthesize_minutes"], now_ms()) is not None
@@ -13130,7 +13241,8 @@ async def test_waiting_merge_does_not_start_while_a_chunk_is_unfinished(client: 
     ran = await runner.run_until_idle(max_jobs=20)
     # Assert
     with ctx.db.read() as conn:
-        assert ran == 1 and repo.get_job(conn, second).status == stt_ends
+        assert ran == 1
+        assert repo.get_job(conn, second).status == stt_ends
         assert repo.get_meeting(conn, "m-1").transcript_version == 1
     # Act / Assert: STT が終われば、両方の Chunk を載せて 1 回だけ版を上げる
     if stt_ends == "failed":
@@ -13139,7 +13251,8 @@ async def test_waiting_merge_does_not_start_while_a_chunk_is_unfinished(client: 
         conn.execute("UPDATE processing_jobs SET next_run_at = 0")
     await runner.run_until_idle()
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
 
 
 async def test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -13161,7 +13274,8 @@ async def test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start(clien
     await runner.run_until_idle()
     # Assert
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0}
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0}
 
 
 async def test_leased_merge_waits_for_a_chunk_requested_before_it_writes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
@@ -13183,7 +13297,9 @@ async def test_leased_merge_waits_for_a_chunk_requested_before_it_writes(client:
     await racing.run_until_idle()
     # Assert: 版は 1 回だけ上がり、両方の Chunk が載る。試行回数も使わない
     transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
-    assert requested and transcript["transcriptVersion"] == 2 and {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+    assert requested
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
     assert [(j.status, j.attempts) for j in _merges(ctx)] == [("completed", 1)]
 
 
@@ -13207,7 +13323,9 @@ async def test_removing_the_merge_without_a_replacement_publishes_the_whole_list
     # Assert
     assert _merges(ctx) == []
     lists = [[j["id"] for j in e["jobs"]] for e in published if e["type"] == "jobs"]
-    assert len(lists) == 1 and merge.id not in lists[0] and len(lists[0]) == 5          # vad 2 件・STT 2 件・要約
+    assert len(lists) == 1
+    assert merge.id not in lists[0]
+    assert len(lists[0]) == 5          # vad 2 件・STT 2 件・要約
 
 
 @pytest.mark.parametrize("ended_by", ["failure", "lease-expired"])
@@ -13255,7 +13373,8 @@ async def test_downgrade_advances_updated_at_of_the_waiting_jobs_it_changes(clie
     # Assert
     with ctx.db.read() as conn:
         after = repo.get_job(conn, before.id)
-    assert (before.model_name, after.model_name) == ("small", "base") and after.updated_at == before.updated_at + 1
+    assert (before.model_name, after.model_name) == ("small", "base")
+    assert after.updated_at == before.updated_at + 1
 ```
 
 ### 23.4.1 既存 DB のアップグレードと fencing token
@@ -16061,7 +16180,8 @@ async def test_drift_difference_beyond_float_does_not_break_the_meeting(client: 
     # Act
     detail = await client.get("/v1/meetings/m-1")
     # Assert
-    assert detail.status_code == 200 and detail.json()["syncDriftMs"] == {"p95": 2.0, "p99": 2.0}
+    assert detail.status_code == 200
+    assert detail.json()["syncDriftMs"] == {"p95": 2.0, "p99": 2.0}
 
 
 async def test_missing_drift_field_is_ignored_not_rejected(client: httpx.AsyncClient, ctx: AppContext) -> None:
@@ -16298,7 +16418,8 @@ def test_detected_gpu_is_the_one_cuda_runs_on(monkeypatch: pytest.MonkeyPatch, e
     gpu = detect._detect_cuda()
     # Assert
     name, mib = expected
-    assert gpu is not None and (gpu.name, gpu.vram_bytes) == (name, None if mib is None else mib * 1024 * 1024)
+    assert gpu is not None
+    assert (gpu.name, gpu.vram_bytes) == (name, None if mib is None else mib * 1024 * 1024)
 
 
 def _cuda(vram_gib: int) -> Hardware:
@@ -16589,7 +16710,8 @@ async def test_ollama_inventory_has_a_total_deadline(monkeypatch: pytest.MonkeyP
         # Act
         models = await asyncio.wait_for(provider.list_models(), 3)
     # Assert: 送り終わり（5 秒）を待っていない
-    assert models is None and 0 < sent < 50
+    assert models is None
+    assert 0 < sent < 50
 
 
 # ---- faster-whisper の呼び出し（スタブ） ----
@@ -16669,7 +16791,8 @@ async def test_only_memory_errors_lower_the_model(whisper_dir: Path, message: st
 def test_python_memory_error_is_oom_whatever_it_says(message: str) -> None:
     """MemoryError は文言が空のことが多い（PCM の変換の確保の失敗など）。文言ではなく型で OOM にする。ほかの例外は従来どおり。"""
     err = normalize_exception(MemoryError(message))
-    assert err.error_class == "OOM" and err.message                    # 空の last_error を残さない
+    assert err.error_class == "OOM"
+    assert err.message                    # 空の last_error を残さない
     assert normalize_exception(ValueError("")).error_class == "INTERNAL"
 
 
@@ -16738,7 +16861,8 @@ async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -
             while not pool._broken:                                   # プールの管理スレッドが気づくまで
                 await asyncio.sleep(0.01)
         # Act / Assert
-        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok" and ex.recycle_count == 1
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+        assert ex.recycle_count == 1
     finally:
         ex.shutdown()
 
@@ -16756,7 +16880,8 @@ async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         # Act / Assert: 空いている方のワーカーで走る（固まった方に渡すと、60 秒待つ）
-        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok" and ex.recycle_count == 0
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+        assert ex.recycle_count == 0
         assert [w.busy for w in ex._workers].count(True) == 1
     finally:
         ex.shutdown()
@@ -16773,6 +16898,46 @@ async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
         ex.release_models()
         assert (set(ex.resident_models()), ex.recycle_count) == (set(), 1)
         assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_replaced_model_is_counted_until_the_worker_finishes_with_the_next_one() -> None:
+    """別のモデルの要求を渡しただけでは、ワーカーは前のモデルを手放していない（手放すのは、次のモデルを読み始めるとき）。次のモデルでの推論が
+    成功するまで両方を数える。渡した時点で前のモデルを忘れると、小さいモデルだけを見て、大きいモデルが残るメモリに LLM を重ねる。"""
+    # Arrange: 前のモデルを抱えたワーカー
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        # Act: 別のモデルの要求を渡す
+        switching = asyncio.create_task(ex.transcribe(_probe("slow"), 30.0))
+        async with asyncio.timeout(10):
+            while not ex._workers[0].busy:
+                await asyncio.sleep(0.01)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "slow"}
+        await switching
+        assert set(ex.resident_models()) == {"slow"}
+    finally:
+        ex.shutdown()
+
+
+async def test_failed_request_does_not_confirm_that_the_previous_model_was_released() -> None:
+    """失敗した要求からは、前のモデルを手放したかが分からない。次の成功か、ワーカーの作り直しまで数え続ける。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        failing = _probe("fail")
+        # Act
+        with pytest.raises(RuntimeError):
+            await ex.transcribe(failing, 30.0)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "fail"}
+        ex.release_models()
+        assert set(ex.resident_models()) == set()
+        await ex.transcribe(_probe("ok"), 30.0)
+        assert set(ex.resident_models()) == {"ok"}
     finally:
         ex.shutdown()
 
@@ -16910,7 +17075,8 @@ async def test_summary_waits_when_the_llm_chosen_at_its_start_does_not_fit_besid
     assert await runner.run_once()
     # Assert: LLM を呼ばず、試行回数も使わない。会議は transcript を読める状態に戻る
     job = await _summary_job(ctx)
-    assert llm_provider.requests == [] and (job.status, job.attempts) == ("pending", 0)
+    assert llm_provider.requests == []
+    assert (job.status, job.attempts) == ("pending", 0)
     assert (await client.get("/v1/meetings/m-1")).json()["status"] == "transcribed"
     # Assert: STT が走っている間は、取り直しを繰り返さない。終われば要約する
     assert await runner.run_once() is False
@@ -16934,7 +17100,8 @@ async def test_summary_releases_idle_stt_models_for_the_llm_chosen_at_its_start(
     # Act
     assert await runner.run_once()
     # Assert
-    assert calls_at_release == [0] and len(llm_provider.requests) == 1
+    assert calls_at_release == [0]
+    assert len(llm_provider.requests) == 1
 
 
 async def test_summary_that_lost_its_job_while_choosing_the_llm_does_not_send_a_transcript(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
@@ -16962,7 +17129,8 @@ async def test_summary_that_lost_its_job_while_choosing_the_llm_does_not_send_a_
     # Act
     assert await runner.run_once()
     # Assert
-    assert llm_provider.requests == [] and ctx.llm_in_flight == []
+    assert llm_provider.requests == []
+    assert ctx.llm_in_flight == []
 
 
 @pytest.mark.parametrize("changed_by", ["settings", "models-screen"])
@@ -16992,7 +17160,8 @@ async def test_overlap_counts_the_llm_that_is_still_running(client: httpx.AsyncC
             ctx.settings = ctx.settings.with_overrides({"llm_model": "llama3.2:3b"})
             assert (await client.get("/v1/models")).status_code == 200
         # Assert
-        assert ctx.models.llm == "llama3.2:3b" and ctx.models.allow_concurrent_stt_and_llm
+        assert ctx.models.llm == "llama3.2:3b"
+        assert ctx.models.allow_concurrent_stt_and_llm
         assert "transcribe_chunk" not in other.allowed_types()
     finally:
         release.set()
@@ -17009,7 +17178,8 @@ async def test_stt_waits_when_the_model_chosen_at_its_start_does_not_fit_beside_
     model = models_dir.whisper_model_dir(ctx.settings.models_dir, "large-v3")
     model.rename(model.with_name("elsewhere"))
     refresh_stt(ctx)
-    assert ctx.models.stt is None and ctx.models.allow_concurrent_stt_and_llm
+    assert ctx.models.stt is None
+    assert ctx.models.allow_concurrent_stt_and_llm
     await create_meeting(client)
     await put_chunk(client, "m-1", 0, sine_pcm(1))
     await finalize(client, "m-1", mic=1)
@@ -17021,7 +17191,8 @@ async def test_stt_waits_when_the_model_chosen_at_its_start_does_not_fit_beside_
     # Assert: 要約が走っている間は取り直しを繰り返さない。終われば large-v3 で走る
     with ctx.db.read() as conn:
         [job] = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"]
-    assert stt_provider.calls == [] and (job.status, job.attempts) == ("pending", 0)
+    assert stt_provider.calls == []
+    assert (job.status, job.attempts) == ("pending", 0)
     assert await runner.run_once() is False
     async with ctx.db.write() as conn:
         conn.execute("DELETE FROM meetings WHERE id = 'm-other'")
@@ -17876,6 +18047,7 @@ STT の再実行・無音 Chunk の手動 STT・設定の変更・失敗の除�
 """状態を書き換えるエンドポイントが、前提を満たさない呼び出しを 4xx で断り、何も変えないこと。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -18441,7 +18613,8 @@ async def _delete_that_cannot_be_put_back(client: httpx.AsyncClient, ctx: AppCon
         m.setattr(os, "rename", only_away)
         m.setattr(deletion, "sync_directories", broken)
         assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 500
-    assert not rec.exists() and len(_stored_audio(ctx)) == 2
+    assert not rec.exists()
+    assert len(_stored_audio(ctx)) == 2
 
 
 @pytest.mark.parametrize("then", ["restart", "delete"])
@@ -18458,15 +18631,18 @@ async def test_recordings_left_aside_are_recovered_after_the_directory_was_recre
     if then == "delete":
         # Act / Assert: 起動し直さなくても、もう一度の削除で消し終える
         assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
-        assert _stored_audio(ctx) == [] and not rec.exists()
+        assert _stored_audio(ctx) == []
+        assert not rec.exists()
         return
     # Act: 次の起動
     with ctx.db.read() as conn:
         deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
     # Assert: 2 件とも元の場所にあり、.deleted には残らない
     assert [c["registered"] for c in (await client.get("/v1/meetings/m-1/chunks")).json()["chunks"]] == [True, True]
-    assert (rec / "mic/000000.wav").stat().st_ino == repaired and (rec / "meeting.json").is_file()
-    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"] and not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+    assert (rec / "mic/000000.wav").stat().st_ino == repaired
+    assert (rec / "meeting.json").is_file()
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
     assert (await finalize(client, "m-1", mic=2)).status_code == 200
 
 
@@ -18480,7 +18656,163 @@ async def test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet(cl
     with ctx.db.read() as conn:
         deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda _m: moved)
     # Assert
-    assert (moved / "mic/000001.wav").is_file() and not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+    assert (moved / "mic/000001.wav").is_file()
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
+def _files(ctx: AppContext) -> dict[str, bytes]:
+    """recordings/ の下のすべてのファイルの内容。"""
+    root = ctx.settings.recordings_dir
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+async def _older_row_restored_over_a_new_recording(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, leftover: bool) -> str:
+    """2 件の会議を削除し、同じ ID で 3 件の別の録音をした後、DB だけを削除の前の控えに戻した状態を作る。戻り値は前の会議の世代。
+
+    leftover：前の録音は消し終えず、.deleted に残っている（削除のコミットの後、録音を消すところで失敗した）
+    """
+    generation = await _two_chunk_meeting(client)
+    backup = sqlite3.connect(":memory:")
+    with ctx.db.read() as conn:
+        conn.backup(backup)
+    with monkeypatch.context() as m:
+        if leftover:
+            m.setattr(deletion.shutil, "rmtree", _refuse_removal)
+        deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    assert deleted.status_code == (500 if leftover else 204)
+    await create_meeting(client)
+    for seq in range(3):
+        assert (await put_chunk(client, "m-1", seq, sine_pcm(1, freq=880))).status_code == 201
+    restored = sqlite3.connect(ctx.db.path)
+    backup.backup(restored)
+    restored.close()
+    backup.close()
+    return generation
+
+
+def _refuse_removal(path: Path) -> None:
+    raise PermissionError(13, "in use", str(path))
+
+
+def _settle(ctx: AppContext) -> None:
+    with ctx.db.read() as conn:
+        deletion.settle_deletions(conn, ctx.settings.recordings_dir, lambda m: recording_dir(ctx, m.id))
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+async def test_startup_does_not_mix_recordings_of_two_generations(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                  snapshot: bool) -> None:
+    """戻す先に、同じ ID で録り直した別の世代の録音があれば、退けた録音を混ぜない。どちらも動かさず、消さない。混ぜると、DB を元に戻しても
+    分けられず、重なった番号の退けた録音は失われる。控え（meeting.json）が失われていても、登録済みの録音と違うことで見分ける。"""
+    # Arrange
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    if not snapshot:
+        (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act
+    _settle(ctx)
+    # Assert
+    assert len([name for name in before if name.endswith(".wav")]) == 5
+    assert _files(ctx) == before
+
+
+@pytest.mark.parametrize("leftover", [True, False])
+async def test_deleting_a_restored_meeting_keeps_the_newer_recording(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                     leftover: bool) -> None:
+    """古い DB から戻った会議を削除しても、消すのはその会議の録音だけ。同じ場所にある、録り直した別の世代の録音は残す（画面にも出ていない）。"""
+    # Arrange
+    generation = await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover)
+    newer = {name: data for name, data in _files(ctx).items() if not name.startswith(deletion.DELETED_DIR)}
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 204
+    assert (await client.get("/v1/meetings/m-1")).status_code == 404
+    assert _files(ctx) == newer
+
+
+@pytest.mark.parametrize(("unregistered", "status"), [(False, 204), (True, 500)])
+async def test_delete_never_reports_success_while_its_own_audio_remains(client: httpx.AsyncClient, ctx: AppContext, unregistered: bool, status: int) -> None:
+    """控えの世代が違っていても、この会議に登録済みの録音がそこにあるなら、残したまま 204 を返さない（削除した会議の録音は必ず消える。DL-01）。
+    すべて登録済みなら消し、登録していない録音も混ざっていれば、失敗にして何も消さない。"""
+    # Arrange: 控えの世代だけが行と食い違う（世代の列が無い控えに DB を戻し、移行で振り直したなど）
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    snapshot = json.loads((rec / "meeting.json").read_text(encoding="utf-8"))
+    (rec / "meeting.json").write_text(json.dumps({**snapshot, "generation": "0" * 32}), encoding="utf-8")
+    if unregistered:
+        (rec / "mic/000002.wav").write_bytes(b"another recording")
+    before = _files(ctx)
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == status
+    assert _files(ctx) == (before if unregistered else {})
+
+
+async def test_delete_fails_when_it_cannot_tell_whose_recording_is_there(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """控えが失われ、どの世代の録音か決められなければ、削除を失敗にして何も消さない。"""
+    # Arrange
+    generation = await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 500
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert _files(ctx) == before
+
+
+async def test_recordings_are_put_back_next_to_a_chunk_recorded_meanwhile(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """退けたまま戻せなかった間に届いた新しい Chunk だけがディレクトリにあっても、会議の行に登録済みの内容なら同じ会議の録音とみなして戻す。
+    録音でないファイル（macOS の .DS_Store、書きかけの .part）は、判断に使わない。"""
+    # Arrange: 録音は .deleted に退けたまま。控えの無いディレクトリに、3 件目だけが届く
+    generation = await _two_chunk_meeting(client)
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 2, sine_pcm(1))).status_code == 201
+    for name in (".DS_Store", "000003.wav.x1.part"):
+        (recording_dir(ctx, "m-1") / "mic" / name).write_bytes(b"x")
+    # Act
+    _settle(ctx)
+    # Assert
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav", "000002.wav"]
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+    assert (recording_dir(ctx, "m-1") / "meeting.json").is_file()
+
+
+_OTHER = "0" * 32
+_UUID = "00000000-0000-4000-8000-000000000000"
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    (f'{{"meetingId": "m-1", "generation": "{_UUID}"}}', _UUID),
+    (f'{{"meetingId": "m-1", "generation": "{_OTHER}"}}', _OTHER),
+    ('{"meetingId": "m-1"}', None),                                            # Phase 1 が書いた控え
+    (f'{{"meetingId": "m-2", "generation": "{_OTHER}"}}', None),               # 手で写した、別の会議の控え
+    ('{"meetingId": "m-1", "generation": "../m-2"}', None),                    # サーバーが振る形でない（後でパスになる）
+    ('{"meetingId": "m-1", "generation": 1}', None),
+    ("[]", None), ("{", None), ("[" * 100_000, None), (None, None),
+], ids=["created", "migrated", "phase1", "copied", "path", "number", "array", "broken", "nested", "missing"])
+def test_generation_is_read_only_from_a_well_formed_snapshot(tmp_path: Path, content: str | None, expected: str | None) -> None:
+    """録音の世代は、控えに決まった形で書いてあるときだけ使う。控えは手で編集・破損しうるので、それ以外は「分からない」にする。"""
+    # Arrange
+    directory = tmp_path / "m-1"
+    directory.mkdir()
+    if content is not None:
+        (directory / "meeting.json").write_text(content, encoding="utf-8")
+    # Act / Assert
+    assert deletion.generation_of(directory) == expected
+
+
+async def test_snapshot_records_the_generation_of_the_meeting(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """会議の控えには、作成時も確定時も、行と同じ世代を書く。書かないと、DB を戻した後に、どの世代の録音かが分からない。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    # Act / Assert
+    assert deletion.generation_of(recording_dir(ctx, "m-1")) == generation
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+    assert deletion.generation_of(recording_dir(ctx, "m-1")) == generation
 
 
 async def test_startup_continues_when_set_aside_recordings_cannot_be_listed(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
@@ -18507,7 +18839,8 @@ async def test_startup_continues_when_set_aside_recordings_cannot_be_listed(clie
         settle()
         resent = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
     # Assert
-    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"] and any(r.exc_info for r in caplog.records)
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert any(r.exc_info for r in caplog.records)
     assert resent.status_code == 500
     settle()
     assert _stored_audio(ctx) == []
@@ -18810,6 +19143,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | STT 実行中は要約を、要約の実行中は STT を lease しない（重ねてよいときを除く。ジョブが実際に読むモデルで決める） | `test_allowed_types_excludes_summary_while_stt_running`、`test_allowed_types_excludes_stt_while_summary_running`、`test_overlap_follows_the_model_the_job_will_load`、`test_waiting_job_does_not_block_overlap_before_it_can_run` |
 | 実行中のジョブの行が消えても・待機に戻っても（STT の再実行・会議の削除・lease 切れの回収）、推論が終わるまで STT と要約を重ねない（§13 `_run_handler`） | `test_exclusion_holds_until_the_handler_ends_even_if_its_row_vanishes`、`test_summary_that_cannot_overlap_starts_after_idle_workers_release` |
 | 待機中のワーカーが抱えるモデルも予算に数え、重ねない要約の前に手放す（§13） | `test_overlap_counts_a_model_left_in_an_idle_worker`、`test_summary_that_cannot_overlap_starts_after_idle_workers_release`、`test_pool_reports_and_releases_the_models_its_workers_hold` |
+| ワーカーが別のモデルに替える間は、次のモデルでの推論が成功するまで、前のモデルも予算に数える（§16.2） | `test_replaced_model_is_counted_until_the_worker_finishes_with_the_next_one`、`test_failed_request_does_not_confirm_that_the_previous_model_was_released` |
 | 外部通信ゼロ（モジュール規則・Ollama への要求はプロキシを通らない） | `test_httpx_only_in_allowed_modules`・`test_network_modules_only_in_allowed_modules`・`test_ollama_requests_do_not_go_through_a_configured_proxy` |
 | ワーカーは DB を触らない（どの import の形でも見つける） | `test_stt_worker_does_not_import_db`、`test_db_import_is_detected_in_every_form` |
 | 既存 DB のアップグレード（列補完・会議の世代） | `test_phase1_db_gains_missing_columns_and_keeps_rows`、`test_existing_meetings_get_distinct_generations_that_migrate_keeps`、`test_migrate_is_idempotent` |
@@ -18830,7 +19164,8 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | LLM の目安は量子化に合わせ、VRAM は推論に使う GPU のものを使う（§9） | `test_llm_estimate_follows_the_quantization`、`test_detected_gpu_is_the_one_cuda_runs_on` |
 | 書き込みはイベントループの外で行い、終わるまでロックを持つ。コミットの後に消えた会議の控えは書かない（§21.2） | `test_stalled_write_does_not_block_the_server`、`test_cancelled_put_keeps_the_write_lock_until_its_write_ends`、`test_meeting_json_is_not_written_for_a_meeting_deleted_after_the_commit` |
 | macOS では記憶装置のキャッシュの先まで書き出す。データディレクトリの親も同期する（§10.1・§22） | `test_mac_writes_are_flushed_past_the_drive_cache`、`test_mac_flush_failure_is_not_reported_as_saved`、`test_checkpoints_are_flushed_past_the_drive_cache`、`test_new_data_dir_is_synced_into_its_parents`、`test_unreadable_ancestors_do_not_stop_the_start` |
-| 退けたまま戻せなかった録音を、後の起動・削除で合わせる。一覧を読めなくても起動は続ける（§10.4） | `test_recordings_left_aside_are_recovered_after_the_directory_was_recreated`、`test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet`、`test_startup_continues_when_set_aside_recordings_cannot_be_listed` |
+| 退けたまま戻せなかった録音を、後の起動・削除で合わせる。一覧を読めなくても起動は続ける（§10.4） | `test_recordings_left_aside_are_recovered_after_the_directory_was_recreated`、`test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet`、`test_recordings_are_put_back_next_to_a_chunk_recorded_meanwhile`、`test_startup_continues_when_set_aside_recordings_cannot_be_listed` |
+| 同じ世代だと確かめられない録音は、合わせず、消さない。この会議の録音を残したまま削除を成功にしない（§10.4） | `test_startup_does_not_mix_recordings_of_two_generations`、`test_deleting_a_restored_meeting_keeps_the_newer_recording`、`test_delete_never_reports_success_while_its_own_audio_remains`、`test_delete_fails_when_it_cannot_tell_whose_recording_is_there`、`test_generation_is_read_only_from_a_well_formed_snapshot`、`test_snapshot_records_the_generation_of_the_meeting` |
 | 外部入力の扱い：ASCII でないトークンは 401、64 ビットに収まらない番号は 422、消した会議のノートは 404（§21.1・§21.3） | `test_non_ascii_credentials_are_rejected_not_an_error`、`test_numbers_beyond_the_database_integers_are_rejected`、`test_notes_of_a_deleted_meeting_do_not_expose_the_next_revision` |
 | Ollama の一覧は全体で 2 秒までしか待たず、深すぎる入れ子の応答は壊れた応答として扱う（§19.1） | `test_ollama_inventory_has_a_total_deadline`、`test_ollama_response_nested_beyond_the_decoder_limit_is_a_failed_response` |
 | `frameClockDriftMs` 欠落時の後方互換。範囲外の計測値で録音の保存を止めない | `test_missing_drift_field_is_ignored_not_rejected`、`test_out_of_range_telemetry_does_not_reject_the_audio`、`test_sample_without_a_usable_wall_clock_is_stored_at_the_receipt_time`、`test_valid_wall_clock_is_stored_as_the_end_of_the_chunk` |
@@ -18902,7 +19237,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | R5 | `PUT /notes` の `If-Match` なし | **対応済み（2026-12-23）**：基本設計 §14 の「必須」に合わせ、無ければ 428、revision として読めなければ 422 で断る（§21.3） | — |
 | R6 | `transcribe_chunk` 実行中の排他は片方向 | **対応済み（2026-12-24）**：重ねない設定では、要約の実行中も STT を lease しない（§13 `allowed_types`、基本設計 §5.2） | 要約の時間だけ、ほかの会議の STT が待つ |
 | R7 | サーバーの通常終了（Ctrl-C）が実行中のジョブの lease を返さない | `_cmd_serve` の `finally` は Task を cancel するだけで、ジョブは `processing` のまま残る。次の起動では lease の期限（最長 5 分）が切れるまで再実行されず、切れた時点で 1 回分の試行として数える（§14） | 同じジョブの実行中に 5 回終了すると `failed` になる（利用者の再試行で戻せる）。直すなら、cancel を受けた `_execute` が `attempts` を戻して `pending` にし、`_cmd_serve` が Task の終了を待ってから DB を閉じる |
-| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。(4) 開いたままの SSE（§21.5 `GET …/events`）は会議 ID だけで購読し、`DELETE` でも閉じないので、作り直した会議の状態とジョブのイベントを、前の会議のものとして受け取る（2026-12-27 に再現）。Phase 3 では、別の利用者が同じ ID で作り直しても届く（所有者の照合は購読を始めるときだけ。設計書のコードを展開して再現した）。(5) 削除の前に開いた画面からの処理の要求（`POST …/transcript/rerun`・`…/jobs/exclude-failed`・`…/summary/regenerate`・`…/chunks/{source}/{sequenceNo}/transcribe`。§21.3・§21.4）も会議 ID しか持たず、作り直した会議の状態だけを見て通る（2026-12-27 に 4 つとも再現）：再実行はジョブをすべて作り直し、merge 前の結果を捨てる。除外は失敗した Chunk を欠けたまま要約まで進める。`POST /jobs/{id}/retry` はジョブの id で引き、id は作り直した会議と重ならないので起こらない。ブラウザは録音ごとに新しい UUID を使うので、(2)〜(5) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる。5 つとも塞げる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る。(4) は塞げないので、購読も世代で区切る。`DELETE` で購読を閉じるだけでは足りない。画面は会議 ID でつなぎ直し、`/events` は会議の有無を見ずに受け付ける。(5) は、4 つの要求にも `DELETE` と同じく `If-Match` で世代を付けさせ、書き込みトランザクションの中で照合する） |
+| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。(4) 開いたままの SSE（§21.5 `GET …/events`）は会議 ID だけで購読し、`DELETE` でも閉じないので、作り直した会議の状態とジョブのイベントを、前の会議のものとして受け取る（2026-12-27 に再現）。Phase 3 では、別の利用者が同じ ID で作り直しても届く（所有者の照合は購読を始めるときだけ。設計書のコードを展開して再現した）。(5) 削除の前に開いた画面からの処理の要求（`POST …/transcript/rerun`・`…/jobs/exclude-failed`・`…/summary/regenerate`・`…/chunks/{source}/{sequenceNo}/transcribe`。§21.3・§21.4）も会議 ID しか持たず、作り直した会議の状態だけを見て通る（2026-12-27 に 4 つとも再現）：再実行はジョブをすべて作り直し、merge 前の結果を捨てる。除外は失敗した Chunk を欠けたまま要約まで進める。`POST /jobs/{id}/retry` はジョブの id で引き、id は作り直した会議と重ならないので起こらない。(6) 作り直した後に DB だけを削除の前のバックアップに戻すと、戻った会議への PUT（修復の書き戻しを含む）が、同じ場所にある作り直した後の録音を上書きする（2026-12-28 に再現。退けた録音の復旧と削除は、録音の世代を確かめる。§10.4）。戻った会議の確定の再送も、中身が同じ録音で件数も合えば通り、控え（`meeting.json`）の世代を前の会議のものに書き換える（同日に再現。中身が違えば `409` で、書き換わらない）。その後は、復旧と削除も、そこにある録音を前の会議のものとみなす。ブラウザは録音ごとに新しい UUID を使うので、(2)〜(6) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる。6 つとも塞げる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る。(4) は塞げないので、購読も世代で区切る。`DELETE` で購読を閉じるだけでは足りない。画面は会議 ID でつなぎ直し、`/events` は会議の有無を見ずに受け付ける。(5) は、4 つの要求にも `DELETE` と同じく `If-Match` で世代を付けさせ、書き込みトランザクションの中で照合する） |
 | R9 | 並行した OOM の 2 件目の自動ジョブが、落とす前のモデルのまま再試行される | **対応済み（2026-12-24）**：既に落とした後の失敗では、会議のモデルを変えずに、そのジョブの `model_name` を会議のモデルに合わせる（§13 `_downgrade_stt`・§15）。OOM 以外で待機に戻ったジョブも、次の lease で合わせる（2026-12-25。§13 `_follow_downgrade`） | — |
 
 ---
