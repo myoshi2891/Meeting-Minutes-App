@@ -4942,6 +4942,10 @@ from .schema import EvidenceSpan, MeetingSummaryDraft, RejectedItem, RejectionRe
 # 相対の年（「再来年」「来年」「今年」「去年」。「の」は挟んでよい）も月日と 1 つの表現にする。月日だけを切り出すと、quote の
 # 「再来年11月20日」が deadline の「来年11月20日」を裏付けてしまう。「再来年」は「来年」より前に置く（「再来月」と同じ理由）。
 # 年の無い月日の deadline は、年の付いた quote では裏付けない（どの年かを deadline から言えない。組にした表現と同じ扱い）。
+# 年度（「来年度11月20日」「2027年度の11月20日」）も「度」まで含めて 1 つの表現にする。「度」で切れると「来年度」と「11月20日」に分かれ、quote の
+# 「来年度に確認し、11月20日に提出」の別の句の年度と月日を寄せ集めて裏付けてしまう。「度」の有無は別の表現として比べる（来年度の 2 月は、来年の
+# 2 月ではない）。相対の年・年度の後ろのスラッシュの月日（「来年11/20」「来年度11/20」）も同じ。スラッシュが続くもの（「今年、26/11/20」）は
+# 年から始まる日付なので組にしない（組にすると「今年26/11」に縮む）。
 # 週と曜日の組（「来週金曜」「来週の金曜」「next week friday」「friday next week」）も 1 つの表現にする。別々に切り出すと、quote の
 # 「今週金曜」の「金曜」と別の「来週」を寄せ集めて deadline の「来週金曜」を裏付けてしまう。
 # 曜日の後に付く時刻（「来週金曜9時」「月曜日の17時」）も曜日と 1 つの表現にする（日付と時刻と同じ）。別々に切り出すと、quote の
@@ -5007,7 +5011,8 @@ _SLASH_DATE_END = r"(?:(?!\d)|(?=" + _TIME_EN + "|" + _TIME + "))"
 # 週末、相対の日、月日の付かない相対の年。
 # _DEADLINE_HINTS と _ATTACHED_TIME_EN で共有する
 _DATE = (
-    r"(?:(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|再来年|来年|今年|去年)の?)?\d{1,2}月\d{1,2}日|"
+    r"(?:(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年|再来年|来年|今年|去年)度?の?)?\d{1,2}月\d{1,2}日|"
+    r"(?:再来年|来年|今年|去年)度?の?\d{1,2}/\d{1,2}(?![/0-9])|"
     r"(?:\d{4}|\d{2})/\d{1,2}/\d{1,2}" + _SLASH_DATE_END + r"|\d{1,2}/\d{1,2}/\d{4}" + _SLASH_DATE_END +
     r"|\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})"
 )
@@ -5029,7 +5034,7 @@ _MONTH_DAY_JA = r"(?:再来月|今月|来月)の?\d{1,2}日"
 # 末・旬の後ろの曜日（「11月末金曜」「来月上旬の金曜日」）も週と同じく 1 つの表現にする。別々に切り出すと、quote の
 # 「11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「11月末金曜」を裏付けてしまう
 _MONTH_PERIOD_JA = (
-    r"(?:再来月|今月|来月|(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年)の?)?\d{1,2}月)"
+    r"(?:再来月|今月|来月|(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{1,2}|元)年|\d{1,4}年)度?の?)?\d{1,2}月)"
     rf"の?(?:末|初旬|上旬|中旬|下旬|第\d{{1,2}}週){_DATE_WEEKDAY_JA}"
 )
 # 週末（「来週末」「来週の末」「週末」）も同じ。後ろの時刻（「来週末午後5時」）と 1 つの表現にする
@@ -5041,7 +5046,7 @@ _WEEK_END_JA = r"(?:(?:再来週|今週|来週|翌週)の?末|週末)"
 # 「一昨日」も持つ（無いと「昨日」に縮む）。「本日」は「今日」と同じ表現とみなす（_hint_key）。
 # 区切りを落とした文字列では、「基本、日曜に」が「基本日曜に」、「今、日程を」が「今日程を」になる。後ろの「曜」「程」と前の「日」（「日本日…」）で除く
 _REL_DAY_JA = r"(?:明後日|明日|(?:一昨日|昨日|今日|(?<!日)本日)(?![曜程]))"
-# 月日の付かない相対の年（「来年」「来年11月」「来年の末」「来年度末」「来年春」「来年度上期」）。後ろの月・年度・時期（季節・半期を含む）も
+# 月日の付かない相対の年（「来年」「来年11月」「来年の末」「来年度末」「来年度11月末」「来年春」「来年度上期」）。後ろの年度・月・時期（季節・半期を含む）も
 # 1 つの表現にする（相対の月の時期と同じ）。
 # 表現として切り出さないと _phrase_in の部分一致になり、deadline の「来年」が quote の「再来年」の中に当たる。年だけを切り出すと、
 # deadline の「来年11月」が「来年」に縮み、quote の「来年3月」が裏付けてしまう。月日の付いたもの（「来年11月20日」）は _DATE が先に取る
@@ -5053,7 +5058,7 @@ _REL_DAY_JA = r"(?:明後日|明日|(?:一昨日|昨日|今日|(?<!日)本日)(?
 # 「金曜」に分かれ、quote の「来年11月末に確認し、金曜に提出」の別の句の時期と曜日を寄せ集めて deadline の「来年11月末金曜」を裏付けてしまう。
 # 時期の無い「来年11月金曜」には付けない（_MONTH_PERIOD_JA も時期の無い「11月金曜」には付けない）
 _REL_YEAR_JA = (
-    rf"(?:再来年|来年|今年|去年)(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?(?:\d{{1,2}}月|度))?"
+    rf"(?:再来年|来年|今年|去年)度?(?:(?:の?\d{{1,2}}月)?の?第\d{{1,2}}週{_DATE_WEEKDAY_JA}|(?:の?\d{{1,2}}月)?"
     rf"(?:の?(?:末|初旬|上旬|中旬|下旬|上半期|下半期|上期|下期|前半|後半|春|夏|秋|冬|初め|早々|明け){_DATE_WEEKDAY_JA})?)"
 )
 # 時期の付かない相対の週・月と月末（「来週」「来月」「月末」）。後ろの時刻（「来月午後5時」）も 1 つの表現にする（相対の月の時期と同じ）。
@@ -5064,7 +5069,7 @@ _REL_PERIOD_JA = r"(?:再来週|今週|来週|再来月|今月|来月|月末)"
 # 切り出さないと「金曜」だけに縮み、quote の「金曜」や「2026年11月第3週金曜」が裏付けてしまう。相対の年・月の付いたもの（「来年11月第2週」
 # 「来月第2週」）は _REL_YEAR_JA・_MONTH_PERIOD_JA が先に取る
 _NUM_WEEK_JA = (
-    rf"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{{1,2}}|元)年|\d{{1,4}}年)の?)?(?:\d{{1,2}}月の?)?第\d{{1,2}}週{_DATE_WEEKDAY_JA}"
+    rf"(?:(?:(?:令和|平成|昭和|大正|明治)(?:\d{{1,2}}|元)年|\d{{1,4}}年)度?の?)?(?:\d{{1,2}}月の?)?第\d{{1,2}}週{_DATE_WEEKDAY_JA}"
 )
 _DEADLINE_HINTS = re.compile(
     rf"({_DATE}{_DATE_WEEKDAY_JA}{_TIME_SUFFIX}|{_NUM_WEEK_JA}{_TIME_SUFFIX}|{_TIME_EN}|{_TIME}|"
@@ -5236,6 +5241,7 @@ def _deadline_supported(deadline: str, quote: str) -> bool:
     表現を部分文字列で比べないのは、「来週」が「再来週」の中に現れるため（findall で切り出すと、「再」の位置で当たるのは
     「再」で始まる候補（「再来週」「再来週末」「再来月」「再来月末」「再来年」「再来年11月20日」）だけなので、それぞれ 1 つの表現になる）。
     月日の付かない相対の年（「来年」「来年末」「来年11月」「来年春」「来年11月第2週」。時期の後ろの曜日「来年11月末金曜」も含む）も 1 つの表現で、quote の「再来年」「来年3月」「来年秋」「来年11月第3週」や、別の句の曜日（「来年11月末に確認し、金曜に提出」）では通らない。
+    年度（「来年度11月20日」「来年度11月」「2027年度11月末」）も 1 つの表現で、quote の別の句の年度と月日（「来年度に確認し、11月20日に提出」）や、「度」の無い「来年11月20日」では通らない。
     日付・日本語の表現に付いた英語の時刻は語の境目で終わり、quote の「明日5pmish」は「明日5pm」を裏付けない。
     どの表現も文の終わり（「。」「！」「？」「.」。_sentences）をまたがない。quote の「Friday. 5pm is the call」は「Friday 5pm」を裏付けない
     （「Fri.」「Nov.」「p.m.」の略記の「.」は文の終わりではない）。quote の「来年11月末。金曜に提出」「明日？午後5時」「11/20。17:00」は
@@ -14008,6 +14014,56 @@ def test_deadline_standalone_relative_year_must_match_the_quote() -> None:
     assert _deadline_supported("来年度末5pm", "来年度末 5pm までに提出")
 
 
+@pytest.mark.parametrize(("deadline", "quote", "supported"), [
+    # 年度と月日が並んでいれば通る（「の」の有無は問わない。後ろの曜日・時刻も同じ）
+    ("来年度11月20日", "来年度11月20日までに提出", True),
+    ("来年度11月20日", "来年度の11月20日までに提出", True),
+    ("来年度の11月20日金曜午後5時", "来年度11月20日の金曜日の午後5時に提出", True),
+    # 別の句の年度と月日を寄せ集めて裏付けない
+    ("来年度11月20日", "来年度に確認し、11月20日に提出", False),
+    ("来年度11月20日", "今年度11月20日に確認し、来年度に提出", False),
+    ("来年度11月20日", "再来年度11月20日に提出", False),
+    # 「度」の有無は別の表現（来年度の 2 月は、来年の 2 月ではない）
+    ("来年度11月20日", "来年11月20日に提出", False),
+    ("来年11月20日", "来年度11月20日に提出", False),
+    # 年の無い期限は、年度の付いた quote では裏付けない
+    ("11月20日", "来年度11月20日に提出", False),
+    # 年度の後ろの月・月の時期・番号の付いた週も 1 つの表現
+    ("来年度11月", "来年度の11月に提出", True),
+    ("来年度11月", "来年度3月に提出", False),
+    ("来年度", "来年度11月に提出", False),
+    ("来年度11月末", "来年度の11月末に提出", True),
+    ("来年度11月末", "来年度に確認し、11月末に提出", False),
+    ("来年度11月第2週金曜", "来年度11月の第2週の金曜日に提出", True),
+    ("来年度11月第2週", "来年度に確認し、11月第2週に提出", False),
+    ("来年度第2週金曜", "来年度に確認し、第2週金曜に提出", False),
+    # スラッシュの月日も同じ（相対の年は「度」が無くても）
+    ("来年度11/20", "来年度の11/20に提出", True),
+    ("来年度11/20", "来年度に確認し、11/20に提出", False),
+    ("来年11/20", "来年に確認し、11/20に提出", False),
+    ("11/20", "来年度11/20に提出", False),
+    # 数字・元号の年度も同じ
+    ("2027年度11月20日", "2027年度の11月20日に提出", True),
+    ("2027年度11月20日", "2027年度に確認し、11月20日に提出", False),
+    ("2027年度11月20日", "2027年11月20日に提出", False),
+    ("令和9年度11月20日", "令和8年度11月20日に提出", False),
+    ("11月20日", "2027年度11月20日に提出", False),
+    ("11月末", "2027年度11月末に提出", False),
+    ("11月第2週", "2027年度11月第2週に提出", False),
+])
+def test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote(deadline: str, quote: str, supported: bool) -> None:
+    """年度（「来年度」「2027年度」）も後ろの月日・月と 1 つの表現。分けると、quote の別の句の年度と月日を寄せ集めて裏付ける（段 5）。"""
+    # Arrange
+    sid = "ffffffff-6666-4000-8000-000000000006"
+    text = f"鈴木さんが{quote}します"
+    evidence = {"quote": text, "evidenceSpan": {"segmentId": sid[:8], "start": 0, "end": len(text)}}
+    item = {"task": "提出", "assignee": "鈴木", "deadline": deadline, "sourceSegmentIds": [sid[:8]], **evidence}
+    # Act
+    _, rejected, _ = validate(_draft(actionItems=[item]), SegmentIndex({sid: text}))
+    # Assert
+    assert [reason for r in rejected for reason in r.reasons] == ([] if supported else ["DEADLINE_NOT_IN_TRANSCRIPT"])
+
+
 def test_deadline_era_must_match_the_quote() -> None:
     """元号の付いた日付は元号まで 1 つの表現。quote の令和 8 年は deadline の平成 8 年の同じ月日を裏付けない（段 5）。"""
     # Arrange
@@ -17264,7 +17320,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | Structured Output / sourceSegmentIds / assignee 検出 | `test_validate_stage3_to_7`、`test_synthesize_single_window_retries_schema_once` |
 | 短縮 ID は行に出した形とだけ解決し（衝突しても元の行に戻る・切り詰めない）、重複は採用した項目とだけ比べる（基本設計 §11.5・§12.5 段 3・段 6） | `test_colliding_segment_refs_resolve_to_their_own_line`、`test_nonexistent_full_id_is_not_resolved_by_its_prefix`、`test_rejected_item_does_not_suppress_a_later_valid_duplicate` |
 | 担当者は、quote に名前として現れるときだけ通す（ラテン文字の名前は語の境目で比べ、「token」の中の「Ken」・「in a」の「Ina」では通さない。日本語は部分文字列で比べ、「田中さん」の「田中」は通す。基本設計 §12.5 段 4） | `test_assignee_must_appear_as_a_name_in_the_quote` |
-| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
+| 期限は quote に同じ期限表現があるときだけ通す（quote の別の相対表現・日付への換算・別の日付の部品の寄せ集め・文の終わり（「。」「！」「？」と英語の「.」）をまたいだ部品の寄せ集め・年や元号の違う同じ月日・年度と月日が別の句にあるもの・別の週の同じ曜日・時刻や時間帯（午前／午後）の違う同じ日では通さない。「5 p.m.」と「5pm」は同じ時刻とみなす。基本設計 §12.5 段 5） | `test_deadline_needs_the_same_expression_in_quote`、`test_today_and_yesterday_are_part_of_the_time_expression`、`test_english_day_and_japanese_time_are_one_expression`、`test_japanese_today_and_yesterday_are_part_of_the_time_expression`、`test_colon_time_keeps_the_japanese_meridiem`、`test_dotted_am_pm_is_the_same_time_expression`、`test_compound_deadline_is_not_matched_by_its_part`、`test_deadline_is_not_assembled_from_parts_of_other_dates`、`test_deadline_year_must_match_the_quote`、`test_deadline_absolute_year_joined_with_no_must_match_the_quote`、`test_deadline_relative_year_must_match_the_quote`、`test_deadline_standalone_relative_year_must_match_the_quote`、`test_deadline_fiscal_year_must_be_attached_to_the_date_in_the_quote`、`test_deadline_era_must_match_the_quote`、`test_week_and_weekday_are_matched_as_a_pair`、`test_english_week_phrases_are_not_matched_as_fragments`、`test_slash_date_keeps_the_separator_before_a_time`、`test_japanese_time_of_day_is_part_of_the_deadline_expression`、`test_deadline_expression_does_not_cross_sentence_end`、`test_english_deadline_does_not_cross_sentence_end`、`test_deadline_expression_within_a_sentence_ignores_commas` |
 | 段 3a (4) は語彙の重なりで含意は見ない（quote と矛盾する claim も通る既知の制限） | `test_claim_contradicting_its_quote_passes_as_known_limitation` |
 | 反映した要約の版は、`null` で消し、省略で残す（§21.3） | `test_notes_put_distinguishes_null_from_an_omitted_summary_version` |
 | STT の再実行の途中で受け付けた要約の再生成は、再実行の merge の後に 1 回だけ走る（会議は `transcribing` のまま。前の版は読める。§14） | `test_summary_regeneration_waits_for_an_unfinished_rerun` |
@@ -17384,7 +17440,7 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | R5 | `PUT /notes` の `If-Match` なし | **対応済み（2026-12-23）**：基本設計 §14 の「必須」に合わせ、無ければ 428、revision として読めなければ 422 で断る（§21.3） | — |
 | R6 | `transcribe_chunk` 実行中の排他は片方向 | **対応済み（2026-12-24）**：重ねない設定では、要約の実行中も STT を lease しない（§13 `allowed_types`、基本設計 §5.2） | 要約の時間だけ、ほかの会議の STT が待つ |
 | R7 | サーバーの通常終了（Ctrl-C）が実行中のジョブの lease を返さない | `_cmd_serve` の `finally` は Task を cancel するだけで、ジョブは `processing` のまま残る。次の起動では lease の期限（最長 5 分）が切れるまで再実行されず、切れた時点で 1 回分の試行として数える（§14） | 同じジョブの実行中に 5 回終了すると `failed` になる（利用者の再試行で戻せる）。直すなら、cancel を受けた `_execute` が `attempts` を戻して `pending` にし、`_cmd_serve` が Task の終了を待ってから DB を閉じる |
-| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。(4) 開いたままの SSE（§21.5 `GET …/events`）は会議 ID だけで購読し、`DELETE` でも閉じないので、作り直した会議の状態とジョブのイベントを、前の会議のものとして受け取る（2026-12-27 に再現）。Phase 3 では、別の利用者が同じ ID で作り直しても届く（所有者の照合は購読を始めるときだけ。設計書のコードを展開して再現した）。ブラウザは録音ごとに新しい UUID を使うので、(2)〜(4) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる。4 つとも塞げる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る。(4) は塞げないので、購読も世代で区切る。`DELETE` で購読を閉じるだけでは足りない。画面は会議 ID でつなぎ直し、`/events` は会議の有無を見ずに受け付ける） |
+| R8 | 削除して同じ ID で作り直した会議と、前の会議への要求の見分け | **一部対応済み（2026-12-24）**：本文を受け取る間・照合の間の作り直し（§21.2）、ノートの保存（最初の保存を含む。§21.3）、送り直した `DELETE`（§21.3）は見分ける。作り直した後に**始まった**前の録音の作成・PUT・確定は見分けられない（Phase 1 §12 の契約で、要求が会議 ID しか持たない）。**切り替え（§1.2 の 3）の前に決める**（Phase 1 のサーバーには `DELETE` が無いので、切り替えで初めて起こる） | (1) ブラウザに未送信の Chunk が残っていると、`LocalSaver` は送る前に `MeetingRegistrar` で同じ ID の会議を登録するので、削除した会議と録音が、利用者が録音し直さなくても戻る。(2) 同じ ID で別の録音をしていれば、前の録音の PUT がまだ無い連番に入り、本来の音声が後から `409` で断られる。(3) 前の録音の確定は、作り直した会議の Chunk の件数が合えば通り、終了時刻と録音の長さに前の録音の値が入る。(4) 開いたままの SSE（§21.5 `GET …/events`）は会議 ID だけで購読し、`DELETE` でも閉じないので、作り直した会議の状態とジョブのイベントを、前の会議のものとして受け取る（2026-12-27 に再現）。Phase 3 では、別の利用者が同じ ID で作り直しても届く（所有者の照合は購読を始めるときだけ。設計書のコードを展開して再現した）。(5) 削除の前に開いた画面からの処理の要求（`POST …/transcript/rerun`・`…/jobs/exclude-failed`・`…/summary/regenerate`・`…/chunks/{source}/{sequenceNo}/transcribe`。§21.3・§21.4）も会議 ID しか持たず、作り直した会議の状態だけを見て通る（2026-12-27 に 4 つとも再現）：再実行はジョブをすべて作り直し、merge 前の結果を捨てる。除外は失敗した Chunk を欠けたまま要約まで進める。`POST /jobs/{id}/retry` はジョブの id で引き、id は作り直した会議と重ならないので起こらない。ブラウザは録音ごとに新しい UUID を使うので、(2)〜(5) が起こるのは (1) で戻った会議だけ。直すなら、削除した ID の再利用を断る（同じ ID の再登録が 201 でなくなる。5 つとも塞げる）か、作成の応答で世代を返し、PUT と確定の要求に付けさせる（Phase 1 §12 の契約とブラウザの変更が要る。(4) は塞げないので、購読も世代で区切る。`DELETE` で購読を閉じるだけでは足りない。画面は会議 ID でつなぎ直し、`/events` は会議の有無を見ずに受け付ける。(5) は、4 つの要求にも `DELETE` と同じく `If-Match` で世代を付けさせ、書き込みトランザクションの中で照合する） |
 | R9 | 並行した OOM の 2 件目の自動ジョブが、落とす前のモデルのまま再試行される | **対応済み（2026-12-24）**：既に落とした後の失敗では、会議のモデルを変えずに、そのジョブの `model_name` を会議のモデルに合わせる（§13 `_downgrade_stt`・§15）。OOM 以外で待機に戻ったジョブも、次の lease で合わせる（2026-12-25。§13 `_follow_downgrade`） | — |
 
 ---
