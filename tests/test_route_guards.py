@@ -2,10 +2,12 @@
 """状態を書き換えるエンドポイントが、前提を満たさない呼び出しを 4xx で断り、何も変えないこと。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -603,6 +605,39 @@ async def test_recordings_left_aside_are_recovered_after_the_directory_was_recre
     assert (await finalize(client, "m-1", mic=2)).status_code == 200
 
 
+async def test_set_aside_copy_is_kept_until_the_rewritten_recording_is_on_disk(client: httpx.AsyncClient, ctx: AppContext,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """退けた録音を消すのは、書き直された録音のディレクトリを同期した後。再送の書き込みが rename の後の同期に失敗していると（PUT は 500）、録音は
+    見えていても電源断で失われうるので、先に消すと両方を失う。同期できなければ消さずに残し、次の起動でやり直す。"""
+    # Arrange: 2 件とも退けたまま。1 件目だけを再送で書き戻す
+    generation = await _two_chunk_meeting(client)
+    rec, recordings = recording_dir(ctx, "m-1"), ctx.settings.recordings_dir
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    aside, real_sync = recordings / deletion.DELETED_DIR / generation / "mic/000000.wav", deletion.sync_directories
+    synced: list[tuple[Path, Path, bool]] = []
+
+    def broken(*_args: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    def recorded(leaf: Path, top: Path) -> None:
+        synced.append((leaf, top, aside.exists()))
+        real_sync(leaf, top)
+    # Act: 同期できない起動
+    with monkeypatch.context() as m:
+        m.setattr(deletion, "sync_directories", broken)
+        _settle(ctx)
+    # Assert
+    assert aside.is_file()
+    # Act: 次の起動
+    monkeypatch.setattr(deletion, "sync_directories", recorded)
+    _settle(ctx)
+    # Assert: 退けた録音があるうちに、recordings/ まで同期している
+    assert synced == [(rec / "mic", recordings, True)]
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert not deletion.is_set_aside(recordings, generation)
+
+
 async def test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet(client: httpx.AsyncClient, ctx: AppContext) -> None:
     """戻す先の親ディレクトリが無ければ作る。Phase 3 は録音を利用者ごとの場所（recordings/local/…）へ移すので、移行の前に落ちた削除を戻す時点では、まだ無い。"""
     # Arrange
@@ -720,6 +755,98 @@ async def test_delete_fails_when_the_recordings_cannot_be_listed(client: httpx.A
     assert deleted.status_code == 500
     assert (await client.get("/v1/meetings/m-1")).status_code == 200
     assert _files(ctx) == before
+
+
+async def _meeting_whose_delete_reads_recordings(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, place: str) -> str:
+    """削除の前に、録音の場所がこの会議のものかを、録音を読んで確かめる会議。戻り値は会議の世代。"""
+    if place == "another-generation":
+        return await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=False)
+    # 録音は退けたまま。再送が作り直した場所には、控えが無い
+    generation = await _two_chunk_meeting(client)
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    return generation
+
+
+class _StalledReads:
+    """deletion の録音の読み取りを、resume まで止める。イベントループの上で読んでもテストが固まらないよう、1 件ごとに上限を付ける。"""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.reading, self.resume = threading.Event(), threading.Event()
+        real = deletion.sha256_file
+
+        def stalled(path: Path) -> str:
+            self.reading.set()
+            self.resume.wait(timeout=1)
+            return real(path)
+        monkeypatch.setattr(deletion, "sha256_file", stalled)
+
+    async def started(self) -> None:
+        async with asyncio.timeout(5):
+            while not self.reading.is_set():
+                await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("place", ["another-generation", "recreated"])
+async def test_delete_checks_recordings_without_blocking_other_requests(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                        place: str) -> None:
+    """削除の前の照合は録音をすべて読むので、イベントループの外で行う。ループで読むと、その間 API・SSE・lease の延長がすべて止まる。"""
+    # Arrange
+    generation = await _meeting_whose_delete_reads_recordings(client, ctx, monkeypatch, place)
+    reads = _StalledReads(monkeypatch)
+    # Act
+    deleting = asyncio.create_task(client.delete("/v1/meetings/m-1", headers={"If-Match": generation}))
+    await reads.started()
+    listed = await client.get("/v1/meetings")
+    still_checking = not deleting.done() and ctx.db._lock.locked()
+    reads.resume.set()
+    deleted = await asyncio.wait_for(deleting, 5)
+    # Assert: 照合の間も応答し、書き込みロックは手放さない（Chunk の PUT と入れ替わらない）
+    assert still_checking
+    assert [m["meetingId"] for m in listed.json()["meetings"]] == ["m-1"]
+    assert deleted.status_code == 204
+    assert _stored_audio(ctx) == (["000000.wav", "000001.wav", "000002.wav"] if place == "another-generation" else [])
+
+
+async def test_delete_cancelled_while_checking_recordings_changes_nothing(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """照合の途中で要求が取り消されても、読み終わるまで書き込みロックを持ち、会議の行も録音も変えずに終わる。"""
+    # Arrange
+    generation = await _meeting_whose_delete_reads_recordings(client, ctx, monkeypatch, "recreated")
+    before, reads = _files(ctx), _StalledReads(monkeypatch)
+    deleting = asyncio.create_task(client.delete("/v1/meetings/m-1", headers={"If-Match": generation}))
+    await reads.started()
+    # Act
+    for _ in range(3):
+        deleting.cancel()
+        await asyncio.sleep(0.01)
+    still_locked = not deleting.done() and ctx.db._lock.locked()
+    reads.resume.set()
+    (ended,) = await asyncio.wait_for(asyncio.gather(deleting, return_exceptions=True), 5)
+    # Assert
+    assert still_locked
+    assert isinstance(ended, asyncio.CancelledError)
+    assert not ctx.db._lock.locked()
+    assert (await client.get("/v1/meetings/m-1")).json()["generation"] == generation
+    assert _files(ctx) == before
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+async def test_ordinary_delete_does_not_read_recordings(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, snapshot: bool) -> None:
+    """控えがこの会議のものか、控えが無くても退けた録音が残っていなければ、録音を読まずに消す。読むと、長い会議の削除が遅くなり、壊れて読めない
+    録音のある会議を消せなくなる。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    if not snapshot:
+        (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+
+    def unreadable(path: Path) -> str:
+        raise OSError(5, "Input/output error", str(path))
+    monkeypatch.setattr(deletion, "sha256_file", unreadable)
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 204
+    assert _stored_audio(ctx) == []
 
 
 @pytest.mark.parametrize("leftover", [True, False])
