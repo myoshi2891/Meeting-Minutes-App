@@ -671,6 +671,35 @@ async def test_startup_does_not_mix_recordings_of_two_generations(client: httpx.
     assert _files(ctx) == before
 
 
+async def test_registering_again_does_not_claim_a_recording_of_another_generation(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """控えが失われた別の世代の録音に、会議の登録の再送が今の行の世代を書かない。書くと、次の起動で同じ世代の録音とみなして合わせ、重なった番号の
+    退けた録音を消す。"""
+    # Arrange: 古い DB から戻った会議。録音は退けたままで、録り直した別の録音の控えは失われている
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act: ブラウザは、残りを送る前に登録からやり直す。その後に起動し直す
+    await create_meeting(client)
+    _settle(ctx)
+    # Assert
+    assert _files(ctx) == before
+
+
+async def test_registering_again_keeps_the_snapshot_that_was_set_aside(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同じ会議の録音が退けたままの間に登録を再送しても成功し、次の起動で録音も控えも元の場所に戻る。"""
+    # Arrange
+    generation = await _two_chunk_meeting(client)
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    # Act
+    await create_meeting(client)
+    _settle(ctx)
+    # Assert
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert deletion.generation_of(recording_dir(ctx, "m-1")) == generation
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
 @pytest.mark.parametrize("leftover", [True, False])
 async def test_deleting_a_restored_meeting_keeps_the_newer_recording(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
                                                                      leftover: bool) -> None:
