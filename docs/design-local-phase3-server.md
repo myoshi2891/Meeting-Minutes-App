@@ -4455,6 +4455,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -4466,6 +4467,7 @@ from ..db import repo, repo_phase3
 from ..db.connection import now_ms
 from ..jobs import live, pipeline
 from ..jobs.events import jobs_event
+from ..jobs.handlers import _write_off_loop
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage import deletion
 from ..storage.files import meeting_dir
@@ -4558,8 +4560,12 @@ async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[
                 # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
                 # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
                 registered = deletion.registered_audio(conn, meeting_id)      # 行を消す前に読む
+                # 照合は録音をすべて読むので、イベントループの外で行う。取り消されても、読み終わるまでロックを持つ（_write_off_loop）。行を消した後は
+                # await を挟まない（失敗したとき、ロックを手放した後に録音を戻すので、その前にほかの要求を割り込ませない）
+                check = partial(deletion.check_before_set_aside, recordings_dir, recordings, m.generation, registered)
+                ours = await _write_off_loop(check)
                 repo.delete_meeting(conn, meeting_id)
-                deletion.set_aside(recordings_dir, recordings, m.generation, registered)
+                deletion.set_aside(recordings_dir, recordings, m.generation, registered, ours)
                 moved = recordings
             elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
                 # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
