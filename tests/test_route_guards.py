@@ -621,10 +621,12 @@ def _files(ctx: AppContext) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-async def _older_row_restored_over_a_new_recording(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, leftover: bool) -> str:
+async def _older_row_restored_over_a_new_recording(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, leftover: bool,
+                                                   freq: float = 880) -> str:
     """2 件の会議を削除し、同じ ID で 3 件の別の録音をした後、DB だけを削除の前の控えに戻した状態を作る。戻り値は前の会議の世代。
 
     leftover：前の録音は消し終えず、.deleted に残っている（削除のコミットの後、録音を消すところで失敗した）
+    freq：後の録音の音の高さ。440 なら、初めの 2 件は前の録音と同じ内容になる（ブラウザが同じ録音を送り直した）
     """
     generation = await _two_chunk_meeting(client)
     backup = sqlite3.connect(":memory:")
@@ -637,7 +639,7 @@ async def _older_row_restored_over_a_new_recording(client: httpx.AsyncClient, ct
     assert deleted.status_code == (500 if leftover else 204)
     await create_meeting(client)
     for seq in range(3):
-        assert (await put_chunk(client, "m-1", seq, sine_pcm(1, freq=880))).status_code == 201
+        assert (await put_chunk(client, "m-1", seq, sine_pcm(1, freq=freq))).status_code == 201
     restored = sqlite3.connect(ctx.db.path)
     backup.backup(restored)
     restored.close()
@@ -671,12 +673,13 @@ async def test_startup_does_not_mix_recordings_of_two_generations(client: httpx.
     assert _files(ctx) == before
 
 
+@pytest.mark.parametrize("leftover", [True, False])
 async def test_registering_again_does_not_claim_a_recording_of_another_generation(client: httpx.AsyncClient, ctx: AppContext,
-                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+                                                                                  monkeypatch: pytest.MonkeyPatch, leftover: bool) -> None:
     """控えが失われた別の世代の録音に、会議の登録の再送が今の行の世代を書かない。書くと、次の起動で同じ世代の録音とみなして合わせ、重なった番号の
     退けた録音を消す。"""
-    # Arrange: 古い DB から戻った会議。録音は退けたままで、録り直した別の録音の控えは失われている
-    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    # Arrange: 古い DB から戻った会議。録り直した別の録音の控えは失われている
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover)
     (recording_dir(ctx, "m-1") / "meeting.json").unlink()
     before = _files(ctx)
     # Act: ブラウザは、残りを送る前に登録からやり直す。その後に起動し直す
@@ -684,6 +687,85 @@ async def test_registering_again_does_not_claim_a_recording_of_another_generatio
     _settle(ctx)
     # Assert
     assert _files(ctx) == before
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+async def test_finalize_does_not_claim_a_recording_of_another_generation(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                         snapshot: bool) -> None:
+    """確定の再送も、別の世代の録音の控えを、今の行の世代で書き直さない。登録済みの録音は内容がそろっているので、確定は成功させる（失敗を返すと、
+    ブラウザは何度やり直しても確定できない）。"""
+    # Arrange: 録り直した録音は、初めの 2 件が前と同じ内容で、3 件目は行に無い
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True, freq=440)
+    if not snapshot:
+        (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act
+    finalized = await finalize(client, "m-1", mic=2)
+    _settle(ctx)
+    # Assert
+    assert finalized.status_code == 200
+    assert _files(ctx) == before
+
+
+async def test_recreated_meeting_does_not_claim_the_recording_kept_by_the_delete(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """戻った古い会議を削除すると、録り直した録音はその場所に残る。その後に同じ ID で登録された会議も、その録音を自分のものとして控えを書かない。"""
+    # Arrange
+    generation = await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=False)
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+    before = _files(ctx)
+    # Act
+    await create_meeting(client)
+    # Assert
+    assert len([name for name in before if name.endswith(".wav")]) == 3
+    assert _files(ctx) == before
+
+
+async def test_snapshot_follows_the_row_once_every_recording_there_is_registered(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """DB の行だけが失われ、ブラウザが登録からやり直して同じ録音をすべて送り直したら、控えも新しい行の世代になる。前の世代のまま残すと、その会議の
+    録音が、いつまでも別の世代のものとみなされる。"""
+    # Arrange
+    older = await _two_chunk_meeting(client)
+    async with ctx.db.write() as conn:
+        repo.delete_meeting(conn, "m-1")
+    # Act
+    newer = await _two_chunk_meeting(client)
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+    # Assert
+    assert newer != older
+    assert deletion.generation_of(recording_dir(ctx, "m-1")) == newer
+
+
+async def test_finalize_records_the_end_time_while_recordings_are_set_aside(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同じ会議の録音だと確かめられれば、退けたままの録音があっても、確定時の控えを書く。書かないと、次の起動で戻るのは終了時刻の無い控えで、
+    DB を失った後の復旧が、確定した会議を録音中に戻す。"""
+    # Arrange: 録音を退けたまま、2 件とも送り直した
+    generation = await _two_chunk_meeting(client)
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    for seq in range(2):
+        assert (await put_chunk(client, "m-1", seq, sine_pcm(1))).status_code == 200
+    # Act
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+    _settle(ctx)
+    # Assert
+    snapshot = json.loads((recording_dir(ctx, "m-1") / "meeting.json").read_text(encoding="utf-8"))
+    assert (snapshot["generation"], snapshot["endedAtEpochMs"] is not None) == (generation, True)
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
+async def test_meeting_with_a_lost_snapshot_and_a_broken_recording_can_still_be_repaired(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """控えが失われ、録音も壊れている会議でも、登録の再送は成功する。ブラウザは Chunk を送る前に必ず登録するので、ここで失敗を返すと、壊れた録音を
+    書き戻せない。書き戻して確定すれば、控えも戻る。"""
+    # Arrange: 壊れた録音は、別の録音と見分けられない
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    (rec / "meeting.json").unlink()
+    (rec / "mic/000000.wav").write_bytes(b"broken")
+    # Act / Assert
+    await create_meeting(client)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    assert (await finalize(client, "m-1", mic=2)).status_code == 200
+    assert deletion.generation_of(rec) == generation
 
 
 async def test_registering_again_keeps_the_snapshot_that_was_set_aside(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -732,6 +814,24 @@ async def test_delete_never_reports_success_while_its_own_audio_remains(client: 
     # Assert
     assert deleted.status_code == status
     assert _files(ctx) == (before if unregistered else {})
+
+
+async def test_recordings_are_matched_by_number_not_by_file_name(client: httpx.AsyncClient, ctx: AppContext) -> None:
+    """登録済みの録音との照合は、連番を数として比べる。Phase 3 の rebuild は mic/0.wav も連番 0 として登録するので、名前の桁数で比べると、
+    同じ内容でも別の録音とみなして、削除も復旧も断る。"""
+    # Arrange: 桁数の違う名前で登録された録音。控えの世代は行と食い違う
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    (rec / "mic/000000.wav").rename(rec / "mic/0.wav")
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE audio_chunks SET local_path = 'recordings/m-1/mic/0.wav' WHERE sequence_no = 0")
+    snapshot = json.loads((rec / "meeting.json").read_text(encoding="utf-8"))
+    (rec / "meeting.json").write_text(json.dumps({**snapshot, "generation": "0" * 32}), encoding="utf-8")
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 204
+    assert _files(ctx) == {}
 
 
 async def test_delete_fails_when_it_cannot_tell_whose_recording_is_there(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
