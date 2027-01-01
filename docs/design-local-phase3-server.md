@@ -3922,6 +3922,7 @@ from ..db.models import AudioChunk, Meeting
 from ..jobs import live, pipeline
 from ..jobs.context import AppContext
 from ..jobs.handlers import _read_off_loop, _write_off_loop
+from ..storage import deletion
 from ..storage.files import (InvalidWavError, chunk_relative_path, meeting_dir, parse_wav_header, read_pcm, sha256_hex,
                              sync_directories, write_atomic)
 from ..storage.rebuild import write_meeting_json
@@ -4044,7 +4045,10 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     # 確定後に控えが失われて再送されたとき、確定値と Chunk 一覧のない控えに戻る
     rel = f"{meeting_dir(current.id, current.local_user_id)}/meeting.json"
     if created or not (ctx.settings.data_dir / rel).is_file():
-        failed = await _write_meeting_json(ctx, current)
+        # この会議の録音が退けたまま戻せていなければ、書き直さない。そこにあるのは別の世代の録音かもしれず（DB を古いバックアップに戻した後）、今の行の
+        # 世代を書くと、次の起動が同じ世代とみなして合わせてしまう（storage/deletion.py put_back）。控えは、録音を戻すときに一緒に戻る
+        aside = not created and deletion.is_set_aside(ctx.settings.recordings_dir, current.generation)
+        failed = None if aside else await _write_meeting_json(ctx, current)
     else:
         failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
     if failed is not None:
