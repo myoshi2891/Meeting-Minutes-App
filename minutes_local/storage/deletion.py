@@ -34,8 +34,8 @@ _GENERATION = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{
 _SNAPSHOT_READ_BYTES = 4 * 1024 * 1024      # 控えを読む上限。書くのは大きくても数百 KB。超えるものは途中で切れて JSON にならず、読めない控えになる
 _AUDIO = (".wav", ".flac", ".fake")         # 録音の拡張子（圧縮は Phase 3）。名前が連番のものだけを録音とみなす（書きかけの .part・.DS_Store などは違う）
 
-# 会議の行に登録済みの録音：(source, 拡張子を除いたファイル名) → ファイルの sha256
-RegisteredAudio = Mapping[tuple[str, str], Collection[str | None]]
+# 会議の行に登録済みの録音：(source, 連番) → ファイルの sha256。連番は数で比べる（Phase 3 の rebuild は、mic/0.wav も連番 0 として登録する）
+RegisteredAudio = Mapping[tuple[str, int], Collection[str | None]]
 
 
 def _set_aside_entries(recordings_dir: Path) -> list[Path]:
@@ -73,14 +73,14 @@ def generation_of(directory: Path) -> str | None:
 def registered_audio(conn: sqlite3.Connection, meeting_id: str) -> RegisteredAudio:
     """会議の行に登録済みの録音。put_back・set_aside に渡す（会議の行を消す前に読む）。"""
     # sha256_flac は Phase 3 が足す列（圧縮後のファイルの sha256。sha256 は元の WAV の値）
-    return {(c.source, f"{c.sequence_no:06d}"): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
+    return {(c.source, c.sequence_no): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
 
 
 def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
     """directory の録音の 1 つずつが、会議の行に登録済みの内容か。"""
     audio = [p for source in ("mic", "system") for p in (directory / source).glob("*")
              if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
-    return [sha256_file(p) in registered.get((p.parent.name, p.stem), ()) for p in audio]
+    return [sha256_file(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
 
 
 def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
@@ -93,6 +93,23 @@ def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio) -
     if found is not None:
         return found == generation
     return all(_are_registered(directory, registered))
+
+
+def may_write_snapshot(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
+    """directory に、generation の会議の控え（meeting.json）を書いてよいか。読めずに確かめられないときも False（記録する）。
+
+    put_back・set_aside と rebuild は、控えの世代を信じて、録音を合わせる・消す・登録する。別の世代の録音がある場所に書くと、その録音をこの会議の
+    ものにしてしまう。書いてよいのは、控えが既にこの世代のものか、そこにある録音がすべてこの会議に登録済みの内容のときだけ。後者は控えの世代が違っても
+    よい（DB の行だけを失い、ブラウザが登録からやり直して送り直した会議。書かないと、その録音がいつまでも別の世代のものとみなされる）
+    """
+    try:
+        allowed = generation_of(directory) == generation or all(_are_registered(directory, registered))
+    except OSError:
+        log.exception("could not check the recordings in %s", directory)
+        allowed = False
+    if not allowed:
+        log.warning("meeting.json of generation %r is not written: %s is not known to hold only its recordings", generation, directory)
+    return allowed
 
 
 def set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
@@ -153,7 +170,7 @@ def put_back(recordings_dir: Path, directory: Path, generation: str, registered:
 def _move_back(source: Path, target: Path) -> None:
     """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
-    退けたまま戻せなかった間に、Chunk の再送（書き戻し）や確定（meeting.json）が、同じ場所を作り直していることがある。
+    退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送・確定（meeting.json）が、同じ場所を作り直していることがある。
     そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
     """
     if not target.is_dir():

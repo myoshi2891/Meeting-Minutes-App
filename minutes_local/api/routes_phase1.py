@@ -152,10 +152,7 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     # （finalize 後の再送で、確定値を持つ meeting.json を作成時の内容へ戻さない）
     rel = f"recordings/{current.id}/meeting.json"
     if created or not (ctx.settings.data_dir / rel).is_file():
-        # この会議の録音が退けたまま戻せていなければ、書き直さない。そこにあるのは別の世代の録音かもしれず（DB を古いバックアップに戻した後）、今の行の
-        # 世代を書くと、次の起動が同じ世代とみなして合わせてしまう（storage/deletion.py put_back）。控えは、録音を戻すときに一緒に戻る
-        aside = not created and deletion.is_set_aside(ctx.settings.recordings_dir, current.generation)
-        failed = None if aside else await _write_meeting_json(ctx, current)
+        failed = await _write_meeting_json(ctx, current)
     else:
         failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
     if failed is not None:
@@ -185,13 +182,21 @@ async def _write_meeting_json(ctx: AppContext, meeting: Meeting) -> JSONResponse
     """meeting の控え（meeting.json）を、今の行の内容で書く。会議の行をコミットした後に呼ぶ。戻り値は _store と同じ。
 
     コミットの後・書く前に、会議が削除・作り直しされうるので、書き込みロックを取り直して世代を確かめる。もう無ければ書かない（書くと、消した録音の
-    ディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。呼び出し側の操作はコミット済みなので、失敗にはしない
+    ディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。呼び出し側の操作はコミット済みなので、失敗にはしない。
+    別の世代の録音がある場所にも書かない（deletion.may_write_snapshot。DB を古いバックアップに戻した後など）。これも失敗にしない：ブラウザは Chunk を
+    送る前に必ず登録するので、登録を失敗にすると、残りの録音を保存できず、壊れた録音も書き戻せない。確定を失敗にすると、何度やり直しても終わらない
     """
     async with ctx.db.write() as conn:
         current = repo.get_meeting(conn, meeting.id)
         if current is None or current.generation != meeting.generation:
             return None
-        return await _store(partial(write_atomic, ctx.settings.data_dir, f"recordings/{current.id}/meeting.json", _meeting_json(current)))
+        rel, content = f"recordings/{current.id}/meeting.json", _meeting_json(current)
+        directory, generation, registered = (ctx.settings.data_dir / rel).parent, current.generation, deletion.registered_audio(conn, current.id)
+
+        def write() -> None:
+            if deletion.may_write_snapshot(directory, generation, registered):
+                write_atomic(ctx.settings.data_dir, rel, content)
+        return await _store(write)
 
 
 async def _sync_stored(ctx: AppContext, relative_paths: list[str], slots: threading.BoundedSemaphore | None = None) -> JSONResponse | None:
@@ -512,7 +517,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     # 毎回 transcribing を流すと、completed の会議の画面が再送のたびに処理中へ戻る
     if transitioned and snapshot is not None:
         ctx.events.publish(meeting_id, {"type": "meeting_status", "status": snapshot.status})
-    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12）
+    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12。別の世代の録音があれば書かない）
     if snapshot is not None:
         failed = await _write_meeting_json(ctx, snapshot)
         if failed is not None:
