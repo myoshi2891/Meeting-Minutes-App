@@ -76,9 +76,17 @@ def registered_audio(conn: sqlite3.Connection, meeting_id: str) -> RegisteredAud
     return {(c.source, c.sequence_no): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
 
 
+def _listed(directory: Path) -> list[Path]:
+    """directory の中身。無ければ空。読めなければ OSError（glob は読めないときも空を返し、録音が無いことと区別できない）。"""
+    try:
+        return list(directory.iterdir())
+    except FileNotFoundError:
+        return []
+
+
 def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
-    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。"""
-    audio = [p for source in ("mic", "system") for p in (directory / source).glob("*")
+    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。一覧・録音を読めなければ OSError を送出する。"""
+    audio = [p for source in ("mic", "system") for p in _listed(directory / source)
              if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
     return [sha256_file(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
 

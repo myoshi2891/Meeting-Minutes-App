@@ -27,12 +27,13 @@ class Hardware:
     free_disk_bytes: int
 
 
-def _execution_gpu(listed: list[str]) -> tuple[str, str] | None:
-    """nvidia-smi の行（index, uuid, name, memory.total）から、推論に使う GPU（CUDA の論理デバイス 0）の (名前, メモリ) を選ぶ。分からなければ None。
+def _execution_gpu(listed: list[str]) -> tuple[str | None, str] | None:
+    """nvidia-smi の行（index, uuid, name, memory.total）から、推論に使う GPU（CUDA の論理デバイス 0）の (名前, メモリ) を選ぶ。メモリが分からなければ None。
 
     nvidia-smi は CUDA_VISIBLE_DEVICES を見ずに、全部の GPU を PCI の順に並べる。先頭の行を使うと、別の GPU の容量で区分・モデル・重ねてよいかを決める。
     CUDA の番号は既定では速い順（CUDA_DEVICE_ORDER=FASTEST_FIRST）なので、番号で行と対応するのは PCI_BUS_ID を指定したときだけ。UUID なら
-    順序によらず対応する。どちらでもなければ、どの行も同じ（1 枚だけの場合を含む）ときだけ使う
+    順序によらず対応する。どちらでもなければ、どの行も同じ容量（1 枚だけの場合を含む）のときだけ使う。名前が違えば、名前だけを None にする
+    （容量まで捨てると、選定の予算（selection._memory_budget）が上限なしになる）
     """
     rows = [(index, uuid, *rest.rsplit(", ", 1)) for index, uuid, rest in (line.split(", ", 2) for line in listed)]
     first = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
@@ -44,8 +45,11 @@ def _execution_gpu(listed: list[str]) -> tuple[str, str] | None:
         matched = [r for r in rows if r[0] == (first or "0")]
     else:
         matched = rows
-    found = {(name, memory) for _index, _uuid, name, memory in matched}
-    return found.pop() if len(found) == 1 else None
+    found = [(name, memory) for _index, _uuid, name, memory in matched]
+    names, memories = {name for name, _memory in found}, {memory for _name, memory in found}
+    if len(memories) != 1:
+        return None
+    return names.pop() if len(names) == 1 else None, memories.pop()
 
 
 def _detect_cuda() -> GpuInfo | None:

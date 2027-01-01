@@ -86,12 +86,15 @@ class PoolExecutor:
 
     async def transcribe(self, req: STTRequest, timeout_s: float) -> STTResult:
         worker: _Worker | None = None
+        future: Future[STTResult] | None = None
         try:
             async with asyncio.timeout(timeout_s):      # 空きを待つ時間も含める
                 worker, future = await self._start(req)
                 return await asyncio.wrap_future(future)
         except asyncio.TimeoutError:
-            if worker is not None:
+            # 終わっていなければ、ワーカーはまだこの要求のもの（空きになるのは終わった後。_release_when_done）。期限と同時に終わっていれば止めない：
+            # 固まってはおらず、もう次の要求を走らせていることがある
+            if worker is not None and future is not None and not future.done():
                 self._recycle(worker)
             raise                        # 呼び出し側（handle_transcribe）が JobTimeoutError にする
         except BrokenProcessPool as e:
