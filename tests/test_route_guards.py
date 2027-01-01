@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -670,6 +672,53 @@ async def test_startup_does_not_mix_recordings_of_two_generations(client: httpx.
     _settle(ctx)
     # Assert
     assert len([name for name in before if name.endswith(".wav")]) == 5
+    assert _files(ctx) == before
+
+
+@contextmanager
+def _unlistable(directory: Path) -> Iterator[None]:
+    """directory の一覧だけを失敗させる（中のファイルの名前の変更・削除はできる）。"""
+    directory.chmod(0o300)
+    try:
+        yield
+    finally:
+        if directory.exists():
+            directory.chmod(0o700)
+
+
+# Windows は os.geteuid が無く、chmod で一覧を禁止できない
+_needs_permissions = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                                        reason="chmod で読めなくできない環境（Windows）か、権限に関係なく読める root")
+
+
+@_needs_permissions
+async def test_startup_does_not_mix_recordings_it_cannot_list(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """戻す先の録音の一覧を読めなければ、どの世代のものか確かめられないので、どちらも動かさない。録音が無いとみなすと、別の録音に混ぜ、
+    重なった番号の退けた録音を消す。"""
+    # Arrange: 戻す先は、控えの失われた別の世代の録音
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act
+    with _unlistable(recording_dir(ctx, "m-1") / "mic"):
+        _settle(ctx)
+    # Assert
+    assert len([name for name in before if name.endswith(".wav")]) == 5
+    assert _files(ctx) == before
+
+
+@_needs_permissions
+async def test_delete_fails_when_the_recordings_cannot_be_listed(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """別の世代の控えがある場所の録音の一覧を読めなければ、この会議の録音が無いとは言えない。残したまま、削除に成功したことにしない。"""
+    # Arrange: 録り直した録音は、初めの 2 件がこの会議に登録済みの内容
+    generation = await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=False, freq=440)
+    before = _files(ctx)
+    # Act
+    with _unlistable(recording_dir(ctx, "m-1") / "mic"):
+        deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 500
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
     assert _files(ctx) == before
 
 

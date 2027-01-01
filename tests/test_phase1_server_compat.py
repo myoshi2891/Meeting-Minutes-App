@@ -24,7 +24,9 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import anyio
 import httpx
 import pytest
 from fastapi import Request
@@ -36,7 +38,7 @@ from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, 
 from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.models import AudioChunk
-from minutes_local.jobs import pipeline
+from minutes_local.jobs import handlers, pipeline
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -940,6 +942,41 @@ async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: h
     assert still_locked
     assert (await asyncio.wait_for(deleting, 5)).status_code == 204
     assert not recording_dir(ctx, "m-1").exists()
+
+
+async def test_cancelled_write_is_awaited_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """anyio は、取り消した要求が終わるまで、イベントループの 1 周ごとに取り消しを送り直す。受け取るたびに待ち直すと、書き込みが止まっている間
+    （取り外し中の記憶装置など）ループが空回りし、CPU を使い続ける。"""
+    # Arrange
+    resume, writing = threading.Event(), threading.Event()
+    waits, real_wait = 0, asyncio.wait
+
+    def stalled() -> None:
+        writing.set()
+        resume.wait(timeout=5)
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal waits
+        waits += 1
+        return await real_wait(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "wait", counted)
+    scope = anyio.CancelScope()
+
+    async def write() -> None:
+        with scope:
+            await handlers._write_off_loop(stalled)
+    task = asyncio.create_task(write())
+    await _wait_until(writing.is_set)
+    # Act
+    scope.cancel()
+    await asyncio.sleep(0.1)
+    waits_while_stalled, ended_early = waits, task.done()
+    resume.set()
+    await asyncio.wait_for(task, 5)
+    # Assert: 書き終わるまで待ち、取り消しは終わった後に伝わる
+    assert not ended_early
+    assert waits_while_stalled <= 2
+    assert scope.cancelled_caught
 
 
 @pytest.mark.parametrize("recreated", [False, True])

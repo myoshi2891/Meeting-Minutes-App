@@ -8,8 +8,10 @@ import os
 import stat
 import sys
 import threading
+import time
 import types
 from collections.abc import AsyncIterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, asynccontextmanager
 from pathlib import Path
 
@@ -133,13 +135,14 @@ _GPUS = ("0, GPU-aaaa1111-0000, NVIDIA GeForce GTX 1050, 2048\n"
     ({"CUDA_VISIBLE_DEVICES": "MIG-aaaa1111-0000"}, "0, GPU-aaaa1111-0000, NVIDIA A100, 40960\n", (None, None)),
     ({"CUDA_VISIBLE_DEVICES": "0"}, "0, GPU-aaaa1111-0000, NVIDIA GeForce RTX 3060, 12288\n", ("NVIDIA GeForce RTX 3060", 12288)),   # 1 枚なら迷わない
     ({"CUDA_VISIBLE_DEVICES": "1"}, "0, GPU-a, NVIDIA L4, 23034\n1, GPU-b, NVIDIA L4, 23034\n", ("NVIDIA L4", 23034)),    # どれでも同じ
+    ({}, "0, GPU-a, NVIDIA GeForce RTX 3090, 24576\n1, GPU-b, NVIDIA TITAN RTX, 24576\n", (None, 24576)),    # 名前は決まらなくても、容量は決まる
     ({}, "0, GPU-a, NVIDIA GH200, [N/A]\n", (None, None)),
     ({}, "", (None, None)),
-], ids=["uuid", "uuid-prefix", "pci-index", "pci-first", "fastest-first-index", "fastest-first", "unknown-uuid", "mig", "mig-single", "single", "identical",
+], ids=["uuid", "uuid-prefix", "pci-index", "pci-first", "fastest-first-index", "fastest-first", "unknown-uuid", "mig", "mig-single", "single", "identical", "same-memory",
         "no-memory", "no-rows"])
 def test_detected_gpu_is_the_one_cuda_runs_on(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], listed: str, expected: tuple[str | None, int | None]) -> None:
     """VRAM は、推論に使う GPU（CUDA の論理デバイス 0）のもの。nvidia-smi は CUDA_VISIBLE_DEVICES を見ずに全部の GPU を並べるので、先頭の行とは限らない。
-    どれか分からなければ、別の GPU の容量を使わずに不明にする。"""
+    どれか分からなければ、別の GPU の容量を使わずに不明にする。容量がどれも同じなら、名前が違っても容量は使う（不明にすると、選定の予算が上限なしになる）。"""
     # Arrange
     for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
         monkeypatch.delenv(name, raising=False)
@@ -605,6 +608,51 @@ async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -
         assert ex.recycle_count == 1
     finally:
         ex.shutdown()
+
+
+class _ManualPool:
+    """推論がいつ終わるかをテストが決めるプール。"""
+
+    def __init__(self) -> None:
+        self.futures: list[Future[STTResult]] = []
+        self.stopped = False
+
+    def submit(self, _fn: object, _req: STTRequest) -> Future[STTResult]:
+        future: Future[STTResult] = Future()
+        future.set_running_or_notify_cancel()
+        self.futures.append(future)
+        return future
+
+    def kill_workers(self) -> None:
+        self.stopped = True
+
+    def shutdown(self, **_kwargs: object) -> None:
+        self.stopped = True
+
+
+async def test_late_timeout_does_not_stop_the_worker_reused_by_another_request() -> None:
+    """推論が終わるのと同時に期限が来ると、空いたワーカーで次の要求が始まった後に、前の要求が打ち切りに気づく。そこでワーカーを止めると、
+    無関係な次の要求が失敗する。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    first = asyncio.create_task(ex.transcribe(_probe("first"), 0.2))
+    second = asyncio.create_task(ex.transcribe(_probe("second"), 30.0))
+    await asyncio.sleep(0)
+    assert len(pool.futures) == 1
+    # Act: 1 件目が終わった後（プールの管理スレッドが知らせる）、イベントループが次に回るまでに期限が過ぎる
+    ending = threading.Thread(target=pool.futures[0].set_result, args=(STTResult(segments=(), language="ja", model_name="first"),))
+    ending.start()
+    ending.join()
+    time.sleep(0.25)
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    # Assert: 2 件目は同じワーカーで始まっていて、止められない
+    assert len(pool.futures) == 2
+    assert (ex.recycle_count, pool.stopped) == (0, False)
+    pool.futures[1].set_result(STTResult(segments=(), language="ja", model_name="second"))
+    assert (await asyncio.wait_for(second, 5)).model_name == "second"
+    ex.shutdown()
 
 
 async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
