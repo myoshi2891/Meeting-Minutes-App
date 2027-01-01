@@ -218,7 +218,7 @@ Phase 1 §5 に加えて、Phase 2 で新たに「断定しない」事項。
 
 | 順 | 検出項目 | 方法 | 失敗時 |
 | --- | --- | --- | --- |
-| 1 | CUDA GPU | `ctranslate2.get_cuda_device_count()` と `torch.cuda`（torch がある場合のみ）。VRAM は `nvidia-smi` の出力のうち、推論に使う GPU（CUDA の論理デバイス 0）の行のもの。`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ずに全部の GPU を並べるので、UUID か `CUDA_DEVICE_ORDER=PCI_BUS_ID` の番号で対応を取り、分からなければ不明にする（詳細設計 server §9） | `gpu.available=false` |
+| 1 | CUDA GPU | `ctranslate2.get_cuda_device_count()` と `torch.cuda`（torch がある場合のみ）。VRAM は `nvidia-smi` の出力のうち、推論に使う GPU（CUDA の論理デバイス 0）の行のもの。`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ずに全部の GPU を並べるので、UUID か `CUDA_DEVICE_ORDER=PCI_BUS_ID` の番号で対応を取る。どちらの指定も無ければ、どの GPU も同じ容量のときだけその値を使う。それ以外（MIG・一致しない UUID を含む）は不明にする（詳細設計 server §9） | `gpu.available=false` |
 | 2 | Apple Silicon | `platform.machine() == "arm64"` かつ macOS。統合メモリのため `vramBytes` は「物理メモリの 50%」を暫定値とし、`gpu.name="apple-silicon"` を返す | 同上 |
 | 3 | CPU コア数 | `os.cpu_count()`（物理コアが取れる場合は物理コア） | 1 |
 | 4 | 物理メモリ | `psutil.virtual_memory().total` | 0（区分 CPU 小） |

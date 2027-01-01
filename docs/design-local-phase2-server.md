@@ -1614,7 +1614,7 @@ def record_metric(conn: sqlite3.Connection, metric: str, amount: float, *, model
 
 **区分（`tier`）と実行デバイス（`device`）は別のもの**として扱う。区分は「どの大きさのモデルを候補にするか」で、Apple Silicon は物理メモリから `gpu_*` になる。実行デバイスは「faster-whisper をどこで動かすか」で、CUDA があるときだけ `cuda`、それ以外（Apple Silicon・GPU なし）は `cpu` の `int8` になる（基本設計 §7.2。faster-whisper は Metal を使わない）。`SttCandidate.device` が `STTRequest.device` を経て `WhisperModel(device=...)` まで届く。`compute_type` から `device` を推測する箇所を作らない（`int8` は CUDA でも CPU でも動くので推測できない）。
 
-**GPU の名前と VRAM は、推論に使う GPU（CUDA の論理デバイス 0）のものを使う**（`_execution_gpu`）。`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ずに全部の GPU を PCI の順に並べるので、先頭の行とは限らない。別の GPU の容量で決めると、区分・モデル・STT と LLM を重ねてよいかを誤る。CUDA の番号は既定では速い順なので、行と対応するのは、UUID で指定したときと、`CUDA_DEVICE_ORDER=PCI_BUS_ID` のときだけ。どちらでもなければ、全部の行が同じ（1 枚だけの場合を含む）ときに限って使い、分からなければ VRAM を不明（区分は `gpu_small`）にする。性能の違う GPU を 2 枚以上積んだマシンでは、どちらかを指定すると正しい区分になる。
+**GPU の名前と VRAM は、推論に使う GPU（CUDA の論理デバイス 0）のものを使う**（`_execution_gpu`）。`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ずに全部の GPU を PCI の順に並べるので、先頭の行とは限らない。別の GPU の容量で決めると、区分・モデル・STT と LLM を重ねてよいかを誤る。CUDA の番号は既定では速い順なので、行と対応するのは、UUID で指定したときと、`CUDA_DEVICE_ORDER=PCI_BUS_ID` のときだけ。どちらでもなければ、全部の行の容量が同じ（1 枚だけの場合を含む）ときに限って使い、分からなければ VRAM を不明（区分は `gpu_small`）にする。容量が同じで名前だけが違えば、名前だけを不明にする（容量まで不明にすると、自動選定の予算が上限なしになる。§13 `_memory_budget`）。性能の違う GPU を 2 枚以上積んだマシンでは、どちらかを指定すると正しい区分になる。
 
 **LLM の大きさはモデル名の表記の全体で読む**（`llm_size_b`。「7b」「1.5b」）。部分文字列で比べると、「13b」が「3b」に、「3.8b」が「8b」に当たり、小さい区分で大きいモデルを選ぶ。MoE の「8x7b」「30b-a3b」の後ろ半分にも当てない。STT と LLM を重ねてよいかの判定（`allow_concurrent_stt_and_llm`、基本設計 §5.2）には、選んだ LLM の目安（`estimate_llm_bytes`）を使い、STT の目安はワーカーの本数（`stt_workers`）分を引く。ワーカーは 1 本ずつモデルを抱え、ジョブが終わっても手放さないので、走っている数では数えない。§7.2 の表に無い大きさは、それ以上で最小の表の値で見積もる（9B は 13B 級の 8 GiB）。表は q4 の値なので、名前に量子化の表記（「q8_0」「int8」「fp16」「bf16」など）があれば、ビット数に合わせて増やす（`_llm_quant_factor`。q8 は 2 倍、fp16 は 4 倍。q4 より小さくても減らさない）。増やさないと、`llama3.1:8b-instruct-fp16`（約 16 GB）を 5 GiB とみなし、6 GiB の GPU で選んだり STT と重ねたりする。表の最大を超えるモデル・名前から大きさを読めないモデル（「mistral:latest」）は見積もれないので重ねず、STT が終わってから要約する。STT の側も、利用者が区分の候補に無いモデルを指定したとき（`gpu_medium` に `large-v3`）は、表のそのモデルの最大の値で見積もる（`_forced_stt_bytes`。0 にすると、場所を取らないとみなして重ねる）。選定中のモデルと違うモデルで走るジョブ（再実行で指定したモデル・前のモデルのままの会議）は、ジョブごとに同じ規則で見積もる（`stt_candidate`。§13 `allowed_types`）。目安は候補を絞るための値で、重ねても OOM しない保証ではない（OOM は従来どおり retryable）。
 
@@ -1648,12 +1648,13 @@ class Hardware:
     free_disk_bytes: int
 
 
-def _execution_gpu(listed: list[str]) -> tuple[str, str] | None:
-    """nvidia-smi の行（index, uuid, name, memory.total）から、推論に使う GPU（CUDA の論理デバイス 0）の (名前, メモリ) を選ぶ。分からなければ None。
+def _execution_gpu(listed: list[str]) -> tuple[str | None, str] | None:
+    """nvidia-smi の行（index, uuid, name, memory.total）から、推論に使う GPU（CUDA の論理デバイス 0）の (名前, メモリ) を選ぶ。メモリが分からなければ None。
 
     nvidia-smi は CUDA_VISIBLE_DEVICES を見ずに、全部の GPU を PCI の順に並べる。先頭の行を使うと、別の GPU の容量で区分・モデル・重ねてよいかを決める。
     CUDA の番号は既定では速い順（CUDA_DEVICE_ORDER=FASTEST_FIRST）なので、番号で行と対応するのは PCI_BUS_ID を指定したときだけ。UUID なら
-    順序によらず対応する。どちらでもなければ、どの行も同じ（1 枚だけの場合を含む）ときだけ使う
+    順序によらず対応する。どちらでもなければ、どの行も同じ容量（1 枚だけの場合を含む）のときだけ使う。名前が違えば、名前だけを None にする
+    （容量まで捨てると、選定の予算（selection._memory_budget）が上限なしになる）
     """
     rows = [(index, uuid, *rest.rsplit(", ", 1)) for index, uuid, rest in (line.split(", ", 2) for line in listed)]
     first = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
@@ -1665,8 +1666,11 @@ def _execution_gpu(listed: list[str]) -> tuple[str, str] | None:
         matched = [r for r in rows if r[0] == (first or "0")]
     else:
         matched = rows
-    found = {(name, memory) for _index, _uuid, name, memory in matched}
-    return found.pop() if len(found) == 1 else None
+    found = [(name, memory) for _index, _uuid, name, memory in matched]
+    names, memories = {name for name, _memory in found}, {memory for _name, memory in found}
+    if len(memories) != 1:
+        return None
+    return names.pop() if len(names) == 1 else None, memories.pop()
 
 
 def _detect_cuda() -> GpuInfo | None:
@@ -2445,7 +2449,7 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
 | 行き先の `meeting.json` | 同じ世代とみなす条件 |
 | --- | --- |
 | 世代（`generation`）が書いてある | 退けた録音の世代と同じ |
-| 無い・読めない・世代が無い（Phase 1 が書いた）・別の会議の控え | 行き先の録音がすべて、会議の行に登録済みの内容（sha256）と一致する（連番は数で比べる。Phase 3 の rebuild は `0.wav` も連番 0 として登録する）。退けている間に Chunk の PUT だけが作り直したディレクトリには控えが無いので、世代だけで決めると、正しい復旧まで止まる |
+| 無い・読めない・世代が無い（Phase 1 が書いた）・別の会議の控え | 行き先の録音がすべて、会議の行に登録済みの内容（sha256）と一致する（連番は数で比べる。Phase 3 の rebuild は `0.wav` も連番 0 として登録する）。退けている間に Chunk の PUT だけが作り直したディレクトリには控えが無いので、世代だけで決めると、正しい復旧まで止まる。録音の一覧か中身を読めなければ（権限など）、確かめられないものとして扱う（`_listed`。録音が無いとみなすと「すべて一致」になり、別の録音に混ぜる） |
 
 `meeting.json` は手で編集・破損しうるので、`generation_of` は、会議 ID がディレクトリの名前と同じで、世代がサーバーの振る形（UUID か 16 進 32 桁）のときだけ使う（世代は `.deleted/` の下のパスになる）。
 
@@ -2455,7 +2459,7 @@ def model_files_lock(models_dir: Path, name: str, *, exclusive: bool) -> Iterato
 
 既知の制限：DB の行だけを失い、ブラウザが登録し直した会議を、録音をすべて送り直す前に削除すると、前の録音が消えない。1 件も送り直していなければ `204` を返して録音を残し、途中なら `500` で何も消さない。ディスクの上では、古い会議を削除した後に残した、録り直した録音（上の `set_aside`）と見分けられないので、消さない側に倒す。すべて送り直した後の削除は、従来どおり全部消す。
 
-削除（`set_aside`）も、行き先の控えが別の世代を示していれば、登録済みの内容と比べて決める。1 つも一致しなければ、その場所の録音には触れずに会議の行と退けてあった録音だけを消す（録り直した録音は画面に出ておらず、利用者が消そうとしたものではない。Phase 3 の `doctor --rebuild` で会議に戻せる）。すべて一致すれば、控えの世代がずれているだけなので消す。混ざっていれば（ブラウザが同じ録音を送り直し、前の世代と同じ内容に新しい Chunk が加わったときなど）`500` にして何も消さない：この会議の録音を残したまま `204` を返さず（確認項目書 DL-01）、登録の無い録音を巻き込んで消すこともしない。控えから世代が分からず、退けた録音とも合わせられなかったときも、`500` になる。どちらも、その場所の録音を `recordings/` の外へ移せば削除できる（手順は Phase 3 server §2.4）。
+削除（`set_aside`）も、行き先の控えが別の世代を示していれば、登録済みの内容と比べて決める。1 つも一致しなければ、その場所の録音には触れずに会議の行と退けてあった録音だけを消す（録り直した録音は画面に出ておらず、利用者が消そうとしたものではない。Phase 3 の `doctor --rebuild` で会議に戻せる）。すべて一致すれば、控えの世代がずれているだけなので消す。混ざっていれば（ブラウザが同じ録音を送り直し、前の世代と同じ内容に新しい Chunk が加わったときなど）`500` にして何も消さない：この会議の録音を残したまま `204` を返さず（確認項目書 DL-01）、登録の無い録音を巻き込んで消すこともしない。控えから世代が分からず、退けた録音とも合わせられなかったとき、録音の一覧を読めずに比べられないときも、`500` になる。どちらも、その場所の録音を `recordings/` の外へ移せば削除できる（手順は Phase 3 server §2.4）。
 
 `settle_deletions` は、`serve` がロックを取って `build_context` を終えた後、要求を受け付ける前に呼ぶ（§22）。退けた録音の世代の会議の行が残っていれば元へ戻し、無ければ消す。消す前に、段 2 と同じ同期（`db.connection.flush_commits`。§6）をここでも行う：前のプロセスがコミットの直後・同期の前に落ちていると、行の削除は次のプロセスから見えるのに、まだディスクに残っていない。見えたことだけを根拠に消すと、その後の電源断で行だけが戻り、録音の無い会議が残る。同期できなければ（DB が使用中・ディスク満杯など）録音を消さず、次の起動に回す。SQLite はトランザクションの中では同期できないので、`settle_deletions` はトランザクションの外で呼ぶ。中で呼ぶ処理（Phase 3 の `rebuild`）は、録音を戻すだけの `put_back_kept` を使う。片付けられないもの・`.deleted/` の一覧を読めないとき（権限など）は記録して残し、起動は止めない（削除の要求では、読めないことを「無い」とみなさず `500` にする）。退ける場所を `recordings/` の中に置くのは、`recordings/` を別のボリュームへのリンクにしていても rename できるようにするため（外に置くと、削除が必ず失敗する）。「.」で始まる名前は会議 ID になりえない（§21.2）。空き容量が無く行の削除を書けなければ、何も消えない（`507`。§21.1）。
 
@@ -2538,9 +2542,17 @@ def registered_audio(conn: sqlite3.Connection, meeting_id: str) -> RegisteredAud
     return {(c.source, c.sequence_no): (c.sha256, getattr(c, "sha256_flac", None)) for c in repo.list_chunks(conn, meeting_id)}
 
 
+def _listed(directory: Path) -> list[Path]:
+    """directory の中身。無ければ空。読めなければ OSError（glob は読めないときも空を返し、録音が無いことと区別できない）。"""
+    try:
+        return list(directory.iterdir())
+    except FileNotFoundError:
+        return []
+
+
 def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
-    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。"""
-    audio = [p for source in ("mic", "system") for p in (directory / source).glob("*")
+    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。一覧・録音を読めなければ OSError を送出する。"""
+    audio = [p for source in ("mic", "system") for p in _listed(directory / source)
              if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
     return [sha256_file(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
 
@@ -4163,7 +4175,7 @@ def probe_in_worker(req: STTRequest) -> STTResult:
 
 | 起きたこと | このジョブの結果 | 並行して走っていた他のジョブ |
 | --- | --- | --- |
-| タイムアウト | `TIMEOUT`（`handle_transcribe` が `JobTimeoutError` にする）。そのワーカーを作り直す | そのまま走り続ける |
+| タイムアウト | `TIMEOUT`（`handle_transcribe` が `JobTimeoutError` にする）。そのワーカーを作り直す。期限と同時に推論が終わっていれば作り直さない（固まってはおらず、もう次のジョブを走らせていることがある） | そのまま走り続ける |
 | ワーカーの異常終了 | `OOM`（1 段落として再試行）。そのワーカーを作り直す | そのまま走り続ける |
 | 待機中のワーカーの異常終了 | 次のジョブが始めるときに気づき、作り直してから走らせる（そのジョブの失敗にしない） | そのまま走り続ける |
 | 待つ側の取り消し | ワーカーは推論が実際に終わるまで空きにしない（次のジョブを、走っている推論の後ろに並べない） | そのまま走り続ける |
@@ -4259,12 +4271,15 @@ class PoolExecutor:
 
     async def transcribe(self, req: STTRequest, timeout_s: float) -> STTResult:
         worker: _Worker | None = None
+        future: Future[STTResult] | None = None
         try:
             async with asyncio.timeout(timeout_s):      # 空きを待つ時間も含める
                 worker, future = await self._start(req)
                 return await asyncio.wrap_future(future)
         except asyncio.TimeoutError:
-            if worker is not None:
+            # 終わっていなければ、ワーカーはまだこの要求のもの（空きになるのは終わった後。_release_when_done）。期限と同時に終わっていれば止めない：
+            # 固まってはおらず、もう次の要求を走らせていることがある
+            if worker is not None and future is not None and not future.done():
                 self._recycle(worker)
             raise                        # 呼び出し側（handle_transcribe）が JobTimeoutError にする
         except BrokenProcessPool as e:
@@ -6190,6 +6205,8 @@ from concurrent.futures import Future
 from contextlib import suppress
 from typing import TypeVar
 
+import anyio
+
 from ..db import repo
 from ..db.connection import now_ms
 from ..db.models import AudioChunk, Job, Segment, SummaryVersion
@@ -6406,10 +6423,12 @@ async def _write_off_loop(fn: Callable[[], _T]) -> _T:
     try:
         await asyncio.wait({work})
     except asyncio.CancelledError:
-        # 取り消しは、この要求が終わるまで何度でも届く（anyio はイベントループの 1 周ごとに送り直す）。最初の 1 つを下で伝えるので、残りは捨てて待ち直す
-        while not work.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait({work})
+        # 取り消しは、この要求が終わるまで何度でも届く。最初の 1 つを下で伝えるので、残りは捨てて待ち直す。anyio はイベントループの 1 周ごとに
+        # 送り直すので、シールドで止める（止めないと、書き込みが終わるまでループが空回りする）。シールドは Task.cancel() を止めないので、待ち直しも要る
+        with anyio.CancelScope(shield=True):
+            while not work.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({work})
         if work.exception() is not None:      # 取り出さない例外の警告を出さず、記録に残す
             log.error("a write failed after its request was cancelled: %s", work.exception())
         raise
@@ -9339,7 +9358,9 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import anyio
 import httpx
 import pytest
 from fastapi import Request
@@ -9351,7 +9372,7 @@ from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, 
 from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.models import AudioChunk
-from minutes_local.jobs import pipeline
+from minutes_local.jobs import handlers, pipeline
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -10255,6 +10276,41 @@ async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: h
     assert still_locked
     assert (await asyncio.wait_for(deleting, 5)).status_code == 204
     assert not recording_dir(ctx, "m-1").exists()
+
+
+async def test_cancelled_write_is_awaited_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """anyio は、取り消した要求が終わるまで、イベントループの 1 周ごとに取り消しを送り直す。受け取るたびに待ち直すと、書き込みが止まっている間
+    （取り外し中の記憶装置など）ループが空回りし、CPU を使い続ける。"""
+    # Arrange
+    resume, writing = threading.Event(), threading.Event()
+    waits, real_wait = 0, asyncio.wait
+
+    def stalled() -> None:
+        writing.set()
+        resume.wait(timeout=5)
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal waits
+        waits += 1
+        return await real_wait(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "wait", counted)
+    scope = anyio.CancelScope()
+
+    async def write() -> None:
+        with scope:
+            await handlers._write_off_loop(stalled)
+    task = asyncio.create_task(write())
+    await _wait_until(writing.is_set)
+    # Act
+    scope.cancel()
+    await asyncio.sleep(0.1)
+    waits_while_stalled, ended_early = waits, task.done()
+    resume.set()
+    await asyncio.wait_for(task, 5)
+    # Assert: 書き終わるまで待ち、取り消しは終わった後に伝わる
+    assert not ended_early
+    assert waits_while_stalled <= 2
+    assert scope.cancelled_caught
 
 
 @pytest.mark.parametrize("recreated", [False, True])
@@ -16300,8 +16356,10 @@ import os
 import stat
 import sys
 import threading
+import time
 import types
 from collections.abc import AsyncIterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, asynccontextmanager
 from pathlib import Path
 
@@ -16425,13 +16483,14 @@ _GPUS = ("0, GPU-aaaa1111-0000, NVIDIA GeForce GTX 1050, 2048\n"
     ({"CUDA_VISIBLE_DEVICES": "MIG-aaaa1111-0000"}, "0, GPU-aaaa1111-0000, NVIDIA A100, 40960\n", (None, None)),
     ({"CUDA_VISIBLE_DEVICES": "0"}, "0, GPU-aaaa1111-0000, NVIDIA GeForce RTX 3060, 12288\n", ("NVIDIA GeForce RTX 3060", 12288)),   # 1 枚なら迷わない
     ({"CUDA_VISIBLE_DEVICES": "1"}, "0, GPU-a, NVIDIA L4, 23034\n1, GPU-b, NVIDIA L4, 23034\n", ("NVIDIA L4", 23034)),    # どれでも同じ
+    ({}, "0, GPU-a, NVIDIA GeForce RTX 3090, 24576\n1, GPU-b, NVIDIA TITAN RTX, 24576\n", (None, 24576)),    # 名前は決まらなくても、容量は決まる
     ({}, "0, GPU-a, NVIDIA GH200, [N/A]\n", (None, None)),
     ({}, "", (None, None)),
-], ids=["uuid", "uuid-prefix", "pci-index", "pci-first", "fastest-first-index", "fastest-first", "unknown-uuid", "mig", "mig-single", "single", "identical",
+], ids=["uuid", "uuid-prefix", "pci-index", "pci-first", "fastest-first-index", "fastest-first", "unknown-uuid", "mig", "mig-single", "single", "identical", "same-memory",
         "no-memory", "no-rows"])
 def test_detected_gpu_is_the_one_cuda_runs_on(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], listed: str, expected: tuple[str | None, int | None]) -> None:
     """VRAM は、推論に使う GPU（CUDA の論理デバイス 0）のもの。nvidia-smi は CUDA_VISIBLE_DEVICES を見ずに全部の GPU を並べるので、先頭の行とは限らない。
-    どれか分からなければ、別の GPU の容量を使わずに不明にする。"""
+    どれか分からなければ、別の GPU の容量を使わずに不明にする。容量がどれも同じなら、名前が違っても容量は使う（不明にすると、選定の予算が上限なしになる）。"""
     # Arrange
     for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
         monkeypatch.delenv(name, raising=False)
@@ -16897,6 +16956,51 @@ async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -
         assert ex.recycle_count == 1
     finally:
         ex.shutdown()
+
+
+class _ManualPool:
+    """推論がいつ終わるかをテストが決めるプール。"""
+
+    def __init__(self) -> None:
+        self.futures: list[Future[STTResult]] = []
+        self.stopped = False
+
+    def submit(self, _fn: object, _req: STTRequest) -> Future[STTResult]:
+        future: Future[STTResult] = Future()
+        future.set_running_or_notify_cancel()
+        self.futures.append(future)
+        return future
+
+    def kill_workers(self) -> None:
+        self.stopped = True
+
+    def shutdown(self, **_kwargs: object) -> None:
+        self.stopped = True
+
+
+async def test_late_timeout_does_not_stop_the_worker_reused_by_another_request() -> None:
+    """推論が終わるのと同時に期限が来ると、空いたワーカーで次の要求が始まった後に、前の要求が打ち切りに気づく。そこでワーカーを止めると、
+    無関係な次の要求が失敗する。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    first = asyncio.create_task(ex.transcribe(_probe("first"), 0.2))
+    second = asyncio.create_task(ex.transcribe(_probe("second"), 30.0))
+    await asyncio.sleep(0)
+    assert len(pool.futures) == 1
+    # Act: 1 件目が終わった後（プールの管理スレッドが知らせる）、イベントループが次に回るまでに期限が過ぎる
+    ending = threading.Thread(target=pool.futures[0].set_result, args=(STTResult(segments=(), language="ja", model_name="first"),))
+    ending.start()
+    ending.join()
+    time.sleep(0.25)
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    # Assert: 2 件目は同じワーカーで始まっていて、止められない
+    assert len(pool.futures) == 2
+    assert (ex.recycle_count, pool.stopped) == (0, False)
+    pool.futures[1].set_result(STTResult(segments=(), language="ja", model_name="second"))
+    assert (await asyncio.wait_for(second, 5)).model_name == "second"
+    ex.shutdown()
 
 
 async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
@@ -18083,6 +18187,8 @@ import json
 import os
 import shutil
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18750,6 +18856,53 @@ async def test_startup_does_not_mix_recordings_of_two_generations(client: httpx.
     assert _files(ctx) == before
 
 
+@contextmanager
+def _unlistable(directory: Path) -> Iterator[None]:
+    """directory の一覧だけを失敗させる（中のファイルの名前の変更・削除はできる）。"""
+    directory.chmod(0o300)
+    try:
+        yield
+    finally:
+        if directory.exists():
+            directory.chmod(0o700)
+
+
+# Windows は os.geteuid が無く、chmod で一覧を禁止できない
+_needs_permissions = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                                        reason="chmod で読めなくできない環境（Windows）か、権限に関係なく読める root")
+
+
+@_needs_permissions
+async def test_startup_does_not_mix_recordings_it_cannot_list(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """戻す先の録音の一覧を読めなければ、どの世代のものか確かめられないので、どちらも動かさない。録音が無いとみなすと、別の録音に混ぜ、
+    重なった番号の退けた録音を消す。"""
+    # Arrange: 戻す先は、控えの失われた別の世代の録音
+    await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=True)
+    (recording_dir(ctx, "m-1") / "meeting.json").unlink()
+    before = _files(ctx)
+    # Act
+    with _unlistable(recording_dir(ctx, "m-1") / "mic"):
+        _settle(ctx)
+    # Assert
+    assert len([name for name in before if name.endswith(".wav")]) == 5
+    assert _files(ctx) == before
+
+
+@_needs_permissions
+async def test_delete_fails_when_the_recordings_cannot_be_listed(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """別の世代の控えがある場所の録音の一覧を読めなければ、この会議の録音が無いとは言えない。残したまま、削除に成功したことにしない。"""
+    # Arrange: 録り直した録音は、初めの 2 件がこの会議に登録済みの内容
+    generation = await _older_row_restored_over_a_new_recording(client, ctx, monkeypatch, leftover=False, freq=440)
+    before = _files(ctx)
+    # Act
+    with _unlistable(recording_dir(ctx, "m-1") / "mic"):
+        deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 500
+    assert (await client.get("/v1/meetings/m-1")).status_code == 200
+    assert _files(ctx) == before
+
+
 @pytest.mark.parametrize("leftover", [True, False])
 async def test_registering_again_does_not_claim_a_recording_of_another_generation(client: httpx.AsyncClient, ctx: AppContext,
                                                                                   monkeypatch: pytest.MonkeyPatch, leftover: bool) -> None:
@@ -19321,12 +19474,12 @@ async def test_notes_put_distinguishes_null_from_an_omitted_summary_version(clie
 | merge は、終わっていない Chunk がある間は始めず、取っては戻すことも繰り返さない。除外すれば進む（§13） | `test_waiting_merge_does_not_start_while_a_chunk_is_unfinished`、`test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start`、`test_leased_merge_waits_for_a_chunk_requested_before_it_writes` |
 | 消した merge を作り直せないときは、今のジョブの全件を流す（§21.4） | `test_removing_the_merge_without_a_replacement_publishes_the_whole_list`、`test_failed_merge_removed_without_a_replacement_publishes_the_whole_list` |
 | lease の切れた要約が待機に戻ったら、会議も `transcribed` に戻す（§14） | `test_expired_summary_returns_the_meeting_to_a_readable_status` |
-| 落ちた・固まったワーカーの要求だけを失敗にし、並行した要求と次の要求を巻き込まない（§16.2） | `test_only_the_request_whose_worker_failed_is_blamed`、`test_worker_that_died_while_idle_is_not_blamed_on_the_next_request`、`test_cancelled_request_keeps_its_worker_busy_until_it_ends` |
+| 落ちた・固まったワーカーの要求だけを失敗にし、並行した要求と次の要求を巻き込まない（§16.2） | `test_only_the_request_whose_worker_failed_is_blamed`、`test_worker_that_died_while_idle_is_not_blamed_on_the_next_request`、`test_cancelled_request_keeps_its_worker_busy_until_it_ends`、`test_late_timeout_does_not_stop_the_worker_reused_by_another_request` |
 | LLM の目安は量子化に合わせ、VRAM は推論に使う GPU のものを使う（§9） | `test_llm_estimate_follows_the_quantization`、`test_detected_gpu_is_the_one_cuda_runs_on` |
-| 書き込みはイベントループの外で行い、終わるまでロックを持つ。コミットの後に消えた会議の控えは書かない（§21.2） | `test_stalled_write_does_not_block_the_server`、`test_cancelled_put_keeps_the_write_lock_until_its_write_ends`、`test_meeting_json_is_not_written_for_a_meeting_deleted_after_the_commit` |
+| 書き込みはイベントループの外で行い、終わるまでロックを持つ。コミットの後に消えた会議の控えは書かない（§21.2） | `test_stalled_write_does_not_block_the_server`、`test_cancelled_put_keeps_the_write_lock_until_its_write_ends`、`test_cancelled_write_is_awaited_without_spinning`、`test_meeting_json_is_not_written_for_a_meeting_deleted_after_the_commit` |
 | macOS では記憶装置のキャッシュの先まで書き出す。データディレクトリの親も同期する（§10.1・§22） | `test_mac_writes_are_flushed_past_the_drive_cache`、`test_mac_flush_failure_is_not_reported_as_saved`、`test_checkpoints_are_flushed_past_the_drive_cache`、`test_new_data_dir_is_synced_into_its_parents`、`test_unreadable_ancestors_do_not_stop_the_start` |
 | 退けたまま戻せなかった録音を、後の起動・削除で合わせる。一覧を読めなくても起動は続ける（§10.4） | `test_recordings_left_aside_are_recovered_after_the_directory_was_recreated`、`test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet`、`test_recordings_are_put_back_next_to_a_chunk_recorded_meanwhile`、`test_startup_continues_when_set_aside_recordings_cannot_be_listed` |
-| 同じ世代だと確かめられない録音は、合わせず、消さない。この会議の録音を残したまま削除を成功にしない（§10.4） | `test_startup_does_not_mix_recordings_of_two_generations`、`test_recordings_are_matched_by_number_not_by_file_name`、`test_deleting_a_restored_meeting_keeps_the_newer_recording`、`test_delete_never_reports_success_while_its_own_audio_remains`、`test_delete_fails_when_it_cannot_tell_whose_recording_is_there`、`test_generation_is_read_only_from_a_well_formed_snapshot`、`test_snapshot_records_the_generation_of_the_meeting` |
+| 同じ世代だと確かめられない録音は、合わせず、消さない。この会議の録音を残したまま削除を成功にしない（§10.4） | `test_startup_does_not_mix_recordings_of_two_generations`、`test_startup_does_not_mix_recordings_it_cannot_list`、`test_delete_fails_when_the_recordings_cannot_be_listed`、`test_recordings_are_matched_by_number_not_by_file_name`、`test_deleting_a_restored_meeting_keeps_the_newer_recording`、`test_delete_never_reports_success_while_its_own_audio_remains`、`test_delete_fails_when_it_cannot_tell_whose_recording_is_there`、`test_generation_is_read_only_from_a_well_formed_snapshot`、`test_snapshot_records_the_generation_of_the_meeting` |
 | 別の世代の録音がある場所に、今の行の世代の控えを書かない（作成・登録の再送・確定）。応答は成功のままで、録音の保存・修復・確定を止めない（§10.4・§21.2） | `test_registering_again_does_not_claim_a_recording_of_another_generation`、`test_finalize_does_not_claim_a_recording_of_another_generation`、`test_recreated_meeting_does_not_claim_the_recording_kept_by_the_delete`、`test_registering_again_keeps_the_snapshot_that_was_set_aside`、`test_finalize_records_the_end_time_while_recordings_are_set_aside`、`test_snapshot_follows_the_row_once_every_recording_there_is_registered`、`test_meeting_with_a_lost_snapshot_and_a_broken_recording_can_still_be_repaired` |
 | 外部入力の扱い：ASCII でないトークンは 401、64 ビットに収まらない番号は 422、消した会議のノートは 404（§21.1・§21.3） | `test_non_ascii_credentials_are_rejected_not_an_error`、`test_numbers_beyond_the_database_integers_are_rejected`、`test_notes_of_a_deleted_meeting_do_not_expose_the_next_revision` |
 | Ollama の一覧は全体で 2 秒までしか待たず、深すぎる入れ子の応答は壊れた応答として扱う（§19.1） | `test_ollama_inventory_has_a_total_deadline`、`test_ollama_response_nested_beyond_the_decoder_limit_is_a_failed_response` |
