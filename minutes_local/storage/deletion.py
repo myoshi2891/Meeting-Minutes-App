@@ -153,7 +153,7 @@ def put_back(recordings_dir: Path, directory: Path, generation: str, registered:
 def _move_back(source: Path, target: Path) -> None:
     """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
-    退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送（meeting.json）が、同じ場所を作り直していることがある。
+    退けたまま戻せなかった間に、Chunk の再送（書き戻し）や確定（meeting.json）が、同じ場所を作り直していることがある。
     そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
     """
     if not target.is_dir():
