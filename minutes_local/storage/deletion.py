@@ -91,16 +91,17 @@ def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
     return [sha256_file(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
 
 
-def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
+def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio, ours: list[bool] | None) -> bool:
     """既にある directory の録音が、generation の会議のものだと確かめられるか。確かめられなければ False。
 
     控えに世代があれば、それで決める。無いとき（退けている間に Chunk の PUT だけが作り直したディレクトリには、控えが無い）は、録音がすべて
-    会議の行に登録済みの内容かで決める。古いバックアップから DB を戻すと、行は前の世代に戻るのに、同じ ID で録り直した録音が場所を占めている
+    会議の行に登録済みの内容かで決める。古いバックアップから DB を戻すと、行は前の世代に戻るのに、同じ ID で録り直した録音が場所を占めている。
+    ours は照合済みの結果（check_before_set_aside）。None なら、要るときにここで照合する
     """
     found = generation_of(directory)
     if found is not None:
         return found == generation
-    return all(_are_registered(directory, registered))
+    return all(_are_registered(directory, registered) if ours is None else ours)
 
 
 def may_write_snapshot(directory: Path, generation: str, registered: RegisteredAudio) -> bool:
@@ -120,11 +121,25 @@ def may_write_snapshot(directory: Path, generation: str, registered: RegisteredA
     return allowed
 
 
-def set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
+def check_before_set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio) -> list[bool] | None:
+    """set_aside の判断に要る、directory の録音の照合（_are_registered）。要らなければ、録音を読まずに None。読めなければ OSError を送出する。
+
+    録音をすべて読むので、イベントループの外で、会議の行を消す前に呼ぶ（set_aside と同じ書き込みロックの中）。要るのは、控えが別の世代を示すときと、
+    控えから世代が分からず、退けた録音が残っているとき（put_back が合わせてよいかを決める）だけ。ほかのときも読むと、読めない録音のある会議を消せない
+    """
+    found = generation_of(directory)
+    if found == generation or (found is None and not is_set_aside(recordings_dir, generation)):
+        return None
+    return _are_registered(directory, registered)
+
+
+def set_aside(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None,
+              ours: list[bool] | None = None) -> None:
     """会議の録音のディレクトリを、消し始める前に退ける。既に無ければ何もしない。失敗したら元のまま OSError を送出する。
 
     会議の行の削除をコミットする前に、同じ書き込みロックの中で呼ぶ（Chunk の PUT と重ねない）。コミットに失敗したら put_back で戻す。
-    directory にあるのが別の世代の録音だけなら、動かさない（この会議の録音ではないので、消さずに残す。退けてあった分だけを discard が消す）
+    directory にあるのが別の世代の録音だけなら、動かさない（この会議の録音ではないので、消さずに残す。退けてあった分だけを discard が消す）。
+    ours は check_before_set_aside の結果。None なら、要るときにここで照合する
     """
     try:
         os.lstat(directory)
@@ -134,7 +149,8 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str, registered
         # rmtree はリンクを消さない。退けた後に分かっても、会議の行はもう無い
         raise OSError(f"recordings directory is a symbolic link: {directory}")
     if generation_of(directory) not in (None, generation):
-        ours = _are_registered(directory, registered or {})
+        if ours is None:
+            ours = _are_registered(directory, registered or {})
         if not any(ours):
             log.warning("%s holds a recording of another generation than %r; it is not deleted", directory, generation)
             return
@@ -142,7 +158,7 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str, registered
             # この会議の録音を残したまま、削除に成功したことにはしない。登録していない録音を巻き込んで消すこともしない
             raise OSError(f"recordings directory mixes registered and unknown recordings: {directory}")
     # 前の削除が退けたまま戻せなかった録音が残っていれば、先に合わせる（残したままだと、下の rename が中身のある場所に当たって必ず失敗する）
-    put_back(recordings_dir, directory, generation, registered)
+    put_back(recordings_dir, directory, generation, registered, ours)
     target = recordings_dir / DELETED_DIR / generation
     target.parent.mkdir(exist_ok=True)
     directory.rename(target)
@@ -155,7 +171,8 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str, registered
         raise
 
 
-def put_back(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None) -> None:
+def put_back(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None,
+             ours: list[bool] | None = None) -> None:
     """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。
 
     directory が既にあれば、同じ世代の録音だと確かめられたときだけ合わせる（_belongs_to）。確かめられなければ、どちらも動かさない。
@@ -165,17 +182,17 @@ def put_back(recordings_dir: Path, directory: Path, generation: str, registered:
         entry = _entry(recordings_dir, generation)
         if entry is None:
             return
-        if directory.is_dir() and not _belongs_to(directory, generation, registered or {}):
+        if directory.is_dir() and not _belongs_to(directory, generation, registered or {}, ours):
             log.error("recordings of generation %r stay in %s: %s is not known to hold the same recording", generation, entry, directory)
             return
         # 親が無いことがある：Phase 3 への移行は録音の場所を利用者ごと（recordings/local/…）に変えるので、移行の前に落ちた削除を戻す時点では、まだ無い
         directory.parent.mkdir(parents=True, exist_ok=True)
-        _move_back(entry, directory)
+        _move_back(entry, directory, recordings_dir)
     except OSError:
         log.exception("could not put back the recordings of generation %r", generation)
 
 
-def _move_back(source: Path, target: Path) -> None:
+def _move_back(source: Path, target: Path, recordings_dir: Path) -> None:
     """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
     退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送・確定（meeting.json）が、同じ場所を作り直していることがある。
@@ -184,10 +201,15 @@ def _move_back(source: Path, target: Path) -> None:
     if not target.is_dir():
         source.rename(target)
         return
-    for child in sorted(source.iterdir()):
+    children = sorted(source.iterdir())
+    if any(not child.is_dir() and (target / child.name).exists() for child in children):
+        # 下で退けた方を消す前に、残す方を同期する。書き込みが rename の後の同期に失敗していると（write_atomic。PUT は 500）、見えていても電源断で
+        # 失われうるので、先に消すと両方を失う。同期できなければ OSError で抜け、退けた方は残る（put_back）
+        sync_directories(target, recordings_dir)
+    for child in children:
         kept = target / child.name
         if child.is_dir():
-            _move_back(child, kept)
+            _move_back(child, kept, recordings_dir)
         elif kept.exists():
             child.unlink()
         else:
