@@ -4967,6 +4967,8 @@ from contextlib import closing, suppress
 from pathlib import Path
 from typing import TypeVar
 
+import anyio
+
 from ..config import MAX_CONCURRENT_STT_LIMIT
 from ..db import repo, repo_phase3
 from ..db.connection import now_ms
@@ -5149,10 +5151,12 @@ async def _write_off_loop(fn: Callable[[], _T]) -> _T:
     try:
         await asyncio.wait({work})
     except asyncio.CancelledError:
-        # 取り消しは、この要求が終わるまで何度でも届く（anyio はイベントループの 1 周ごとに送り直す）。最初の 1 つを下で伝えるので、残りは捨てて待ち直す
-        while not work.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait({work})
+        # 取り消しは、この要求が終わるまで何度でも届く。最初の 1 つを下で伝えるので、残りは捨てて待ち直す。anyio はイベントループの 1 周ごとに
+        # 送り直すので、シールドで止める（止めないと、書き込みが終わるまでループが空回りする）。シールドは Task.cancel() を止めないので、待ち直しも要る
+        with anyio.CancelScope(shield=True):
+            while not work.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({work})
         if work.exception() is not None:      # 取り出さない例外の警告を出さず、記録に残す
             log.error("a write failed after its request was cancelled: %s", work.exception())
         raise
