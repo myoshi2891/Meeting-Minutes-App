@@ -3157,7 +3157,7 @@ def restore_latest(db_path: Path, backups_dir: Path) -> Path | None:
 
 # 18. 再構築 `storage/rebuild.py` と `meeting.json`
 
-finalize 時に `meeting.json` を書き出し（§20.2）、`doctor --rebuild` がそれと音声ファイルから欠損行を復元する。書くのは会議の行をコミットした後で、書き込みロックを取り直して世代を確かめてから、その時点の会議と Chunk の行で書く（§20.2 `_write_meeting_json`。Phase 2 §21.2 と同じ）。終了時刻のキーは Phase 1/2 の確定 API と同じ `endedAtEpochMs` で書く（移行 012 が `recordings/local/` へ移すだけの Phase 1/2 の `meeting.json` と同じキーで読める）。会議の作成時に書く控え（Phase 2 §21.2）には終了時刻がなく、その場合 rebuild は `ended_at` を NULL にする（終了時刻を失わない）。`meeting.json` は手で編集・破損しうる外部入力なので、停止理由（`stopReason`）と検出時刻（`stopDetectedAtEpochMs`）は `Meeting` を組み立てる前に組で検証する（`_stop_metadata()`）。未知の停止理由で `Meeting` の検証が失敗したり、範囲外の時刻で SQLite への挿入が `OverflowError` になったりすると、rebuild 全体が止まって他の会議も復元できなくなるためである。停止理由が `manual` / `mic_ended` のどちらかで、検出時刻が確定 API と同じ範囲（0〜2⁶³−1、SQLite INTEGER の上限）の整数（`bool` を除く）のときだけ両方を残し、どちらかが不正なら両方を `None` にする。
+finalize 時に `meeting.json` を書き出し（§20.2）、`doctor --rebuild` がそれと音声ファイルから欠損行を復元する。書くのは会議の行をコミットした後で、書き込みロックを取り直して世代を確かめてから、その時点の会議と Chunk の行で書く（§20.2 `_write_meeting_json`。Phase 2 §21.2 と同じ）。別の世代の録音がある場所には書かない（Phase 2 §10.4 `may_write_snapshot`。書くと、rebuild がその録音を行の会議に登録する）。終了時刻のキーは Phase 1/2 の確定 API と同じ `endedAtEpochMs` で書く（移行 012 が `recordings/local/` へ移すだけの Phase 1/2 の `meeting.json` と同じキーで読める）。会議の作成時に書く控え（Phase 2 §21.2）には終了時刻がなく、その場合 rebuild は `ended_at` を NULL にする（終了時刻を失わない）。`meeting.json` は手で編集・破損しうる外部入力なので、停止理由（`stopReason`）と検出時刻（`stopDetectedAtEpochMs`）は `Meeting` を組み立てる前に組で検証する（`_stop_metadata()`）。未知の停止理由で `Meeting` の検証が失敗したり、範囲外の時刻で SQLite への挿入が `OverflowError` になったりすると、rebuild 全体が止まって他の会議も復元できなくなるためである。停止理由が `manual` / `mic_ended` のどちらかで、検出時刻が確定 API と同じ範囲（0〜2⁶³−1、SQLite INTEGER の上限）の整数（`bool` を除く）のときだけ両方を残し、どちらかが不正なら両方を `None` にする。
 
 停止理由と終了時刻だけでなく、**控えのすべての項目**を同じ方針で扱う。型や範囲が合わない項目は既定値に置き換え、例外にしない。
 
@@ -4045,10 +4045,7 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     # 確定後に控えが失われて再送されたとき、確定値と Chunk 一覧のない控えに戻る
     rel = f"{meeting_dir(current.id, current.local_user_id)}/meeting.json"
     if created or not (ctx.settings.data_dir / rel).is_file():
-        # この会議の録音が退けたまま戻せていなければ、書き直さない。そこにあるのは別の世代の録音かもしれず（DB を古いバックアップに戻した後）、今の行の
-        # 世代を書くと、次の起動が同じ世代とみなして合わせてしまう（storage/deletion.py put_back）。控えは、録音を戻すときに一緒に戻る
-        aside = not created and deletion.is_set_aside(ctx.settings.recordings_dir, current.generation)
-        failed = None if aside else await _write_meeting_json(ctx, current)
+        failed = await _write_meeting_json(ctx, current)
     else:
         failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
     if failed is not None:
@@ -4078,13 +4075,22 @@ async def _write_meeting_json(ctx: AppContext, meeting: Meeting) -> JSONResponse
     """meeting の控え（meeting.json）を、今の行の内容で書く。会議の行をコミットした後に呼ぶ。戻り値は _store と同じ。
 
     コミットの後・書く前に、会議が削除・作り直しされうるので、書き込みロックを取り直して世代を確かめる。もう無ければ書かない（書くと、消した録音の
-    ディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。呼び出し側の操作はコミット済みなので、失敗にはしない
+    ディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。呼び出し側の操作はコミット済みなので、失敗にはしない。
+    別の世代の録音がある場所にも書かない（deletion.may_write_snapshot。DB を古いバックアップに戻した後など）。これも失敗にしない：ブラウザは Chunk を
+    送る前に必ず登録するので、登録を失敗にすると、残りの録音を保存できず、壊れた録音も書き戻せない。確定を失敗にすると、何度やり直しても終わらない
     """
     async with ctx.db.write() as conn:
         current = repo.get_meeting(conn, meeting.id)
         if current is None or current.generation != meeting.generation:
             return None
-        return await _store(partial(write_meeting_json, ctx.settings.data_dir, current, repo.list_chunks(conn, current.id)))
+        save = partial(write_meeting_json, ctx.settings.data_dir, current, repo.list_chunks(conn, current.id))
+        directory = ctx.settings.data_dir / meeting_dir(current.id, current.local_user_id)
+        generation, registered = current.generation, deletion.registered_audio(conn, current.id)
+
+        def write() -> None:
+            if deletion.may_write_snapshot(directory, generation, registered):
+                save()
+        return await _store(write)
 
 
 async def _sync_stored(ctx: AppContext, relative_paths: list[str], slots: threading.BoundedSemaphore | None = None) -> JSONResponse | None:
@@ -4430,7 +4436,7 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     # 毎回 transcribing を流すと、completed の会議の画面が再送のたびに処理中へ戻る
     if transitioned and snapshot is not None:
         ctx.events.publish(meeting_id, {"type": "meeting_status", "status": snapshot.status})
-    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12）
+    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12。別の世代の録音があれば書かない）
     if snapshot is not None:
         failed = await _write_meeting_json(ctx, snapshot)
         if failed is not None:
