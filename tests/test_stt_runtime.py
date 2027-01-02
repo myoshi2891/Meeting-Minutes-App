@@ -13,8 +13,9 @@ import time
 import types
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures.process import BrokenProcessPool, _ExecutorManagerThread
 from contextlib import AbstractContextManager, asynccontextmanager
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import httpx
@@ -784,6 +785,34 @@ async def test_request_whose_process_could_not_start_is_not_run_later(monkeypatc
         # Act / Assert
         assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
     finally:
+        ex.shutdown()
+
+
+async def test_process_of_a_pool_that_could_not_take_its_first_request_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動した後に、プールの管理スレッドを起動できないことがある（スレッド数の上限など）。プールを捨てるだけでは、誰も使わない
+    プロセスがサーバーの終了まで残る。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    spawned: list[BaseProcess] = []
+
+    def exhausted(thread: _ExecutorManagerThread) -> None:
+        spawned.extend(thread.processes.values())
+        raise RuntimeError("can't start new thread")
+    try:
+        # Act: 例外（failure）は最後まで持っておく。手放すとプールのセマフォも消え、起動中のプロセスが止めなくても落ちて、確かめにならない
+        with monkeypatch.context() as m:
+            m.setattr(_ExecutorManagerThread, "start", exhausted)
+            with pytest.raises(RuntimeError) as failure:
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Assert
+        assert "can't start new thread" in str(failure.value)
+        assert len(spawned) == 1
+        await asyncio.to_thread(spawned[0].join, 5)
+        assert not spawned[0].is_alive()
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        for process in spawned:
+            process.kill()
         ex.shutdown()
 
 
