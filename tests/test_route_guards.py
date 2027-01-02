@@ -703,6 +703,34 @@ async def test_set_aside_recording_is_kept_when_it_cannot_be_compared(client: ht
     assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
 
 
+@pytest.mark.parametrize(("kept", "aside", "winner"), [
+    ("damaged", "own", "aside"), ("damaged", "other generation", "kept"), ("damaged", "damaged", "kept"), ("own", "own", "kept")])
+async def test_set_aside_snapshot_replaces_a_damaged_one(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                         kept: str, aside: str, winner: str) -> None:
+    """行き先の控えが壊れていて世代が分からなければ、退けた控えで置き換える（消すと、会議の世代・題名・終了時刻を書いた写しが残らない）。
+    退けた控えも読めない・別の世代のものなら置き換えず、行き先の控えが読めれば従来どおり残す。"""
+    # Arrange: 録音は 2 件とも退けたまま。1 件目と控えは書き戻された
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    await create_meeting(client)
+    healthy = json.loads((rec / "meeting.json").read_text(encoding="utf-8"))
+    contents = {"own": json.dumps({**healthy, "title": "set aside"}), "damaged": '{"meetingId": "m-1", "gener',
+                "other generation": json.dumps({**healthy, "generation": "0" * 32})}
+    snapshots = {"kept": json.dumps(healthy) if kept == "own" else contents[kept], "aside": contents[aside]}
+    (rec / "meeting.json").write_text(snapshots["kept"], encoding="utf-8")
+    (ctx.settings.recordings_dir / deletion.DELETED_DIR / generation / "meeting.json").write_text(snapshots["aside"], encoding="utf-8")
+    # Act
+    _settle(ctx)
+    # Assert
+    assert (rec / "meeting.json").read_text(encoding="utf-8") == snapshots[winner]
+    assert deletion.generation_of(rec) == (generation if "own" in (kept, aside) else None)
+    assert sorted(p.name for p in rec.iterdir()) == ["meeting.json", "mic"]
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
 @pytest.mark.parametrize("commit", [True, False])
 async def test_delete_merges_set_aside_recordings_without_reading_them(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
                                                                        commit: bool) -> None:
