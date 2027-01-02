@@ -3179,6 +3179,8 @@ finalize 時に `meeting.json` を書き出し（§20.2）、`doctor --rebuild` 
 
 復元する会議の状態は `_restored_status()` が決める（§2.4）。確定時の控えには終了時刻が入るので、有効な終了時刻（SQLite INTEGER に収まる 0 以上の整数）があれば `finalized`、作成時の控えのままなら `recording`、控えが読めない・終了時刻が不正な値なら `recording`（確定したかが分からない。確定 API は終了時刻を検証してから控えを書くので、不正な値は控えが壊れた印。§2.4 の既知の制限）。
 
+圧縮ファイルから作り直す Chunk の行には、`codec` と `sha256_flac`（検証したのと同じバイト列の sha256）も記録する。`sha256` は復元した WAV の値のまま。控えが読めるかどうかにはよらない（控えは後から失われることもある）。Phase 2 の `repo.upsert_chunk` は Phase 3 が足した列を書かないので、`AudioChunk` に渡すだけでは残らず、続けて `repo.update_chunk` で書く。残らないと、`codec` は既定の `wav` になり、健全な圧縮ファイルを欠損とみなし（§8 `chunk_file_intact`）、圧縮済みの Chunk をもう一度圧縮の対象にする。`sha256_flac` が無いと、控えを失った会議の録音を登録済みの内容だと確かめられず（Phase 2 §10.4 `may_write_snapshot`）、控えを書き直せない。
+
 rebuild を呼ぶのは 2 か所だけである。`doctor --rebuild`（データディレクトリのロックを取ってから。§22）と、`build_context` の起動時の復旧（壊れた DB を復元した直後。§22）。動いているサーバーと並行して呼ばない。
 
 ```python
@@ -3575,8 +3577,10 @@ def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) 
                     if _relink_chunk(conn, data_dir, known, f, codec):
                         report.chunks_relinked += 1
                     continue
-                restored = _chunk_from_file(f, codec)
-                if restored is None:
+                # f は 1 回だけ読み、検証したそのバイト列から大きさと sha256_flac を記録する（_relink_chunk と同じ）
+                encoded = _read_chunk_file(f, codec)
+                restored = None if encoded is None else _chunk_from_bytes(f, encoded, codec)
+                if encoded is None or restored is None:
                     report.skipped_files.append(str(f.relative_to(data_dir)))
                     continue
                 sample_count, wav_sha, _ = restored
@@ -3592,22 +3596,23 @@ def rebuild(conn: sqlite3.Connection, data_dir: Path, codec: AudioCodec | None) 
                     continue
                 start, end = offsets
                 try:
-                    size_bytes = f.stat().st_size
+                    f.stat()
                 except OSError:
                     # 読んだ後に消えた・読めなくなった（取り外し・別プロセスの削除）。このファイルだけ飛ばし、rebuild 全体
                     # （1 トランザクション。起動時の復元）を止めない
                     report.skipped_files.append(str(f.relative_to(data_dir)))
                     continue
                 has_voice = mc.get("hasVoice")
-                repo.upsert_chunk(conn, AudioChunk(
+                chunk = repo.upsert_chunk(conn, AudioChunk(
                     id=repo.new_id(), meeting_id=meeting_id, source=source, sequence_no=seq,  # type: ignore[arg-type]
                     start_offset_ms=start, end_offset_ms=end, duration_ms=duration,
-                    sample_count=sample_count, local_path=str(f.relative_to(data_dir)), size_bytes=size_bytes, sha256=wav_sha,
+                    sample_count=sample_count, local_path=str(f.relative_to(data_dir)), size_bytes=len(encoded), sha256=wav_sha,
                     # 有音かどうかが分からなければ有音として扱う（無音と決めつけて STT を省かない。Invariant 7）
                     vad_score=_vad_score(mc.get("vadScore")), has_voice=has_voice if isinstance(has_voice, bool) else True,
                     save_status="verified", created_at=t,
-                    codec=_codec_of(f),
                 ))
+                # upsert_chunk（Phase 2）は Phase 3 が足した列を書かない。codec が既定の wav のままだと、健全な圧縮ファイルを欠損とみなす
+                repo.update_chunk(conn, chunk.id, codec=_codec_of(f), sha256_flac=None if f.suffix == ".wav" else sha256_hex(encoded))
                 report.chunks_created += 1
         _recheck_files(conn, data_dir, meeting_id, codec, report)
     # 既存の会議も含めて数える（doctor --rebuild をやり直しても、見えないままの会議を報告し続ける）
@@ -9250,6 +9255,7 @@ from minutes_local.db.connection import Database, now_ms
 from minutes_local.jobs import scheduler
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import handle_compress, read_chunk_pcm
+from minutes_local.jobs.pipeline import chunk_file_intact
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.jobs.sweeper import resume_finalized
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -10833,6 +10839,71 @@ async def test_rebuild_relink_records_the_bytes_it_validated(client3: httpx.Asyn
     assert first.size_bytes == len(validated) and first.sha256_flac == sha256_hex(validated)
 
 
+@pytest.mark.parametrize("snapshot", ["valid", "lost", "invalid"])
+async def test_rebuild_records_compressed_file_of_new_rows(client3: httpx.AsyncClient, ctx3: AppContext, runner3: JobRunner, snapshot: str) -> None:
+    """圧縮ファイルから作り直した行に、codec と圧縮ファイルの sha256 が残る（sha256 は WAV の値のまま）。残らないと、健全な圧縮ファイルを
+    欠損とみなし、控えを失った会議の録音を、登録済みの内容だと確かめられない。"""
+    # Arrange: 圧縮を終えた後に会議の行を失う。控え（meeting.json）は、そのまま・無い・壊れているの 3 通り
+    data_dir = ctx3.settings.data_dir
+    await _completed_meeting(client3, runner3, ctx3)
+    with ctx3.db.read() as conn:
+        wav_sha = {c.sequence_no: c.sha256 for c in repo.list_chunks(conn, "m-1")}
+    await scheduler.schedule_compression(ctx3)
+    await runner3.run_until_idle()
+    meeting_dir = data_dir / "recordings" / "local" / "m-1"
+    if snapshot == "lost":
+        (meeting_dir / "meeting.json").unlink()
+    elif snapshot == "invalid":
+        (meeting_dir / "meeting.json").write_text("{broken", encoding="utf-8")
+    # Act
+    with ctx3.db.write_sync() as conn:
+        conn.execute("DELETE FROM meetings WHERE id = 'm-1'")
+        report = rebuild(conn, data_dir, ctx3.codec)
+        meeting = repo.get_meeting(conn, "m-1")
+        chunks = repo.list_chunks(conn, "m-1")
+        registered = deletion.registered_audio(conn, "m-1")
+    # Assert
+    assert report.chunks_created == 2 and {c.sequence_no: c.sha256 for c in chunks} == wav_sha
+    for c in chunks:
+        content = (data_dir / c.local_path).read_bytes()
+        assert c.local_path.endswith(".fake") and c.save_status == "verified"
+        assert (c.codec, c.sha256_flac, c.size_bytes) == ("fake", sha256_hex(content), len(content))
+        assert chunk_file_intact(data_dir, c)
+    # 控えが後から失われても、録音がこの会議のものだと確かめられる
+    (meeting_dir / "meeting.json").unlink(missing_ok=True)
+    assert meeting is not None and deletion.may_write_snapshot(meeting_dir, meeting.generation, registered)
+
+
+async def test_rebuild_new_row_records_the_bytes_it_validated(client3: httpx.AsyncClient, ctx3: AppContext,
+                                                               runner3: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """行を作り直すときも録音を 1 回だけ読み、検証したそのバイト列から大きさと sha256_flac を記録する（向け直しと同じ）。"""
+    # Arrange: 圧縮後に会議の行を失う。1 つ目の圧縮ファイルは、2 回目以降の読み取りで別の内容を返す
+    data_dir = ctx3.settings.data_dir
+    await _completed_meeting(client3, runner3, ctx3)
+    await scheduler.schedule_compression(ctx3)
+    await runner3.run_until_idle()
+    changing = sorted((data_dir / "recordings" / "local" / "m-1" / "mic").glob("*.fake"))[0]
+    validated = changing.read_bytes()
+    reads = {"n": 0}
+    original = Path.open
+
+    def open_changing(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == changing:
+            reads["n"] += 1
+            return io.BytesIO(validated if reads["n"] == 1 else validated + b"\x00\x00")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_changing)
+    # Act
+    with ctx3.db.write_sync() as conn:
+        conn.execute("DELETE FROM meetings WHERE id = 'm-1'")
+        rebuild(conn, data_dir, ctx3.codec)
+        first = repo.get_chunk_by_key(conn, "m-1", "mic", 0)
+    # Assert: 記録は 1 回目の内容のもの。作った後の照合（_recheck_files）が、置き換わった内容に気づいて missing にする
+    assert first is not None
+    assert (first.size_bytes, first.sha256_flac, first.save_status) == (len(validated), sha256_hex(validated), "missing")
+
+
 async def test_rebuild_skips_recording_that_disappears_after_reading(client3: httpx.AsyncClient, ctx3: AppContext,
                                                                      runner3: JobRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """録音を読んだ後に消えても（取り外し・別プロセスの削除）、rebuild を止めずにそのファイルだけ飛ばし、残りを復元する。"""
@@ -10841,15 +10912,15 @@ async def test_rebuild_skips_recording_that_disappears_after_reading(client3: ht
     data_dir = ctx3.settings.data_dir
     mic = data_dir / "recordings" / "local" / "m-1" / "mic"
     vanishing = sorted(mic.glob("*.wav"))[0]
-    original = rebuild_module._chunk_from_file
+    original = rebuild_module._chunk_from_bytes
 
-    def read_then_vanish(path: Path, codec: object) -> object:
-        restored = original(path, codec)  # type: ignore[arg-type]
+    def read_then_vanish(path: Path, data: bytes, codec: object) -> object:
+        restored = original(path, data, codec)  # type: ignore[arg-type]
         if path == vanishing:
             path.unlink()
         return restored
 
-    monkeypatch.setattr(rebuild_module, "_chunk_from_file", read_then_vanish)
+    monkeypatch.setattr(rebuild_module, "_chunk_from_bytes", read_then_vanish)
     # Act
     with ctx3.db.write_sync() as conn:
         conn.execute("DELETE FROM meetings WHERE id = 'm-1'")
@@ -11341,6 +11412,7 @@ def test_unowned_warning_asks_to_copy_the_database_first(capsys: pytest.CaptureF
 | バックアップの原子性・壊れたバックアップと、このアプリのスキーマを持たない（`schema_version` が無い・新しすぎる）バックアップを復元元にしない | `test_backup_failure_leaves_no_partial_file`、`test_restore_skips_broken_backup` |
 | バックアップは 24 時間に 1 回・定期処理のループが失敗で終わらない | `test_scheduler_backs_up_only_when_a_day_has_passed`、`test_scheduler_loop_survives_failed_iteration` |
 | 圧縮後の古い行を検証した圧縮ファイルへ向け直す。行が指すファイルが壊れていれば向け直し、健全なら向け直さない。代わりがなければ `missing` | `test_rebuild_relinks_chunk_compressed_after_backup`、`test_rebuild_relinks_only_when_existing_recording_is_corrupt`、`test_rebuild_relink_records_the_bytes_it_validated` |
+| 圧縮ファイルから作り直した行に `codec` と `sha256_flac` を記録する（控えの有無によらない。値は検証した 1 回の読み取りのもの。§18 `rebuild`） | `test_rebuild_records_compressed_file_of_new_rows`、`test_rebuild_new_row_records_the_bytes_it_validated` |
 | rebuild は、読んだ後に消えた・読めなくなった録音をそのファイルだけ飛ばし、残りを復元する（§18 `rebuild`） | `test_rebuild_skips_recording_that_disappears_after_reading` |
 | rebuild は、上限（`REBUILD_MAX_CHUNK_SAMPLES`）を超える録音を全量を読まずに飛ばし、残りを復元する。読む量を上限 + 1 バイトで止め、圧縮ファイルの復号も上限で止める（§18 `_read_chunk_file`） | `test_rebuild_skips_recording_larger_than_chunk_limit` |
 | VAD・STT（`_run_stt`）の読み取りが OSError（権限・取り外し）でも、壊れた WAV と同じく修復を確かめ直し、読めなければ missing にして INVALID_AUDIO で止める（§21 `_recover_unreadable_chunk`）。Live STT（`with_overlap=False`）は確かめ直さず、save_status を変えずに INVALID_AUDIO で止める（欠損の判定は確定の VAD・STT に任せ、後で読めれば確定の処理は進む） | `test_vad_rechecks_chunk_when_read_raises_os_error`、`test_stt_rechecks_chunk_when_read_raises_os_error`、`test_live_stt_read_failure_does_not_mark_chunk_missing` |
