@@ -265,7 +265,6 @@ def _move_back(source: Path, target: Path, recordings_dir: Path, compare: bool) 
         # 下で退けた方を消す前に、残す方を同期する。書き込みが rename の後の同期に失敗していると（write_atomic。PUT は 500）、見えていても電源断で
         # 失われうるので、先に消すと両方を失う。同期できなければ OSError で抜け、退けた方は残る（put_back）
         sync_directories(target, recordings_dir)
-    moved = False
     for child in children:
         kept = target / child.name
         if child.is_dir():
@@ -274,17 +273,16 @@ def _move_back(source: Path, target: Path, recordings_dir: Path, compare: bool) 
             child.rename(kept)
         elif child.name == "meeting.json" and generation_of(target) is None and generation_of(source, target.name) == source.name:
             child.replace(kept)      # rename は、Windows では既にあるファイルを置き換えられない
-            moved = True
         elif child.suffix not in (*_AUDIO, _SPARE) or (compare and _same_content(child, kept)):
             child.unlink()
         else:
             spare = _spare_path(kept)
             child.rename(spare)
-            moved = True
             if compare:
                 log.warning("a set-aside recording is not known to be the same as %s; it is kept as %s", kept, spare)
-    if moved:
-        sync_directories(target, recordings_dir)
+    # 移した先を同期する前に退けた側を消すと、電源断で移動だけが失われ、録音がどちらからも見えなくなりうる。この回に移したものが無くても同期する：
+    # 前の回が、移した後の同期に失敗していることがある（退けた側は空で残る）
+    sync_directories(target, recordings_dir)
     source.rmdir()
 
 
