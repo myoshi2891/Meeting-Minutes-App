@@ -61,17 +61,18 @@ def is_set_aside(recordings_dir: Path, generation: str) -> bool:
     return _entry(recordings_dir, generation) is not None
 
 
-def generation_of(directory: Path) -> str | None:
+def generation_of(directory: Path, meeting_id: str | None = None) -> str | None:
     """directory の録音がどの世代の会議のものか。控え（meeting.json）に書いてある世代を返す。
 
-    分からなければ None：控えが無い・読めない、世代が書かれていない（Phase 1 が書いた）、別の会議の控え（手で写したディレクトリ）
+    分からなければ None：控えが無い・読めない、世代が書かれていない（Phase 1 が書いた）、別の会議の控え（手で写したディレクトリ）。
+    meeting_id は、ディレクトリの名前が会議 ID でないとき（退けた録音。名前は世代）に渡す
     """
     try:
         with (directory / "meeting.json").open("rb") as f:
             snapshot = json.loads(f.read(_SNAPSHOT_READ_BYTES))
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(snapshot, dict) or snapshot.get("meetingId") != directory.name:
+    if not isinstance(snapshot, dict) or snapshot.get("meetingId") != (meeting_id or directory.name):
         return None
     generation = snapshot.get("generation")
     return generation if isinstance(generation, str) and _GENERATION.fullmatch(generation) else None
@@ -253,7 +254,8 @@ def _move_back(source: Path, target: Path, recordings_dir: Path, compare: bool) 
     退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送・確定（meeting.json）が、同じ場所を作り直していることがある。
     そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない。
     ただし録音は、書いた後に壊れていると、退けた方が無事な唯一の写しになる。同じ内容だと確かめられたときだけ退けた方を消し、違う・読めない・
-    比べない（compare が False）ときは、録音とみなさない名前（_spare_path）で隣に残す。meeting.json などは比べずに退けた方を消す
+    比べない（compare が False）ときは、録音とみなさない名前（_spare_path）で隣に残す。meeting.json などは比べずに退けた方を消す。
+    ただし、行き先の控えから世代が分からず（壊れているなど）、退けた控えがこの世代のものなら、退けた控えで置き換える
     """
     if not target.is_dir():
         source.rename(target)
@@ -263,22 +265,25 @@ def _move_back(source: Path, target: Path, recordings_dir: Path, compare: bool) 
         # 下で退けた方を消す前に、残す方を同期する。書き込みが rename の後の同期に失敗していると（write_atomic。PUT は 500）、見えていても電源断で
         # 失われうるので、先に消すと両方を失う。同期できなければ OSError で抜け、退けた方は残る（put_back）
         sync_directories(target, recordings_dir)
-    spared = False
+    moved = False
     for child in children:
         kept = target / child.name
         if child.is_dir():
             _move_back(child, kept, recordings_dir, compare)
         elif not kept.exists():
             child.rename(kept)
+        elif child.name == "meeting.json" and generation_of(target) is None and generation_of(source, target.name) == source.name:
+            child.replace(kept)      # rename は、Windows では既にあるファイルを置き換えられない
+            moved = True
         elif child.suffix not in (*_AUDIO, _SPARE) or (compare and _same_content(child, kept)):
             child.unlink()
         else:
             spare = _spare_path(kept)
             child.rename(spare)
-            spared = True
+            moved = True
             if compare:
                 log.warning("a set-aside recording is not known to be the same as %s; it is kept as %s", kept, spare)
-    if spared:
+    if moved:
         sync_directories(target, recordings_dir)
     source.rmdir()
 
