@@ -1078,11 +1078,12 @@ def test_atomic_write_syncs_the_directories_after_the_rename(tmp_path: Path, mon
         assert events == ["replace", "recordings/m-1/mic", "recordings/m-1", "recordings", "."]
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
 @pytest.mark.parametrize("unsupported", [None, errno.ENOTSUP, errno.EINVAL, errno.ENOTTY], ids=lambda c: "supported" if c is None else errno.errorcode[c])
 def test_mac_writes_are_flushed_past_the_drive_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsupported: int | None) -> None:
     """macOS の fsync は、記憶装置の書き込みキャッシュまでしか書き出さない。F_FULLFSYNC まで頼まないと、保存の成功を返した録音が電源断で消えうる。
     対応していないファイルシステム（ネットワーク共有など）では、fsync までで成功とする。"""
-    # Arrange: どの OS でも、macOS として走らせる
+    # Arrange: Linux でも、macOS として走らせる
     calls: list[tuple[str, int]] = []
     real_fsync = os.fsync
 

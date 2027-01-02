@@ -12,6 +12,7 @@ import time
 import types
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import AbstractContextManager, asynccontextmanager
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from minutes_local.hw import detect, tiers
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import HANDLERS
-from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
+from minutes_local.jobs.retry import (InvalidAudioError, JobError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
                                       is_oom_message, normalize_exception)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
 from minutes_local.jobs.selection import may_overlap, refresh_llm, refresh_stt, select_models
@@ -590,6 +591,39 @@ async def test_only_the_request_whose_worker_failed_is_blamed(failure: str, heal
         ex.shutdown()
 
 
+async def test_crash_is_reported_as_oom_even_if_a_waiting_request_takes_over_the_worker() -> None:
+    """落ちたワーカーの空きを待つ要求があっても、落ちた要求は OOM のまま（モデルを 1 段落として再試行する）。待っていた要求が先に作り直し、
+    落ちた要求が「ほかが止めた」とみなすと、同じモデルのまま再試行して、また落ちる。"""
+    # Arrange: ワーカーは 1 本。2 件目は空きを待つ
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        # Act
+        crashed, waited = await asyncio.gather(ex.transcribe(_probe("die"), 30.0), ex.transcribe(_probe("ok"), 30.0), return_exceptions=True)
+        # Assert
+        assert isinstance(crashed, OOMError)
+        assert isinstance(waited, STTResult)
+        assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+async def test_request_stopped_by_release_is_not_reported_as_oom() -> None:
+    """release_models が止めたワーカーの要求は、メモリ不足とみなさない（モデルを落とさずに再試行する）。"""
+    # Arrange: 走っている推論。実プロセスでは、始まる前に止めると取り消しになるので、渡した時点で実行中にするプールを使う
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    running = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+    await asyncio.sleep(0)
+    # Act: 止められたプールは、走っていた推論を BrokenProcessPool で終わらせる
+    ex.release_models()
+    pool.futures[0].set_exception(BrokenProcessPool("stopped"))
+    (stopped,) = await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 5)
+    # Assert
+    assert isinstance(stopped, JobError) and not isinstance(stopped, OOMError)
+    assert (ex.recycle_count, pool.stopped) == (1, True)
+    ex.shutdown()
+
+
 async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -> None:
     """待機中に落ちたワーカー（OS のメモリ不足による kill など）は、次の要求のせいにしない。作り直して、その要求を走らせる。"""
     # Arrange
@@ -615,11 +649,13 @@ class _ManualPool:
 
     def __init__(self) -> None:
         self.futures: list[Future[STTResult]] = []
+        self.starts = True          # False なら、渡された推論を始めない（取り消せる）
         self.stopped = False
 
     def submit(self, _fn: object, _req: STTRequest) -> Future[STTResult]:
         future: Future[STTResult] = Future()
-        future.set_running_or_notify_cancel()
+        if self.starts:
+            future.set_running_or_notify_cancel()
         self.futures.append(future)
         return future
 
@@ -682,6 +718,26 @@ async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
         ex.shutdown()
 
 
+async def test_worker_that_died_after_its_request_was_cancelled_is_replaced() -> None:
+    """取り消された要求のワーカーが後から落ちたら、失敗を受け取る要求はもう無い。それでも作り直し、次の要求を走らせる（塞がったままにしない）。"""
+    # Arrange: 走っている推論の要求を取り消す
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    try:
+        cancelled = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        # Act
+        pool.futures[0].set_exception(BrokenProcessPool("killed"))
+        # Assert
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+        assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
 async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
     """ワーカーはジョブが終わってもモデルを抱えたまま。どのモデルを読んだかを答え、手放した後は空になり、次の STT はそのまま走る。"""
     ex = PoolExecutor(1, fn=probe_in_worker)
@@ -735,6 +791,36 @@ async def test_failed_request_does_not_confirm_that_the_previous_model_was_relea
         assert set(ex.resident_models()) == {"ok"}
     finally:
         ex.shutdown()
+
+
+@pytest.mark.parametrize("previous", [None, "large-v3"])
+async def test_request_cancelled_before_it_starts_leaves_the_worker_as_it_was(previous: str | None) -> None:
+    """ワーカーに届く前に取り消された要求のモデルは、読み込まれていない。抱えているとみなすと、載る要約を待たせ、次の要求を渡すワーカーの
+    順（reuse_rank）も誤って、別のワーカーに同じモデルをもう 1 つ読ませる。"""
+    # Arrange: previous を抱えたワーカー（None は、まだ何も読んでいない）
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    worker = ex._workers[0]
+    worker.pool = pool  # type: ignore[assignment]
+    if previous is not None:
+        loading = asyncio.create_task(ex.transcribe(_probe(previous), 30.0))
+        await asyncio.sleep(0)
+        pool.futures[0].set_result(STTResult(segments=(), language="ja", model_name=previous))
+        await loading
+    # Act
+    pool.starts = False
+    cancelled = asyncio.create_task(ex.transcribe(_probe("tiny"), 30.0))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    async with asyncio.timeout(5):
+        while worker.busy:
+            await asyncio.sleep(0)
+    # Assert
+    assert pool.futures[-1].cancelled()
+    assert set(ex.resident_models()) == ({previous} if previous is not None else set())
+    assert worker.model == previous
+    ex.shutdown()
 
 
 async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
