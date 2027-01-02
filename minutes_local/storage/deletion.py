@@ -14,7 +14,9 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from collections.abc import Callable, Collection, Mapping
+from concurrent.futures import Future
 from pathlib import Path
 
 from ..db import repo
@@ -33,6 +35,11 @@ DELETED_DIR = ".deleted"
 _GENERATION = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{32}")
 _SNAPSHOT_READ_BYTES = 4 * 1024 * 1024      # 控えを読む上限。書くのは大きくても数百 KB。超えるものは途中で切れて JSON にならず、読めない控えになる
 _AUDIO = (".wav", ".flac", ".fake")         # 録音の拡張子（圧縮は Phase 3）。名前が連番のものだけを録音とみなす（書きかけの .part・.DS_Store などは違う）
+_SPARE = ".aside"                           # 合わせるときに、同じ名前の録音と内容が違った方に付ける拡張子（_move_back）。録音とはみなさない
+# 照合・比較で録音を読む上限（秒。1 件ごと。全体に付けると、録音の多い会議が終わらない）と枠。書き込みロックの中で読むので、止まった読み取り（取り外し中の
+# 記憶装置など）を待ち続けると、ほかの書き込みがすべて止まる。打ち切ったスレッドは止められないので、終わるまで枠を返さず、枠が無ければ読み始めない
+AUDIO_READ_TIMEOUT_S = 10.0
+_audio_read_slots = threading.BoundedSemaphore(2)
 
 # 会議の行に登録済みの録音：(source, 連番) → ファイルの sha256。連番は数で比べる（Phase 3 の rebuild は、mic/0.wav も連番 0 として登録する）
 RegisteredAudio = Mapping[tuple[str, int], Collection[str | None]]
@@ -84,11 +91,41 @@ def _listed(directory: Path) -> list[Path]:
         return []
 
 
+def _read_sha256(path: Path) -> str:
+    """録音 1 件の sha256。AUDIO_READ_TIMEOUT_S で打ち切り、TimeoutError（OSError の子。読めない録音と同じ扱いになる）を送出する。
+
+    デーモンのスレッドで読む（サーバーの終了が、止まった読み取りを待たない）。読むだけなので、打ち切った後に終わっても、結果を捨てるだけで済む
+    """
+    if not _audio_read_slots.acquire(blocking=False):
+        raise TimeoutError(f"recording read skipped: all read workers are busy ({path})")
+    digest: Future[str] = Future()
+
+    def read() -> None:
+        try:
+            try:
+                value = sha256_file(path)
+            finally:
+                _audio_read_slots.release()      # 結果より先に返す（次の 1 件が、終わった読み取りの枠を待たない）
+        except BaseException as e:
+            digest.set_exception(e)
+        else:
+            digest.set_result(value)
+    try:
+        threading.Thread(target=read, name="recording-check", daemon=True).start()
+    except BaseException:
+        _audio_read_slots.release()
+        raise
+    try:
+        return digest.result(timeout=AUDIO_READ_TIMEOUT_S)
+    except TimeoutError as e:
+        raise TimeoutError(f"recording read timed out: {path}") from e
+
+
 def _are_registered(directory: Path, registered: RegisteredAudio) -> list[bool]:
-    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。一覧・録音を読めなければ OSError を送出する。"""
+    """directory の録音の 1 つずつが、会議の行に登録済みの内容か。一覧・録音を読めなければ（打ち切りを含む）OSError を送出する。"""
     audio = [p for source in ("mic", "system") for p in _listed(directory / source)
              if p.suffix in _AUDIO and p.stem.isascii() and p.stem.isdigit()]
-    return [sha256_file(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
+    return [_read_sha256(p) in registered.get((p.parent.name, int(p.stem)), ()) for p in audio]
 
 
 def _belongs_to(directory: Path, generation: str, registered: RegisteredAudio, ours: list[bool] | None) -> bool:
@@ -158,7 +195,8 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str, registered
             # この会議の録音を残したまま、削除に成功したことにはしない。登録していない録音を巻き込んで消すこともしない
             raise OSError(f"recordings directory mixes registered and unknown recordings: {directory}")
     # 前の削除が退けたまま戻せなかった録音が残っていれば、先に合わせる（残したままだと、下の rename が中身のある場所に当たって必ず失敗する）
-    put_back(recordings_dir, directory, generation, registered, ours)
+    # 内容は比べない：書き込みロックの中・イベントループの上で録音を読むことになり、読めない録音のある会議も消せなくなる。重なった録音はどちらも一緒に退ける
+    put_back(recordings_dir, directory, generation, registered, ours, compare=False)
     target = recordings_dir / DELETED_DIR / generation
     target.parent.mkdir(exist_ok=True)
     directory.rename(target)
@@ -172,11 +210,11 @@ def set_aside(recordings_dir: Path, directory: Path, generation: str, registered
 
 
 def put_back(recordings_dir: Path, directory: Path, generation: str, registered: RegisteredAudio | None = None,
-             ours: list[bool] | None = None) -> None:
+             ours: list[bool] | None = None, compare: bool = True) -> None:
     """退けた録音を元へ戻す。戻せなければ、消さずに退けたまま残して記録する（次の起動でもう一度戻す）。
 
     directory が既にあれば、同じ世代の録音だと確かめられたときだけ合わせる（_belongs_to）。確かめられなければ、どちらも動かさない。
-    混ぜると、DB を元に戻しても分けられず、重なった番号の退けた録音は失われる
+    混ぜると、DB を元に戻しても分けられない。compare は、重なった録音の内容を読んで比べるか（_move_back）
     """
     try:
         entry = _entry(recordings_dir, generation)
@@ -187,16 +225,35 @@ def put_back(recordings_dir: Path, directory: Path, generation: str, registered:
             return
         # 親が無いことがある：Phase 3 への移行は録音の場所を利用者ごと（recordings/local/…）に変えるので、移行の前に落ちた削除を戻す時点では、まだ無い
         directory.parent.mkdir(parents=True, exist_ok=True)
-        _move_back(entry, directory, recordings_dir)
+        _move_back(entry, directory, recordings_dir, compare)
     except OSError:
         log.exception("could not put back the recordings of generation %r", generation)
 
 
-def _move_back(source: Path, target: Path, recordings_dir: Path) -> None:
-    """source を target へ移す。target が既にあれば、target に無いものだけを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
+def _same_content(a: Path, b: Path) -> bool:
+    """2 つの録音が同じ内容だと確かめられたか。読めなければ（打ち切りを含む）False（記録する）。"""
+    try:
+        return _read_sha256(a) == _read_sha256(b)
+    except OSError:
+        log.exception("could not compare %s with %s", a, b)
+        return False
+
+
+def _spare_path(path: Path) -> Path:
+    """path の隣の、録音とみなさない、まだ使っていない名前（rename は、あるファイルを黙って上書きする）。"""
+    n = 1
+    while os.path.lexists(spare := path.with_name(f"{path.name}.{n}{_SPARE}")):
+        n += 1
+    return spare
+
+
+def _move_back(source: Path, target: Path, recordings_dir: Path, compare: bool) -> None:
+    """source を target へ移す。target が既にあれば、target に無いものを移す。同じ世代の録音だと確かめてから呼ぶ（_belongs_to）。
 
     退けたまま戻せなかった間に、Chunk の再送（書き戻し）や会議の登録の再送・確定（meeting.json）が、同じ場所を作り直していることがある。
-    そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない
+    そのファイルは、受け取った内容を登録済みの sha256 と照合して書いたもの（meeting.json は今の行の内容）なので、退けた方で上書きしない。
+    ただし録音は、書いた後に壊れていると、退けた方が無事な唯一の写しになる。同じ内容だと確かめられたときだけ退けた方を消し、違う・読めない・
+    比べない（compare が False）ときは、録音とみなさない名前（_spare_path）で隣に残す。meeting.json などは比べずに退けた方を消す
     """
     if not target.is_dir():
         source.rename(target)
@@ -206,14 +263,23 @@ def _move_back(source: Path, target: Path, recordings_dir: Path) -> None:
         # 下で退けた方を消す前に、残す方を同期する。書き込みが rename の後の同期に失敗していると（write_atomic。PUT は 500）、見えていても電源断で
         # 失われうるので、先に消すと両方を失う。同期できなければ OSError で抜け、退けた方は残る（put_back）
         sync_directories(target, recordings_dir)
+    spared = False
     for child in children:
         kept = target / child.name
         if child.is_dir():
-            _move_back(child, kept, recordings_dir)
-        elif kept.exists():
+            _move_back(child, kept, recordings_dir, compare)
+        elif not kept.exists():
+            child.rename(kept)
+        elif child.suffix not in (*_AUDIO, _SPARE) or (compare and _same_content(child, kept)):
             child.unlink()
         else:
-            child.rename(kept)
+            spare = _spare_path(kept)
+            child.rename(spare)
+            spared = True
+            if compare:
+                log.warning("a set-aside recording is not known to be the same as %s; it is kept as %s", kept, spare)
+    if spared:
+        sync_directories(target, recordings_dir)
     source.rmdir()
 
 
