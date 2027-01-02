@@ -633,9 +633,48 @@ async def test_set_aside_copy_is_kept_until_the_rewritten_recording_is_on_disk(c
     # Act: 次の起動
     monkeypatch.setattr(deletion, "sync_directories", recorded)
     _settle(ctx)
-    # Assert: 退けた録音があるうちに、recordings/ まで同期している
-    assert synced == [(rec / "mic", recordings, True)]
+    # Assert: 退けた録音があるうちに、recordings/ まで同期している（後の 2 回は、移した後、退けた側のディレクトリを消す前の同期）
+    assert synced == [(rec / "mic", recordings, True), (rec / "mic", recordings, False), (rec, recordings, False)]
     assert _stored_audio(ctx) == ["000000.wav", "000001.wav"]
+    assert not deletion.is_set_aside(recordings, generation)
+
+
+@pytest.mark.parametrize("case", ["files", "directory", "retry"])
+async def test_set_aside_directory_is_removed_only_after_the_moved_recordings_are_on_disk(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                          monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """重なるファイルが無くても、退けた側のディレクトリを消すのは、移した先を同期した後。移しただけでは、電源断で移動が失われ、退けた側の削除だけが
+    残りうる（録音がどちらからも見えなくなる）。前の起動が移した後の同期に失敗していれば、もう移すものが無くても同期する。"""
+    # Arrange: 2 件とも退けたまま。作り直された場所には、退けた録音と重なるファイルが無い（directory では mic/ ごと無い）
+    generation = await _two_chunk_meeting(client)
+    rec, recordings = recording_dir(ctx, "m-1"), ctx.settings.recordings_dir
+    aside, real_sync = recordings / deletion.DELETED_DIR / generation, deletion.sync_directories
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    if case == "directory":
+        rec.mkdir()
+    else:
+        assert (await put_chunk(client, "m-1", 2, sine_pcm(1))).status_code == 201
+    source, target = (aside, rec) if case == "directory" else (aside / "mic", rec / "mic")
+    synced: list[tuple[Path, Path]] = []
+
+    def broken(*_args: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    def recorded(leaf: Path, top: Path) -> None:
+        if source.exists() and all((rec / f"mic/{seq:06d}.wav").is_file() for seq in range(2)):
+            synced.append((leaf, top))
+        real_sync(leaf, top)
+    if case == "retry":
+        with monkeypatch.context() as m:
+            m.setattr(deletion, "sync_directories", broken)
+            _settle(ctx)
+        assert source.is_dir()
+        assert list(source.iterdir()) == []
+    monkeypatch.setattr(deletion, "sync_directories", recorded)
+    # Act
+    _settle(ctx)
+    # Assert: 録音を移した後、退けた側のディレクトリがあるうちに、recordings/ まで同期している
+    assert (target, recordings) in synced
+    assert _stored_audio(ctx) == ["000000.wav", "000001.wav", *([] if case == "directory" else ["000002.wav"])]
     assert not deletion.is_set_aside(recordings, generation)
 
 
