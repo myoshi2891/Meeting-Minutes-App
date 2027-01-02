@@ -43,14 +43,22 @@ class _Worker:
     """ワーカープロセス 1 本（max_workers=1 のプール）と、その状態。作り直すときは丸ごと入れ替える。"""
 
     def __init__(self) -> None:
-        import multiprocessing as mp
-        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))   # プロセスは最初の submit で始まる
+        # 最初の submit で作る。ここで作ると、資源の不足（ファイル記述子など）で作れないときに、落ちた・固まったワーカーを入れ替えることもできない
+        self.pool: ProcessPoolExecutor | None = None
         self.model: str | None = None    # 最後に渡したモデル。ワーカーは 1 つだけを、ジョブが終わっても抱える（FasterWhisperProvider）
         # 抱えている可能性のあるモデル。前のモデルを手放すのは、渡した時点ではなく、ワーカーが次のモデルを読み始めるとき。いつ手放したかは
         # 外から見えないので、次のモデルでの推論が成功するまで（_release_when_done）、前のモデルも残っているとみなす
         self.held: set[str] = set()
         self.busy = False
         self.died = False                # 推論の途中で落ちた（_release_when_done）。release_models などが止めたものは False のまま
+
+    def submit(self, fn: Callable[[STTRequest], STTResult], req: STTRequest) -> Future[STTResult]:
+        """推論を始める。プールが無ければ作る。作れなければ例外を送出し、次の submit で作り直す。"""
+        import multiprocessing as mp
+        pool = self.pool or ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+        future = pool.submit(fn, req)
+        self.pool = pool                 # 渡せてから残す。プロセスを起動できなかったプールは、失敗で返した要求を列に抱えている
+        return future
 
     def reuse_rank(self, model: str) -> int:
         """model の推論をどのワーカーで始めるかの順（小さいほど先）。読み直しとメモリを増やさないよう、同じモデルを抱えたもの →
@@ -116,7 +124,7 @@ class PoolExecutor:
                 continue
             worker = min(idle, key=lambda w: w.reuse_rank(req.model_name))
             try:
-                future = worker.pool.submit(self._fn, req)
+                future = worker.submit(self._fn, req)
             except BrokenProcessPool:
                 self._recycle(worker)        # 待機中に落ちていた（OS のメモリ不足による kill など）。この要求のせいではないので、作り直して始める
                 continue
@@ -183,12 +191,14 @@ class PoolExecutor:
             _stop_pool(worker.pool)      # 推論の途中でもサーバーの終了を待たせない（未完了のジョブは次の起動で Sweeper が戻す）
 
 
-def _stop_pool(pool: ProcessPoolExecutor) -> None:
+def _stop_pool(pool: ProcessPoolExecutor | None) -> None:
     """ワーカープロセスを止めてからプールを閉じる。shutdown(cancel_futures=True) は実行中のタスクを止めない。
 
     Python 3.14 以降は公開 API の kill_workers()。それより前は公開 API がないので、非公開の `_processes`
     （pid → Process）を使う（§3。§23.8.2 のテストが実プロセスで確かめる）。
     """
+    if pool is None:
+        return                           # まだ作っていない
     kill_workers = getattr(pool, "kill_workers", None)
     if kill_workers is not None:
         try:
