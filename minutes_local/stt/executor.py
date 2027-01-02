@@ -53,11 +53,18 @@ class _Worker:
         self.died = False                # 推論の途中で落ちた（_release_when_done）。release_models などが止めたものは False のまま
 
     def submit(self, fn: Callable[[STTRequest], STTResult], req: STTRequest) -> Future[STTResult]:
-        """推論を始める。プールが無ければ作る。作れなければ例外を送出し、次の submit で作り直す。"""
+        """推論を始める。プールが無ければ作る。作れない・最初の要求を渡せないときは例外を送出し、次の submit で作り直す。"""
         import multiprocessing as mp
         pool = self.pool or ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-        future = pool.submit(fn, req)
-        self.pool = pool                 # 渡せてから残す。プロセスを起動できなかったプールは、失敗で返した要求を列に抱えている
+        try:
+            future = pool.submit(fn, req)
+        except BaseException:
+            # 作ったばかりのプールは残さない（失敗で返した要求を列に抱えている）。プロセスだけ起動できていることがあるので、捨てる前に止める。
+            # 前からあるプールは、呼び出し側が作り直す（_start）
+            if self.pool is None:
+                _stop_pool(pool)
+            raise
+        self.pool = pool
         return future
 
     def reuse_rank(self, model: str) -> int:
