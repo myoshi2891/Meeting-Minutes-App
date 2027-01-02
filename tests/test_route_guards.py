@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -638,6 +639,104 @@ async def test_set_aside_copy_is_kept_until_the_rewritten_recording_is_on_disk(c
     assert not deletion.is_set_aside(recordings, generation)
 
 
+async def _damaged_rewrite_beside_the_set_aside_copy(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> tuple[str, bytes]:
+    """録音は 2 件とも退けたまま。1 件目は再送で書き戻され、控えも今の世代で書かれた後に、書き戻した方のファイルだけが壊れた。
+    戻り値は会議の世代と、退けてある 1 件目の内容（無事な唯一の写し）。"""
+    generation = await _two_chunk_meeting(client)
+    rec = recording_dir(ctx, "m-1")
+    good = (rec / "mic/000000.wav").read_bytes()
+    await _delete_that_cannot_be_put_back(client, ctx, monkeypatch, generation)
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    await create_meeting(client)
+    assert deletion.generation_of(rec) == generation
+    (rec / "mic/000000.wav").write_bytes(b"damaged")
+    return generation, good
+
+
+async def test_set_aside_recording_that_differs_from_the_kept_one_is_not_removed(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """退けた録音を合わせるとき、同じ名前の録音が既にあっても、内容が違えば消さずに別の名前で残す。書き戻した方が後から壊れていると、退けた方が
+    無事な唯一の写しになる。前に残した写しも上書きしない。録音としては数えず、控え（meeting.json）は今の行の内容の方だけを残す。"""
+    # Arrange: 前の合わせで残した写しもある
+    generation, good = await _damaged_rewrite_beside_the_set_aside_copy(client, ctx, monkeypatch)
+    rec, aside = recording_dir(ctx, "m-1"), ctx.settings.recordings_dir / deletion.DELETED_DIR / generation
+    (rec / "mic/000000.wav.1.aside").write_bytes(b"kept earlier")
+    (aside / "mic/000000.wav.1.aside").write_bytes(b"kept even earlier")
+    (aside / "meeting.json").write_bytes(b"{}")
+    synced: list[tuple[Path, bool]] = []
+    real_sync = deletion.sync_directories
+
+    def recorded(leaf: Path, top: Path) -> None:
+        synced.append((leaf, any(p.read_bytes() == good for p in leaf.glob("*.aside"))))
+        real_sync(leaf, top)
+    monkeypatch.setattr(deletion, "sync_directories", recorded)
+    # Act
+    _settle(ctx)
+    # Assert: どの内容も失われず、移した後に同期している
+    mic = {p.name: p.read_bytes() for p in (rec / "mic").iterdir()}
+    assert sorted(mic.values()) == sorted([b"damaged", b"kept earlier", b"kept even earlier", good, good])
+    assert (mic["000000.wav"], mic["000000.wav.1.aside"], mic["000001.wav"]) == (b"damaged", b"kept earlier", good)
+    assert (rec / "mic", True) in synced
+    assert sorted(p.name for p in rec.iterdir()) == ["meeting.json", "mic"]
+    assert deletion.generation_of(rec) == generation
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+    # Act / Assert: 壊れた方は再送で直り、削除すれば残した写しも消える
+    assert (await put_chunk(client, "m-1", 0, sine_pcm(1))).status_code == 200
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+    assert _files(ctx) == {}
+
+
+async def test_set_aside_recording_is_kept_when_it_cannot_be_compared(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """重なった録音を読めず、同じ内容か確かめられなければ、どちらも残して、ほかの録音は戻す。"""
+    # Arrange
+    generation, good = await _damaged_rewrite_beside_the_set_aside_copy(client, ctx, monkeypatch)
+
+    def unreadable(path: Path) -> str:
+        raise OSError(5, "Input/output error", str(path))
+    monkeypatch.setattr(deletion, "sha256_file", unreadable)
+    # Act
+    _settle(ctx)
+    # Assert
+    mic = recording_dir(ctx, "m-1") / "mic"
+    assert sorted(p.read_bytes() for p in mic.iterdir()) == sorted([b"damaged", good, good])
+    assert (mic / "000001.wav").is_file()
+    assert not deletion.is_set_aside(ctx.settings.recordings_dir, generation)
+
+
+@pytest.mark.parametrize("commit", [True, False])
+async def test_delete_merges_set_aside_recordings_without_reading_them(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                       commit: bool) -> None:
+    """もう一度の削除は、残っている分を先に合わせるが、どうせ全部消すので内容を比べない（ここで読むと、書き込みロックを持ったままイベントループが
+    止まり、壊れて読めない録音のある会議を消せない）。比べていないので、コミットに失敗したときのために、重なった録音はどちらも残す。"""
+    # Arrange
+    generation, good = await _damaged_rewrite_beside_the_set_aside_copy(client, ctx, monkeypatch)
+    real_delete, read = repo.delete_meeting, []
+
+    def unreadable(path: Path) -> str:
+        read.append(path)
+        raise OSError(5, "Input/output error", str(path))
+
+    def delete_then_break_the_commit(conn: Any, meeting_id: str) -> None:
+        real_delete(conn, meeting_id)
+        conn.execute("PRAGMA defer_foreign_keys = ON")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('x','gone','merge_transcript','pending',1,1)")
+    # Act
+    with monkeypatch.context() as m:
+        m.setattr(deletion, "sha256_file", unreadable)
+        if not commit:
+            m.setattr(repo, "delete_meeting", delete_then_break_the_commit)
+        deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert read == []
+    if commit:
+        assert deleted.status_code == 204
+        assert _files(ctx) == {}
+        return
+    assert deleted.status_code == 500
+    mic = recording_dir(ctx, "m-1") / "mic"
+    assert sorted(p.read_bytes() for p in mic.iterdir()) == sorted([b"damaged", good, good])
+
+
 async def test_recordings_are_put_back_under_a_parent_that_does_not_exist_yet(client: httpx.AsyncClient, ctx: AppContext) -> None:
     """戻す先の親ディレクトリが無ければ作る。Phase 3 は録音を利用者ごとの場所（recordings/local/…）へ移すので、移行の前に落ちた削除を戻す時点では、まだ無い。"""
     # Arrange
@@ -847,6 +946,102 @@ async def test_ordinary_delete_does_not_read_recordings(client: httpx.AsyncClien
     # Assert
     assert deleted.status_code == 204
     assert _stored_audio(ctx) == []
+
+
+@pytest.mark.parametrize("place", ["another-generation", "recreated"])
+async def test_stalled_recording_fails_the_delete_and_releases_the_write_lock(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                              place: str) -> None:
+    """照合で読む録音が止まったら（取り外し中の記憶装置など）、1 件ごとの上限で打ち切り、書き込みロックを手放す。止まったままだと、PUT もジョブの記録も
+    lease の延長もすべて待つ。誰の録音か分からないので何も消さず、後から読み終わっても使わない。"""
+    # Arrange
+    generation = await _meeting_whose_delete_reads_recordings(client, ctx, monkeypatch, place)
+    before = _files(ctx)
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 0.05, raising=False)
+    with monkeypatch.context() as m:
+        reads = _StalledReads(m)
+        # Act
+        deleted = await asyncio.wait_for(client.delete("/v1/meetings/m-1", headers={"If-Match": generation}), 10)
+        locked, still_reading = ctx.db._lock.locked(), not reads.resume.is_set()
+        reads.resume.set()
+    # Assert
+    assert deleted.status_code == 500
+    assert deleted.json()["code"] == "INTERNAL"
+    assert (locked, still_reading) == (False, True)
+    await asyncio.sleep(0.05)
+    assert (await client.get("/v1/meetings/m-1")).json()["generation"] == generation
+    assert _files(ctx) == before
+    # Act / Assert: 読めるようになれば、やり直しで消える
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 10.0, raising=False)
+    assert (await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code == 204
+
+
+async def test_read_limit_applies_to_each_recording_not_to_the_whole_meeting(client: httpx.AsyncClient, ctx: AppContext,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """上限は録音 1 件ごと。全体に付けると、録音の多い長い会議が、どれも読めているのに、いつまでも消せない。"""
+    # Arrange: 3 件。1 件ずつは上限に収まり、合わせると超える
+    generation = await _meeting_whose_delete_reads_recordings(client, ctx, monkeypatch, "another-generation")
+    real = deletion.sha256_file
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 0.6, raising=False)
+
+    def slow(path: Path) -> str:
+        time.sleep(0.25)
+        return real(path)
+    monkeypatch.setattr(deletion, "sha256_file", slow)
+    # Act
+    deleted = await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})
+    # Assert
+    assert deleted.status_code == 204
+
+
+@pytest.mark.parametrize("operation", ["reregister", "finalize"])
+async def test_stalled_recording_does_not_hold_the_lock_while_writing_the_snapshot(client: httpx.AsyncClient, ctx: AppContext,
+                                                                                   monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    """控えを書く前の照合も、録音 1 件ごとの上限で打ち切る。誰の録音か確かめられないので控えは書かず、後から読み終わっても書かない。
+    登録と確定は成功のまま（失敗を返すと、残りの録音を保存できない）。"""
+    # Arrange: 控えが失われた会議
+    await _two_chunk_meeting(client)
+    snapshot = recording_dir(ctx, "m-1") / "meeting.json"
+    snapshot.unlink()
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 0.05, raising=False)
+    with monkeypatch.context() as m:
+        reads = _StalledReads(m)
+        # Act（create_meeting は成功の応答を確かめる）
+        if operation == "reregister":
+            await create_meeting(client)
+        else:
+            assert (await finalize(client, "m-1", mic=2)).status_code == 200
+        locked = ctx.db._lock.locked()
+        reads.resume.set()
+    await asyncio.sleep(0.05)
+    # Assert
+    assert not locked
+    assert not snapshot.exists()
+    # Act / Assert: 読めるようになれば、登録の再送が書く
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 10.0, raising=False)
+    await create_meeting(client)
+    assert snapshot.is_file()
+
+
+async def test_stalled_reads_do_not_pile_up(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """打ち切った読み取りのスレッドは止められない。止まっている間に何度やり直しても、同時に読むのは 2 件まで。"""
+    # Arrange
+    generation = await _meeting_whose_delete_reads_recordings(client, ctx, monkeypatch, "another-generation")
+    resume, started = threading.Event(), []
+    monkeypatch.setattr(deletion, "AUDIO_READ_TIMEOUT_S", 0.05, raising=False)
+
+    def stalled(path: Path) -> str:
+        started.append(path)
+        resume.wait(timeout=5)
+        return ""
+    monkeypatch.setattr(deletion, "sha256_file", stalled)
+    # Act
+    try:
+        statuses = [(await client.delete("/v1/meetings/m-1", headers={"If-Match": generation})).status_code for _ in range(4)]
+    finally:
+        resume.set()
+    # Assert
+    assert statuses == [500] * 4
+    assert len(started) == 2
 
 
 @pytest.mark.parametrize("leftover", [True, False])

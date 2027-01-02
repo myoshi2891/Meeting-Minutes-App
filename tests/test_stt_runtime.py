@@ -657,20 +657,27 @@ async def test_late_timeout_does_not_stop_the_worker_reused_by_another_request()
 
 async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
     """待つ側が取り消されても、推論のワーカーは止まらない。空いたとみなして次の要求を渡すと、終わるまで順番待ちになる。"""
-    # Arrange: 1 件目を取り消す。推論は走り続ける
-    ex = PoolExecutor(2, fn=probe_in_worker)
+    # Arrange: 1 件目の推論が走っている間に取り消す。busy は渡した時点で立ち、プールがまだ始めていない推論は取り消せてしまうので、
+    # 走り始めたことは、渡した時点で実行中にするプールで決める
+    ex, pool = PoolExecutor(2, fn=probe_in_worker), _ManualPool()
+    running = ex._workers[0]
+    running.pool = pool  # type: ignore[assignment]
     try:
-        cancelled = asyncio.create_task(ex.transcribe(_probe("hang"), 30.0))
-        async with asyncio.timeout(10):
-            while not any(w.busy for w in ex._workers):
-                await asyncio.sleep(0.01)
+        cancelled = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+        await asyncio.sleep(0)
+        assert [f.running() for f in pool.futures] == [True]
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
-        # Act / Assert: 空いている方のワーカーで走る（固まった方に渡すと、60 秒待つ）
+        # Act / Assert: 空いている方のワーカーで走る（走っている方に渡すと、終わらない）
         assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
-        assert ex.recycle_count == 0
-        assert [w.busy for w in ex._workers].count(True) == 1
+        assert len(pool.futures) == 1
+        assert (ex.recycle_count, pool.stopped, running.busy) == (0, False, True)
+        # Act / Assert: 推論が終われば空く
+        pool.futures[0].set_result(STTResult(segments=(), language="ja", model_name="first"))
+        async with asyncio.timeout(5):
+            while running.busy:
+                await asyncio.sleep(0)
     finally:
         ex.shutdown()
 
