@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import stat
@@ -40,6 +41,7 @@ from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest, LLMResponse
 from minutes_local.storage import models_dir
 from minutes_local.storage.model_lock import model_files_lock
+from minutes_local.stt import executor
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
@@ -734,6 +736,53 @@ async def test_worker_that_died_after_its_request_was_cancelled_is_replaced() ->
         # Assert
         assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
         assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["crash", "timeout"])
+async def test_worker_is_replaced_later_if_a_new_pool_cannot_be_created_now(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """ワーカーが落ちた・固まったときに、資源の不足（ファイル記述子など）で新しいプールを作れなくても、失敗の理由を変えず、待っている要求を
+    止めたままにしない。資源が戻れば、次の要求が作り直したワーカーで走る。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ。新しいプールは作れない
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+
+    def exhausted(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EMFILE, "Too many open files")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor, "ProcessPoolExecutor", exhausted)
+            first = asyncio.create_task(ex.transcribe(_probe("first"), 30.0 if failure == "crash" else 0.05))
+            waiting = asyncio.create_task(ex.transcribe(_probe("ok"), 30.0))
+            await asyncio.sleep(0)
+            # Act
+            if failure == "crash":
+                pool.futures[0].set_exception(BrokenProcessPool("killed"))
+            failed, waited = await asyncio.wait_for(asyncio.gather(first, waiting, return_exceptions=True), 5)
+        # Assert: 固まったワーカーは、代わりを作れなくても止める
+        assert isinstance(failed, OOMError if failure == "crash" else asyncio.TimeoutError)
+        assert isinstance(waited, OSError) and waited.errno == errno.EMFILE
+        assert pool.stopped
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_request_whose_process_could_not_start_is_not_run_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動できなかった要求は失敗で返る。プールの列に残すと、資源が戻った後、次の要求がその推論の終わりを待つ。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+
+    def exhausted(_pool: object) -> None:
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor.ProcessPoolExecutor, "_adjust_process_count", exhausted)
+            with pytest.raises(OSError):
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Act / Assert
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
     finally:
         ex.shutdown()
 
