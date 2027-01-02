@@ -4273,6 +4273,8 @@ def probe_in_worker(req: STTRequest) -> STTResult:
 | 待機中のワーカーの異常終了 | 次のジョブが始めるときに気づき、作り直してから走らせる（そのジョブの失敗にしない） | そのまま走り続ける |
 | 待つ側の取り消し | ワーカーは推論が実際に終わるまで空きにしない（次のジョブを、走っている推論の後ろに並べない） | そのまま走り続ける |
 
+作り直しは、空の `_Worker` に入れ替えるだけで、新しいプールは次の要求を渡すときに作る（`_Worker.submit`）。入れ替えるときに作ると、資源の不足（ファイル記述子など）で作れないとき、落ちた・固まったワーカーが塞がったままになり、待っているジョブも止まる。作れなければ、そのプールが要るジョブだけが失敗し（再試行する）、資源が戻れば次のジョブが作る。
+
 `resident_models` は、要約と重ねてよいかの判定（§13）に、ワーカーが抱えている可能性のあるモデルを答える。ワーカーが前のモデルを手放すのは、別のモデルの要求を渡した時点ではなく、次のモデルを読み始めるとき（`FasterWhisperProvider._load`）で、いつ手放したかは外から見えない。そこで、次のモデルでの推論が成功するまで、前のモデルも数える（`_Worker.held`）。渡した時点で前のモデルを忘れると、大きいモデルから小さいモデルに替える間、小さい方だけを見て、大きい方が残るメモリに LLM を重ねる。失敗した要求からは、読み始める前に失敗したのかが分からないので減らさない。残した分は、次の成功か、ワーカーの作り直し（`release_models` を含む）で消える。ワーカーに届く前に取り消された要求のモデルは、読み込まれていないので、渡す前の状態に戻す。引き換えに、モデルを替えた直後の 1 件の間は、実際には載る要約も待たせることがある。
 
 ```python
@@ -4321,14 +4323,22 @@ class _Worker:
     """ワーカープロセス 1 本（max_workers=1 のプール）と、その状態。作り直すときは丸ごと入れ替える。"""
 
     def __init__(self) -> None:
-        import multiprocessing as mp
-        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))   # プロセスは最初の submit で始まる
+        # 最初の submit で作る。ここで作ると、資源の不足（ファイル記述子など）で作れないときに、落ちた・固まったワーカーを入れ替えることもできない
+        self.pool: ProcessPoolExecutor | None = None
         self.model: str | None = None    # 最後に渡したモデル。ワーカーは 1 つだけを、ジョブが終わっても抱える（FasterWhisperProvider）
         # 抱えている可能性のあるモデル。前のモデルを手放すのは、渡した時点ではなく、ワーカーが次のモデルを読み始めるとき。いつ手放したかは
         # 外から見えないので、次のモデルでの推論が成功するまで（_release_when_done）、前のモデルも残っているとみなす
         self.held: set[str] = set()
         self.busy = False
         self.died = False                # 推論の途中で落ちた（_release_when_done）。release_models などが止めたものは False のまま
+
+    def submit(self, fn: Callable[[STTRequest], STTResult], req: STTRequest) -> Future[STTResult]:
+        """推論を始める。プールが無ければ作る。作れなければ例外を送出し、次の submit で作り直す。"""
+        import multiprocessing as mp
+        pool = self.pool or ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+        future = pool.submit(fn, req)
+        self.pool = pool                 # 渡せてから残す。プロセスを起動できなかったプールは、失敗で返した要求を列に抱えている
+        return future
 
     def reuse_rank(self, model: str) -> int:
         """model の推論をどのワーカーで始めるかの順（小さいほど先）。読み直しとメモリを増やさないよう、同じモデルを抱えたもの →
@@ -4394,7 +4404,7 @@ class PoolExecutor:
                 continue
             worker = min(idle, key=lambda w: w.reuse_rank(req.model_name))
             try:
-                future = worker.pool.submit(self._fn, req)
+                future = worker.submit(self._fn, req)
             except BrokenProcessPool:
                 self._recycle(worker)        # 待機中に落ちていた（OS のメモリ不足による kill など）。この要求のせいではないので、作り直して始める
                 continue
@@ -4461,12 +4471,14 @@ class PoolExecutor:
             _stop_pool(worker.pool)      # 推論の途中でもサーバーの終了を待たせない（未完了のジョブは次の起動で Sweeper が戻す）
 
 
-def _stop_pool(pool: ProcessPoolExecutor) -> None:
+def _stop_pool(pool: ProcessPoolExecutor | None) -> None:
     """ワーカープロセスを止めてからプールを閉じる。shutdown(cancel_futures=True) は実行中のタスクを止めない。
 
     Python 3.14 以降は公開 API の kill_workers()。それより前は公開 API がないので、非公開の `_processes`
     （pid → Process）を使う（§3。§23.8.2 のテストが実プロセスで確かめる）。
     """
+    if pool is None:
+        return                           # まだ作っていない
     kill_workers = getattr(pool, "kill_workers", None)
     if kill_workers is not None:
         try:
@@ -16464,6 +16476,7 @@ Fake Provider のテストは、実行デバイスの選定、faster-whisper の
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import stat
@@ -16501,6 +16514,7 @@ from minutes_local.llm.ollama_provider import OllamaProvider
 from minutes_local.llm.provider import LLMRequest, LLMResponse
 from minutes_local.storage import models_dir
 from minutes_local.storage.model_lock import model_files_lock
+from minutes_local.stt import executor
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
@@ -17195,6 +17209,53 @@ async def test_worker_that_died_after_its_request_was_cancelled_is_replaced() ->
         # Assert
         assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
         assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["crash", "timeout"])
+async def test_worker_is_replaced_later_if_a_new_pool_cannot_be_created_now(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """ワーカーが落ちた・固まったときに、資源の不足（ファイル記述子など）で新しいプールを作れなくても、失敗の理由を変えず、待っている要求を
+    止めたままにしない。資源が戻れば、次の要求が作り直したワーカーで走る。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ。新しいプールは作れない
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+
+    def exhausted(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EMFILE, "Too many open files")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor, "ProcessPoolExecutor", exhausted)
+            first = asyncio.create_task(ex.transcribe(_probe("first"), 30.0 if failure == "crash" else 0.05))
+            waiting = asyncio.create_task(ex.transcribe(_probe("ok"), 30.0))
+            await asyncio.sleep(0)
+            # Act
+            if failure == "crash":
+                pool.futures[0].set_exception(BrokenProcessPool("killed"))
+            failed, waited = await asyncio.wait_for(asyncio.gather(first, waiting, return_exceptions=True), 5)
+        # Assert: 固まったワーカーは、代わりを作れなくても止める
+        assert isinstance(failed, OOMError if failure == "crash" else asyncio.TimeoutError)
+        assert isinstance(waited, OSError) and waited.errno == errno.EMFILE
+        assert pool.stopped
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_request_whose_process_could_not_start_is_not_run_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動できなかった要求は失敗で返る。プールの列に残すと、資源が戻った後、次の要求がその推論の終わりを待つ。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+
+    def exhausted(_pool: object) -> None:
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor.ProcessPoolExecutor, "_adjust_process_count", exhausted)
+            with pytest.raises(OSError):
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Act / Assert
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
     finally:
         ex.shutdown()
 
