@@ -4273,7 +4273,7 @@ def probe_in_worker(req: STTRequest) -> STTResult:
 | 待機中のワーカーの異常終了 | 次のジョブが始めるときに気づき、作り直してから走らせる（そのジョブの失敗にしない） | そのまま走り続ける |
 | 待つ側の取り消し | ワーカーは推論が実際に終わるまで空きにしない（次のジョブを、走っている推論の後ろに並べない） | そのまま走り続ける |
 
-作り直しは、空の `_Worker` に入れ替えるだけで、新しいプールは次の要求を渡すときに作る（`_Worker.submit`）。入れ替えるときに作ると、資源の不足（ファイル記述子など）で作れないとき、落ちた・固まったワーカーが塞がったままになり、待っているジョブも止まる。作れなければ、そのプールが要るジョブだけが失敗し（再試行する）、資源が戻れば次のジョブが作る。
+作り直しは、空の `_Worker` に入れ替えるだけで、新しいプールは次の要求を渡すときに作る（`_Worker.submit`）。入れ替えるときに作ると、資源の不足（ファイル記述子など）で作れないとき、落ちた・固まったワーカーが塞がったままになり、待っているジョブも止まる。作れなければ、そのプールが要るジョブだけが失敗し（再試行する）、資源が戻れば次のジョブが作る。最初の要求を渡せなかったプールも残さず、止めてから捨てる。プロセスを起動した後に、プールの管理スレッドを起動できないことがあり（スレッド数の上限など）、捨てるだけでは、誰も使わないプロセスがサーバーの終了まで残る。
 
 `resident_models` は、要約と重ねてよいかの判定（§13）に、ワーカーが抱えている可能性のあるモデルを答える。ワーカーが前のモデルを手放すのは、別のモデルの要求を渡した時点ではなく、次のモデルを読み始めるとき（`FasterWhisperProvider._load`）で、いつ手放したかは外から見えない。そこで、次のモデルでの推論が成功するまで、前のモデルも数える（`_Worker.held`）。渡した時点で前のモデルを忘れると、大きいモデルから小さいモデルに替える間、小さい方だけを見て、大きい方が残るメモリに LLM を重ねる。失敗した要求からは、読み始める前に失敗したのかが分からないので減らさない。残した分は、次の成功か、ワーカーの作り直し（`release_models` を含む）で消える。ワーカーに届く前に取り消された要求のモデルは、読み込まれていないので、渡す前の状態に戻す。引き換えに、モデルを替えた直後の 1 件の間は、実際には載る要約も待たせることがある。
 
@@ -4333,11 +4333,18 @@ class _Worker:
         self.died = False                # 推論の途中で落ちた（_release_when_done）。release_models などが止めたものは False のまま
 
     def submit(self, fn: Callable[[STTRequest], STTResult], req: STTRequest) -> Future[STTResult]:
-        """推論を始める。プールが無ければ作る。作れなければ例外を送出し、次の submit で作り直す。"""
+        """推論を始める。プールが無ければ作る。作れない・最初の要求を渡せないときは例外を送出し、次の submit で作り直す。"""
         import multiprocessing as mp
         pool = self.pool or ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-        future = pool.submit(fn, req)
-        self.pool = pool                 # 渡せてから残す。プロセスを起動できなかったプールは、失敗で返した要求を列に抱えている
+        try:
+            future = pool.submit(fn, req)
+        except BaseException:
+            # 作ったばかりのプールは残さない（失敗で返した要求を列に抱えている）。プロセスだけ起動できていることがあるので、捨てる前に止める。
+            # 前からあるプールは、呼び出し側が作り直す（_start）
+            if self.pool is None:
+                _stop_pool(pool)
+            raise
+        self.pool = pool
         return future
 
     def reuse_rank(self, model: str) -> int:
@@ -16486,8 +16493,9 @@ import time
 import types
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures.process import BrokenProcessPool, _ExecutorManagerThread
 from contextlib import AbstractContextManager, asynccontextmanager
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import httpx
@@ -17257,6 +17265,34 @@ async def test_request_whose_process_could_not_start_is_not_run_later(monkeypatc
         # Act / Assert
         assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
     finally:
+        ex.shutdown()
+
+
+async def test_process_of_a_pool_that_could_not_take_its_first_request_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動した後に、プールの管理スレッドを起動できないことがある（スレッド数の上限など）。プールを捨てるだけでは、誰も使わない
+    プロセスがサーバーの終了まで残る。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    spawned: list[BaseProcess] = []
+
+    def exhausted(thread: _ExecutorManagerThread) -> None:
+        spawned.extend(thread.processes.values())
+        raise RuntimeError("can't start new thread")
+    try:
+        # Act: 例外（failure）は最後まで持っておく。手放すとプールのセマフォも消え、起動中のプロセスが止めなくても落ちて、確かめにならない
+        with monkeypatch.context() as m:
+            m.setattr(_ExecutorManagerThread, "start", exhausted)
+            with pytest.raises(RuntimeError) as failure:
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Assert
+        assert "can't start new thread" in str(failure.value)
+        assert len(spawned) == 1
+        await asyncio.to_thread(spawned[0].join, 5)
+        assert not spawned[0].is_alive()
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        for process in spawned:
+            process.kill()
         ex.shutdown()
 
 
