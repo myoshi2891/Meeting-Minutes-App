@@ -50,6 +50,7 @@ class _Worker:
         # 外から見えないので、次のモデルでの推論が成功するまで（_release_when_done）、前のモデルも残っているとみなす
         self.held: set[str] = set()
         self.busy = False
+        self.died = False                # 推論の途中で落ちた（_release_when_done）。release_models などが止めたものは False のまま
 
     def reuse_rank(self, model: str) -> int:
         """model の推論をどのワーカーで始めるかの順（小さいほど先）。読み直しとメモリを増やさないよう、同じモデルを抱えたもの →
@@ -98,7 +99,8 @@ class PoolExecutor:
                 self._recycle(worker)
             raise                        # 呼び出し側（handle_transcribe）が JobTimeoutError にする
         except BrokenProcessPool as e:
-            if worker is None or not self._recycle(worker):
+            # 作り直しは _release_when_done が済ませている（ここより先に走る）
+            if worker is None or not worker.died:
                 # release_models・shutdown が止めた。このジョブは原因ではない
                 raise JobError("stt worker was stopped while this job was running") from e
             # ワーカーの突然死の大半はメモリ不足なので、1 段落として再試行する
@@ -118,21 +120,32 @@ class PoolExecutor:
             except BrokenProcessPool:
                 self._recycle(worker)        # 待機中に落ちていた（OS のメモリ不足による kill など）。この要求のせいではないので、作り直して始める
                 continue
+            previous = (worker.model, frozenset(worker.held))
             worker.busy = True
             worker.model = req.model_name    # 結果を待たずに記録する。推論が失敗しても、読み込んだモデルはワーカーに残る
             worker.held.add(req.model_name)
-            future.add_done_callback(partial(self._release_when_done, asyncio.get_running_loop(), worker))
+            future.add_done_callback(partial(self._release_when_done, asyncio.get_running_loop(), worker, previous))
             return worker, future
 
-    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, future: Future[STTResult]) -> None:
+    def _release_when_done(self, loop: asyncio.AbstractEventLoop, worker: _Worker, previous: tuple[str | None, frozenset[str]],
+                           future: Future[STTResult]) -> None:
         """推論が実際に終わったときに、worker を空きにする。待つ側が取り消されても、ワーカーは走り続けるので空きにしない。プールの管理スレッドが呼ぶ。
 
-        成功していれば、ワーカーが抱えるのは今のモデルだけになった。失敗からは分からない（読み始める前に失敗したのかもしれない）ので、減らさない
+        成功していれば、ワーカーが抱えるのは今のモデルだけになった。失敗からは分からない（読み始める前に失敗したのかもしれない）ので、減らさない。
+        取り消せたのは、ワーカーに届く前だけ（Future.cancel）なので、抱えるモデルを渡す前（previous）に戻す。
+        ワーカーが落ちていれば、空きにせずここで作り直す。空きにすると、待っていた要求が先に作り直し、落ちた要求からは release_models などが
+        止めたのと区別できない。落ちた要求に任せると、取り消されていたときに誰も作り直さない
         """
-        succeeded = not future.cancelled() and future.exception() is None
+        cancelled = future.cancelled()
+        error = None if cancelled else future.exception()
 
         def free() -> None:
-            if succeeded and worker.model is not None:
+            if isinstance(error, BrokenProcessPool):
+                worker.died = self._recycle(worker)
+                return
+            if cancelled:
+                worker.model, worker.held = previous[0], set(previous[1])
+            elif error is None and worker.model is not None:
                 worker.held = {worker.model}
             worker.busy = False
             self._freed.set()
