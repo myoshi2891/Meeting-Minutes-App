@@ -43,3 +43,6 @@ class AppContext:
     # 推論は止まらないので、行が無くても抜けるまで、もう片方を lease しない（JobRunner.allowed_types）
     stt_in_flight: int = 0
     summary_in_flight: int = 0
+    # 実行中の要約が使っている LLM（handle_summary が出し入れする）。推論中に設定・モデルの画面で選定（models.llm）が変わっても、走っているのは前の LLM なので、
+    # STT と重ねてよいかはこれも数えて決める（selection.may_overlap）
+    llm_in_flight: list[str] = field(default_factory=list)

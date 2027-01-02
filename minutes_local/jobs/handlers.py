@@ -8,7 +8,10 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from typing import TypeVar
+
+import anyio
 
 from ..db import repo
 from ..db.connection import now_ms
@@ -26,9 +29,10 @@ from ..stt.provider import STTRequest
 from ..storage.files import InvalidWavError, read_pcm, sha256_hex
 from . import pipeline
 from .context import AppContext
+from .events import jobs_event
 from .retry import InvalidAudioError, JobTimeoutError, ModelMissingError, ProviderUnreachableError, ReadSlotBusyError, normalize_exception
 from .runner import JobEvent, JobRunner
-from .selection import refresh_llm, refresh_stt
+from .selection import may_overlap, refresh_llm, refresh_stt
 
 log = logging.getLogger(__name__)
 
@@ -152,7 +156,7 @@ def _read_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
 
 
 def _start_daemon_read(fn: Callable[[], _T], name: str) -> Future[_T]:
-    """fn（音声の読み取り）をデーモンのスレッドで始め、その結果を Future で返す。
+    """fn（音声の読み取り。_write_off_loop は書き込み）をデーモンのスレッドで始め、その結果を Future で返す。
 
     asyncio.wait_for の打ち切りで Future が取り消されたら（まだ始まっていなければ）読まずに終わる。
     fn の例外は Future に入れ、呼び出し側の await で投げ直す（握りつぶさない）。
@@ -214,6 +218,29 @@ async def _read_off_loop(fn: Callable[[], _T], what: str, slots: threading.Bound
     return read.result()
 
 
+async def _write_off_loop(fn: Callable[[], _T]) -> _T:
+    """録音・控えの書き込みを、イベントループの外のデーモンのスレッドで行い、終わるまで待つ。書き込みロックの中で呼ぶ。
+
+    ループで書くと、止まった記憶装置（取り外し中など）が、読み取りの API・SSE まで止める。読み取り（_read_off_loop）と違って上限を付けず、
+    呼び出し側が取り消されても、終わるまで抜けない。書き込みのスレッドは止められないので、先に抜けてロックを手放すと、その間に削除・作り直しされた
+    会議の場所へ、後からの rename が前の録音を置く。取り消しは、終わった後に伝える
+    """
+    work = asyncio.wrap_future(_start_daemon_read(fn, "storage-write"))
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        # 取り消しは、この要求が終わるまで何度でも届く。最初の 1 つを下で伝えるので、残りは捨てて待ち直す。anyio はイベントループの 1 周ごとに
+        # 送り直すので、シールドで止める（止めないと、書き込みが終わるまでループが空回りする）。シールドは Task.cancel() を止めないので、待ち直しも要る
+        with anyio.CancelScope(shield=True):
+            while not work.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({work})
+        if work.exception() is not None:      # 取り出さない例外の警告を出さず、記録に残す
+            log.error("a write failed after its request was cancelled: %s", work.exception())
+        raise
+    return work.result()
+
+
 async def _recheck_stored_pcm(ctx: AppContext, chunk: AudioChunk) -> bytes | None:
     """_read_stored_pcm を専用のスレッドで行い、VAD_RECHECK_TIMEOUT_S で打ち切る（TimeoutError）。
 
@@ -273,9 +300,15 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
     model_name = job.model_name or meeting.stt_model_used or (ctx.models.stt.name if ctx.models.stt else None)
     if model_name is None:
         raise ModelMissingError("no STT model available")
-    if job.model_name is None:
-        # この後ワーカーごと落ちると失敗は報告されず、使ったモデルは行からも読めない。Sweeper が回数切れのときに見る（§14 _fail_exhausted）
-        async with ctx.db.write() as conn:
+    async with ctx.db.write() as conn:
+        # lease の判定（Runner.allowed_types）の後に、使うモデル（上の refresh_stt）や LLM の選定が変わっていれば、実行中の要約と一緒に載るとは限らない。
+        # 載らなければ始めずに待機へ戻す（試行回数も戻す）。要約が終わるまで lease されないので、取り直しは繰り返さない
+        summary_running = repo.count_jobs(conn, None, "synthesize_minutes", ["leased", "processing"]) + ctx.summary_in_flight
+        if summary_running > 0 and not may_overlap(ctx, [model_name]):
+            repo.requeue_job(conn, job.id, job.lease_owner or "", job.attempts)
+            return None
+        if job.model_name is None:
+            # この後ワーカーごと落ちると失敗は報告されず、使ったモデルは行からも読めない。Sweeper が回数切れのときに見る（§14 _fail_exhausted）
             repo.record_attempt_stt_model(conn, job.id, job.lease_owner or "", job.attempts, model_name)
     compute = ctx.models.stt.compute_type if ctx.models.stt else "int8"
     device = ctx.models.stt.device if ctx.models.stt else "cpu"
@@ -358,7 +391,7 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 下の on_transcribe_completed → ensure_merge_job で作り直して版を上げる（手動 STT と同じ。要約は自動では作り直さない）。
         # 初めての完了でも消す：手動 STT を受け付けた時点で実行中だった merge（transcribe_silent_chunk は消せない）が先に終わっていると、
         # 残した完了済みの行が一意制約で作り直しを止め、この Chunk は transcript に入らない
-        repo.delete_finished_job(conn, chunk.meeting_id, "merge_transcript")
+        merge_removed = repo.delete_finished_job(conn, chunk.meeting_id, "merge_transcript")
         # 会議のモデルが未記録のときだけ記録する。STT の前に読んだ meeting では決めない（その間に別のジョブの OOM で落としたモデルを
         # 元に戻し、残りの Chunk がまた OOM になる。Runner の _downgrade_stt）
         latest = repo.get_meeting(conn, chunk.meeting_id)
@@ -375,6 +408,9 @@ async def handle_transcribe(ctx: AppContext, job: Job) -> str | None:
         # 最後の試行の lease が切れると、Sweeper がコミット済みのジョブを failed にし、利用者が再試行か除外をするまで merge が作られない
         repo.mark_job_committed(conn, job.id, job.lease_owner or "", job.attempts)
         events = _created_job_events(conn, created)
+        if merge_removed and created is None:
+            # ほかの Chunk を待つので merge を作り直していない。今の全件を流し、消した merge を画面からも消す
+            events.append((chunk.meeting_id, jobs_event(conn, chunk.meeting_id)))
     # 作った merge はコミットの後に流す。Runner の完了処理の ensure_merge_job は既存（一意制約）で None を返すので、
     # ここで流さないと lease されるまで pending の行がイベントに出ない
     _publish_committed(ctx, events)
@@ -386,6 +422,10 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
         # lease が失効していれば transcript も会議の状態も書かず、要約ジョブも作らない（基本設計 §9.3）。
         # 書くと failed の merge ジョブを残したまま transcript の版が進み、要約まで走る
         if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
+            return None
+        if repo.merge_is_blocked(conn, job.id):
+            # lease の後に手動 STT を受け付けた。その Chunk を欠いた版を書かず、待機へ戻す（試行回数も戻す）。Chunk が終わるまで lease されない（repo.lease_job）
+            repo.requeue_job(conn, job.id, job.lease_owner or "", job.attempts)
             return None
         report = run_merge(conn, job.meeting_id, ctx.settings.thresholds)
         created = pipeline.on_merge_completed(conn, job.meeting_id)
@@ -404,6 +444,20 @@ async def handle_merge(ctx: AppContext, job: Job) -> str | None:
     return None
 
 
+def _make_room_for_summary(ctx: AppContext, conn: sqlite3.Connection) -> bool:
+    """選び直した LLM（ctx.llm_in_flight）で要約を始めてよいか。実行中の STT と一緒に載らなければ False。書き込みロックの中で呼ぶ。
+
+    lease の判定（Runner.allowed_types）は選び直す前の LLM で行っている。載らず、STT も走っていなければ、待機中のワーカーが抱えるモデルを手放す
+    （Runner._release_idle_stt_models と同じ。選び直す前の LLM なら重ねられたときは、まだ手放していない）
+    """
+    if may_overlap(ctx, repo.active_stt_models(conn, now_ms())):
+        return True
+    if repo.count_jobs(conn, None, "transcribe_chunk", ["leased", "processing"]) + ctx.stt_in_flight > 0:
+        return False
+    ctx.stt.release_models()
+    return True
+
+
 async def handle_summary(ctx: AppContext, job: Job) -> str | None:
     await refresh_llm(ctx)   # サーバーより後に起動した Ollama・後から pull したモデルを拾う（/api/tags を 1 回、期限 2 秒）
     llm_model = ctx.models.llm
@@ -414,16 +468,32 @@ async def handle_summary(ctx: AppContext, job: Job) -> str | None:
             # モデルはあるが、どれも目安が予算を超えるので自動では選ばない（§9 select_llm）。利用者が設定で指定すれば使う
             raise ModelMissingError("no installed LLM model fits the memory budget; select one in settings to use it anyway")
         raise ModelMissingError("no LLM model available")
-    with ctx.db.read() as conn:
+    ctx.llm_in_flight.append(llm_model)      # 推論の間に選定が変わっても、STT と重ねてよいかをこの LLM でも決める（may_overlap）
+    try:
+        return await _summarize(ctx, job, llm_model)
+    finally:
+        ctx.llm_in_flight.remove(llm_model)
+
+
+async def _summarize(ctx: AppContext, job: Job, llm_model: str) -> str | None:
+    async with ctx.db.write() as conn:
+        # LLM の選び直しを待つ間に lease を失っていれば、LLM を呼ばない。会議 ID だけで読むと、会議が削除されて同じ ID で作り直されたとき、
+        # 前のジョブが別の録音の transcript を送る。検査・読み取り・版の控えは同じトランザクションで行う
+        if not repo.lease_is_current(conn, job.id, job.lease_owner or "", job.attempts):
+            return None
+        if not _make_room_for_summary(ctx, conn):
+            # 実行中の STT が終わるまで待機に戻す（試行回数も戻す）。STT が走っている間は lease されないので、取り直しは繰り返さない
+            repo.requeue_job(conn, job.id, job.lease_owner or "", job.attempts)
+            pipeline.on_summary_deferred(conn, job.meeting_id)
+            return None
         meeting = repo.get_meeting(conn, job.meeting_id)
         if meeting is None:
             raise InvalidAudioError("meeting missing")
         lines, gaps = render_lines(conn, job.meeting_id, meeting.transcript_version)
         seg_texts = {ln.segment_id: ln.text for ln in lines}
-    # 合成に使う版をジョブの行へ控える（lease の現行の所有者だけ）。合成の途中でワーカーが落ちて lease が切れたとき、Sweeper が
-    # この版と今の版を比べ、進んでいれば古い版に対する試行として回数に数えずに同じ行を戻す（§14 sweeper.sweep_once。§12.7）。
-    # ハンドラの失敗は JobError.input_transcript_version で同じ比較をする（Runner._on_failure）
-    async with ctx.db.write() as conn:
+        # 合成に使う版をジョブの行へ控える。合成の途中でワーカーが落ちて lease が切れたとき、Sweeper が
+        # この版と今の版を比べ、進んでいれば古い版に対する試行として回数に数えずに同じ行を戻す（§14 sweeper.sweep_once。§12.7）。
+        # ハンドラの失敗は JobError.input_transcript_version で同じ比較をする（Runner._on_failure）
         repo.record_input_transcript_version(conn, job.id, job.lease_owner or "", job.attempts, meeting.transcript_version)
     text = format_for_llm(lines, gaps)
     th = ctx.settings.thresholds

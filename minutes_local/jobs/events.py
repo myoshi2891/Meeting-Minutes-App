@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ..db import repo
 
 EventQueue = asyncio.Queue[dict[str, Any] | None]
 """購読のキュー。None は購読の終わり（あふれたので外した）の印で、以後は何も届かない。受け取ったら読むのをやめる。"""
+
+
+def jobs_event(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
+    """会議の今のジョブの全件。受け取った画面は、手元のジョブをこの一覧で置き換える（一覧に無い id は消えた）。
+
+    ジョブの行を消し、同じ種別の行を作り直さなかったときに流す。1 件ずつの job では消えた id を伝えられない。
+    1 つのイベントにまとめる。「消した」と 1 件ずつの job に分けると、長い会議では件数が購読のキューの上限（EventBroker）を超え、
+    接続を閉じてつなぎ直すことになる
+    """
+    return {"type": "jobs", "jobs": [j.model_dump() for j in repo.list_jobs(conn, meeting_id)]}
 
 
 class EventBroker:

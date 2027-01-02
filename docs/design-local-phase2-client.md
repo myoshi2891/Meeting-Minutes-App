@@ -5,7 +5,7 @@
 **対となる文書:** Phase 2 詳細設計書 ── サーバー側（`docs/design-local-phase2-server.md`）。API 契約はそちらの §21 と 1 対 1。
 **配置:** `docs/design-local-phase2-client.md`（2026-11-12 にリポジトリ直下から `docs/` 配下へ移行）。
 **制約:** ブラウザ標準 API（`MediaStream` / `AudioContext` / `AudioWorklet` / `IndexedDB` / `fetch` / `EventSource`）と TypeScript のみ。UI フレームワークは本書で選定せず、状態モデル（§11）をフレームワーク非依存の reducer として定義する。
-**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 715 件が全件通過することを確認している（2026-12-26）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
+**検証状態:** 本書の全 `typescript` コードブロック（20 ファイル）を Phase 1 の現行ソースへ上書き・追加した状態で、`tsc --noEmit`（strict）と Vitest 32 ファイル 722 件が全件通過することを確認している（2026-12-28）。詳細と再現手順は §1.2。**アプリへの組み込み（`app.ts`・`main.ts`）のコードは本書に含まない**（§15）。
 
 ---
 
@@ -42,7 +42,7 @@ Phase 2 のブラウザ側の責務は次の 3 つである。
 
 ## 1.2 検証状態
 
-本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-26 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 715 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
+本書の `// src/...` と `// test/...` のコードブロックを Phase 1 の現行ソース（2026-12-28 時点）へ上書き・追加した状態で、`npm run typecheck` が通り、Vitest 32 ファイル 722 件が全件通過することを確認している（Phase 1 の 24 ファイルを含む。Phase 1 側の変更は §7 に記した `test/app.test.ts` の 1 か所）。確認の手順は `scripts/verify-design-docs.sh`。実ブラウザ（`getDisplayMedia`・SSE の実接続）では実行していない。
 
 Phase 1 のファイルを全文で載せているブロック（`recording-controller.ts`・`finalizer.ts`・`types/recording.ts`）は、**Phase 1 の現行ソースに Phase 2 の差分を当てたもの**である。Phase 1 側を直したら、同じ修正を本書のブロックにも当てて上の検証をやり直す（CLAUDE.md ルール 3）。
 
@@ -445,7 +445,8 @@ export interface JobSummary {
   readonly jobId: string;
   /** ジョブを作った順の番号。作り直したジョブ（別の jobId）の番号は、消えた前のジョブより必ず大きい（時刻と違い、時計が戻っても逆転しない） */
   readonly creationSeq: number;
-  readonly jobType: JobType;
+  /** 知らない種別もある（Phase 3 のサーバーはジョブ種別を増やす）。種別ごとに分けるときは isJobType で確かめる */
+  readonly jobType: string;
   readonly status: JobStatus;
   readonly chunkId: string | null;
   readonly attempts: number;
@@ -540,6 +541,12 @@ export type MeetingEvent =
   | { readonly type: "progress"; readonly jobType: JobType; readonly done: number; readonly total: number };
 
 const JOB_TYPES: ReadonlyArray<string> = ["vad_chunk", "transcribe_chunk", "merge_transcript", "synthesize_minutes"];
+
+/** この画面が件数を分けて出す種別か。 */
+export function isJobType(value: string): value is JobType {
+  return JOB_TYPES.includes(value);
+}
+
 const MEETING_STATUSES: ReadonlyArray<string> = [
   "created", "recording", "finalizing", "finalized",
   "transcribing", "transcribed", "summarizing", "completed", "failed",
@@ -1831,7 +1838,24 @@ function errorMessage(error: unknown): string {
 
 # 8. SSE クライアント `src/api/events.ts`
 
-SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンが IndexedDB にある本設計（Phase 1 §4.3）では認証できないためである。自動再接続は失われるので指数バックオフで自前に持ち、接続（応答ヘッダ）の期限と無通信の監視（サーバーの keep-alive 15 秒の 3 回分）を持ち、止まった接続は中断して再接続する。購読前と切断中に取りこぼしたイベントは、初回接続と再接続の `open` のたびに `GET /meetings/{id}` と `GET /jobs` で補完する（基本設計 §14）。補完中に届いた live イベントは保留し、補完の後に届いた順で流す（接続時点の補完の値が、新しい live の値を上書きしないため）。補完が終わらないうちに再接続したら、前の接続の保留は新しい補完を始める前に流す（捨てると補完に含まれない `progress` や、新しい補完も失敗したときの status を失う）。バックオフは応答ヘッダ（200）だけでは初期値へ戻さず、`SSE_STABLE_MS`（30 秒）切れずに続き、その間にデータ（keep-alive を含む）を 1 回以上受け取った接続の後で戻す（200 を返してすぐ切れるサーバーに 1 秒間隔で再接続し続けない）。
+SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンが IndexedDB にある本設計（Phase 1 §4.3）では認証できないためである。自動再接続は失われるので指数バックオフで自前に持ち、接続（応答ヘッダ）の期限と無通信の監視（サーバーの keep-alive 15 秒の 3 回分）を持ち、止まった接続は中断して再接続する。購読前と切断中に取りこぼしたイベントは、初回接続と再接続の `open` のたびに `GET /meetings/{id}` と `GET /jobs` で補完する（基本設計 §14）。補完中に届いた live イベントは保留し、補完の後に届いた順で流す（接続時点の補完の値が、新しい live の値を上書きしないため）。ただし、ジョブの一覧を要求するより前に保留した `job`・`jobs` は、読んだ一覧より古いので流さずに捨てる（流すと、古い全件が、その後に作られたジョブを画面から消す）。捨てるのは一覧を `onEvent` に渡し終えた後で、`onEvent` が投げたら捨てずに流し、補完を取り直す（先に捨てると、一覧も保留した分も画面に届かない）。一覧を要求した後・応答の前に届いた分は、下の規則で並べる。補完が終わらないうちに再接続したら、前の接続の保留は新しい補完を始める前に流す（捨てると補完に含まれない `progress` や、新しい補完も失敗したときの status を失う）。バックオフは応答ヘッダ（200）だけでは初期値へ戻さず、`SSE_STABLE_MS`（30 秒）切れずに続き、その間にデータ（keep-alive を含む）を 1 回以上受け取った接続の後で戻す（200 を返してすぐ切れるサーバーに 1 秒間隔で再接続し続けない）。
+
+**一覧の要求と重なったジョブのイベント（規則。実装の方法は決めていない）**
+
+ジョブの一覧を要求した後・応答の前に届いた全件（`jobs`）は、サーバーが一覧を読む前のものか後のものか、届いた順からは分からない。一覧の後にそのまま流すと、一覧より古い全件が、一覧にある作り直した merge を画面から消す。まとめて捨てると、一覧より新しい全件が伝える merge の削除が画面に反映されない。次の 3 つを満たすこと。
+
+1. 一覧より古い全件は、一覧にあるジョブを消さない。
+2. 一覧より新しい全件は、一覧の後に消えたジョブを消す。
+3. 同じ間に届いた `job` も、一覧との前後に従う。一覧より前に消えたジョブを戻さない（全件だけを捨てて `job` を流すと、消えた merge が戻る）。
+
+前後は、行の `creationSeq` だけでは決まらない。一覧にある merge が全件に無く、その番号が全件のどの行よりも大きいとき、「全件の後に作られた」のか「一番新しかった merge が消えた」のかが、同じ形になる。
+
+実装の候補：
+
+- (a) 要求の間に `job` か `jobs` を受けたら、その一覧も、保留した `job`・`jobs` も流さず、一覧を取り直す。保留した分は取り直しの要求より前に届いているので、取り直した一覧より古い。`job` だけのときも取り直す：`job` が伝えたジョブがその後に消え、一覧はそれを反映しているのに、消えたことを伝える全件が一覧の応答より後に届く・届かないことがある。一覧の後に `job` を流すと、消えたジョブが戻る（規則 3）。ブラウザだけで済む。処理中は `job` が続けて届くので、取り直しの上限と、超えたときの扱いを決める。
+- (b) サーバーが、発番済みの最大の `creation_seq`（残っている行の最大ではない）を、行と同じトランザクションで読み、全件と一覧の両方に付ける。番号は使い回さないので、片方に載っていない行は、その番号が片方の値以下なら消えた、超えていれば後から作られた、と行ごとに決まる。イベントと `GET /jobs` の形が変わる。
+
+下のコード（`backfill`）は、まだこの規則を満たさない：要求の後に届いた分を、前後を見ずに一覧の後に流す。作り直した merge の `job` が後から届けば画面に戻るが、その配信が失敗していると、次の更新かつなぎ直しまで出ない。実装するときは、上の 1〜3 をそれぞれテストで確かめる。
 
 ```typescript
 // src/api/events.ts
@@ -1862,6 +1886,16 @@ export interface EventsClientDeps {
 }
 
 const EVENT_TYPES = ["job", "jobs", "meeting_status", "transcript_version", "summary_version", "progress"] as const;
+
+/** ジョブのイベント（job・jobs）か。壊れた JSON は false（保留に残り、handle() が onError に渡す） */
+function isJobPayload(data: string): boolean {
+  try {
+    const value: unknown = JSON.parse(data);
+    return typeof value === "object" && value !== null && "type" in value && (value.type === "job" || value.type === "jobs");
+  } catch {
+    return false;
+  }
+}
 
 export class MeetingEventsClient {
   private source: EventSourceLike | null = null;
@@ -1949,10 +1983,14 @@ export class MeetingEventsClient {
       if (meeting.latestSummaryVersion !== null) {
         this.deps.onEvent({ type: "summary_version", version: meeting.latestSummaryVersion });
       }
+      // ここまでに保留した job・jobs は、これから要求する一覧より古い（サーバーはコミットの後に流し、一覧は要求の後に読む）。一覧の後に流すと、
+      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を渡し終えたら捨てる（読めない・渡した先が投げたときは残し、従来どおり流す）
+      const older = this.held?.length ?? 0;
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
       // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
       this.deps.onEvent({ type: "jobs", jobs: list.jobs });
+      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
@@ -3914,6 +3952,7 @@ import type { LocalBackendHealth } from "../types/recording";
 import type {
   JobSummary, JobType, MeetingDetailResponse, MeetingEvent, MeetingStatusV2, SummaryResponse, TranscriptResponse,
 } from "../api/contracts-phase2";
+import { isJobType } from "../api/contracts-phase2";
 import type { RejectedItem } from "../api/contracts-summary";
 
 export interface UiState {
@@ -4085,6 +4124,7 @@ function applyEvent(state: UiState, event: MeetingEvent): UiState {
 
 // ---- セレクタ ----
 
+/** Phase 2 の種別ごとの件数。知らない種別のジョブは数えない（失敗は failedJobs に出る）。 */
 export function jobCounts(state: UiState): Record<JobType, Record<"done" | "failed" | "active" | "total", number>> {
   const out: Record<JobType, Record<"done" | "failed" | "active" | "total", number>> = {
     vad_chunk: { done: 0, failed: 0, active: 0, total: 0 },
@@ -4093,6 +4133,7 @@ export function jobCounts(state: UiState): Record<JobType, Record<"done" | "fail
     synthesize_minutes: { done: 0, failed: 0, active: 0, total: 0 },
   };
   for (const j of state.jobs.values()) {
+    if (!isJobType(j.jobType)) continue;      // Phase 3 の種別（diarize_meeting など）。応答の検査は通すので、ここで除く（数えようとすると画面が落ちる）
     const c = out[j.jobType];
     c.total++;
     if (j.status === "completed") c.done++;
@@ -4761,6 +4802,88 @@ describe("MeetingEventsClient", () => {
       { type: "transcript_version", transcriptVersion: 3 },
       { type: "jobs", jobs: [] },
     ]);
+  });
+
+  it("一覧の要求より前に保留した job・jobs は、読んだ一覧で置き換えて流さない", async () => {
+    // Arrange: 会議の補完を待つ間に、全件（jobs）と、その後に消えるジョブの行（job）が届く。一覧を読むまでに j2 が作られ、その配信は失敗している
+    let es: FakeEventSource | null = null;
+    const received: MeetingEvent[] = [];
+    let resolveMeeting: (m: MeetingDetailResponse) => void = () => undefined;
+    const row = (id: string): Record<string, unknown> => ({ ...serverJobRow, id });
+    const listed = ["j1", "j2"].map((id) => normalizeEvent({ type: "job", job: row(id) })).flatMap((e) => (e?.type === "job" ? [e.job] : []));
+    const client = new MeetingEventsClient({
+      baseUrl: "http://127.0.0.1:43117",
+      token: "tok",
+      createEventSource: () => (es = new FakeEventSource()),
+      fetchMeeting: () => new Promise((resolve) => { resolveMeeting = resolve; }),
+      fetchJobs: async () => {
+        // 一覧を要求した後に届いた行は、一覧より新しいことがあるので残す
+        es?.emit("job", JSON.stringify({ type: "job", job: row("j3") }));
+        return { ...emptyJobs, jobs: listed };
+      },
+      onEvent: (e) => received.push(e),
+      onError: (e) => {
+        throw e;
+      },
+    }, "m");
+    client.connect();
+    const source = es as FakeEventSource | null;
+    if (source === null) throw new Error("no es");
+    source.emit("open");
+    source.emit("jobs", JSON.stringify({ type: "jobs", jobs: [row("j1")] }));
+    source.emit("job", JSON.stringify({ type: "job", job: row("j0") }));
+    source.emit("progress", JSON.stringify({ type: "progress", jobType: "vad_chunk", done: 1, total: 2 }));
+    // Act
+    resolveMeeting(meetingDetail);
+    await new Promise((r) => setTimeout(r, 0));
+    // Assert: 古い全件が j2 を消さず、古い行が j0 を戻さない。ジョブ以外の保留は従来どおり流す
+    const ids = received.flatMap((e): Array<string | string[]> => (e.type === "jobs" ? [e.jobs.map((j) => j.jobId)] : e.type === "job" ? [e.job.jobId] : e.type === "progress" ? ["progress"] : []));
+    expect(ids).toEqual([["j1", "j2"], "progress", "j3"]);
+    client.close();
+  });
+
+  it("一覧を渡した onEvent が投げたら、その前に保留した job・jobs を捨てずに流し、補完を取り直す", async () => {
+    vi.useFakeTimers();
+    try {
+      // Arrange: 会議の補完を待つ間に job と jobs が届く。読んだ一覧は、最初の 1 回だけ画面に反映できない
+      let es: FakeEventSource | null = null;
+      let calls = 0;
+      let resolveFirst: (m: MeetingDetailResponse) => void = () => undefined;
+      const received: string[][] = [];
+      const errors: Error[] = [];
+      const row = (id: string): Record<string, unknown> => ({ ...serverJobRow, id });
+      const client = new MeetingEventsClient({
+        baseUrl: "http://127.0.0.1:43117",
+        token: "tok",
+        createEventSource: () => (es = new FakeEventSource()),
+        fetchJobs: async () => emptyJobs,
+        fetchMeeting: () => (++calls === 1 ? new Promise((resolve) => { resolveFirst = resolve; }) : Promise.resolve(meetingDetail)),
+        onEvent: (e) => {
+          if (e.type === "jobs" && e.jobs.length === 0 && calls === 1) throw new Error("callback bug");
+          if (e.type === "jobs") received.push(e.jobs.map((j) => j.jobId));
+          if (e.type === "job") received.push([e.job.jobId]);
+        },
+        onError: (e) => errors.push(e),
+      }, "m");
+      client.connect();
+      const source = es as unknown as FakeEventSource;
+      source.emit("open");
+      source.emit("jobs", JSON.stringify({ type: "jobs", jobs: [row("j1"), row("j2")] }));
+      source.emit("job", JSON.stringify({ type: "job", job: row("j3") }));
+      // Act
+      resolveFirst(meetingDetail);
+      await vi.advanceTimersByTimeAsync(0);
+      // Assert: 一覧は反映されていないので、保留した分が手元にある最新
+      expect(errors.map((e) => e.message)).toEqual(["callback bug"]);
+      expect(received).toEqual([["j1", "j2"], ["j3"]]);
+      // Act / Assert: 取り直した一覧で置き換わる
+      await vi.advanceTimersByTimeAsync(BACKFILL_RETRY_DELAYS_MS[0]);
+      expect(calls).toBe(2);
+      expect(received.at(-1)).toEqual([]);
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("前の接続の補完中に保留した live イベントは、再接続後の補完の前に流し、後には流さない", async () => {
@@ -9359,6 +9482,17 @@ describe("UI reducer", () => {
     expect(jobCounts(s).transcribe_chunk).toEqual({ done: 1, failed: 0, active: 0, total: 1 });
   });
 
+  it.each(["diarize_meeting", "live_transcribe_chunk", "compress_chunk", "constructor"])("知らない種別のジョブ（%s）があっても、件数を数えられる", (jobType) => {
+    // Phase 3 のサーバーはジョブの種別を増やす。応答の検査（isJobSummary）は通すので、数える側で落ちると画面全体が描けない
+    const s = reduce(INITIAL_UI_STATE, { type: "jobs_loaded", meetingId: "m", jobs: [job("j1", "completed"), { ...job("j2", "failed"), jobType, chunkId: null }] });
+    expect(jobCounts(s)).toEqual({
+      vad_chunk: { done: 0, failed: 0, active: 0, total: 0 }, transcribe_chunk: { done: 1, failed: 0, active: 0, total: 1 },
+      merge_transcript: { done: 0, failed: 0, active: 0, total: 0 }, synthesize_minutes: { done: 0, failed: 0, active: 0, total: 0 },
+    });
+    // 失敗の一覧には出す（再試行できる）
+    expect(failedJobs(s).map((j) => j.jobId)).toEqual(["j2"]);
+  });
+
   it("jobs_loaded も updatedAt が古い行では上書きしない", () => {
     // SSE の completed が先に届き、遅れて解決した一覧取得が古い processing を運んでくる状況
     let s = reduce(INITIAL_UI_STATE, { type: "event", event: { type: "job", job: job("j1", "completed", 9) } });
@@ -9655,7 +9789,7 @@ describe("UI reducer", () => {
 | System Audio 取得不可でも録音継続 | `system-audio.test.ts`、`multi-source.test.ts`（Mic-only） |
 | Mic/System 同期誤差 P95/P99 | `multi-source.test.ts`（集計ロジック。実測は実機） |
 | finalize の 2 source | `finalizer-two-sources.test.ts` |
-| SSE 購読前・切断中の取りこぼし補完、補完中の live の保留、止まった接続の再接続 | `events.test.ts` |
+| SSE 購読前・切断中の取りこぼし補完、補完中の live の保留（一覧より古いジョブのイベントは捨てる）、止まった接続の再接続 | `events.test.ts` |
 | Manual Notes 保護・楽観ロック・オフライン下書き | `notes-store.test.ts` |
 | Hallucination 除外項目の表示 | `ui-state.test.ts` |
 | サーバー応答の検証（形の違う応答・別の会議の応答を値として返さない） | `phase2-client.test.ts` |

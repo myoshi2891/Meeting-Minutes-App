@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from .files import sync_directories
+from .files import sync_directories, sync_fd
 from .model_lock import model_files_lock
 
 log = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ def download_file(url: str, dest: Path, *, client: httpx.Client | None = None,
                         if progress is not None:
                             progress(done, total)
                     f.flush()
-                    os.fsync(f.fileno())
+                    sync_fd(f.fileno())
             existed = dest.exists()
             part.replace(dest)
             try:

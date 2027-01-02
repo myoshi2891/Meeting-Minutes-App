@@ -97,10 +97,12 @@ def is_oom_message(message: str) -> bool:
 
 
 def normalize_exception(exc: BaseException) -> JobError:
-    """任意の例外を JobError に正規化する。CUDA OOM はメッセージで判定（§3）。"""
+    """任意の例外を JobError に正規化する。CUDA OOM はメッセージで判定（§3）。Python の MemoryError は文言が空のことが多いので型で判定する。"""
     if isinstance(exc, JobError):
         return exc
     msg = str(exc)
+    if isinstance(exc, MemoryError):
+        return OOMError(msg or "MemoryError")
     if is_oom_message(msg):
         return OOMError(msg)
     if isinstance(exc, TimeoutError):

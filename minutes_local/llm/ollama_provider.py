@@ -2,6 +2,7 @@
 """Ollama /api/chat。httpx を使う 2 モジュールのうちの 1 つ。接続先は allowlist で 127.0.0.1 に限定。基本設計 §12.2。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from urllib.parse import urlparse
@@ -12,6 +13,8 @@ from ..jobs.retry import JobTimeoutError, ModelMissingError, OOMError, ProviderU
 from .provider import LLMRequest, LLMResponse, SummaryProvider
 
 ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# モデルの一覧（/api/tags）の期限。接続から応答の全体まで（要約の開始と設定画面が待つ）
+INVENTORY_TIMEOUT_S = 2.0
 
 
 def assert_local(url: str) -> None:
@@ -33,16 +36,17 @@ class OllamaProvider(SummaryProvider):
         self._timeout = httpx.Timeout(connect=connect_timeout_s, read=read_timeout_s, write=30.0, pool=10.0)
 
     async def list_models(self) -> list[str] | None:
-        """/api/tags のモデル名。届かない・応答が壊れていれば None（[] は「届くがモデルがない」）。"""
+        """/api/tags のモデル名。届かない・期限内に終わらない・応答が壊れていれば None（[] は「届くがモデルがない」）。"""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0), trust_env=False) as c:
+            # httpx の期限は 1 回の読み取りごとなので、少しずつ届く応答は切れない。全体は asyncio.timeout で切る
+            async with asyncio.timeout(INVENTORY_TIMEOUT_S), httpx.AsyncClient(timeout=httpx.Timeout(INVENTORY_TIMEOUT_S), trust_env=False) as c:
                 r = await c.get(f"{self.base_url}/api/tags")
                 r.raise_for_status()
                 models = r.json().get("models")
                 if not isinstance(models, list):
                     return None     # 一覧の形でない。空の一覧にすると「届くがモデルがない」になり、待たずに MODEL_MISSING と案内する
                 return [m["name"] for m in models if isinstance(m, dict) and isinstance(m.get("name"), str)]
-        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        except (httpx.HTTPError, TimeoutError, ValueError, AttributeError, TypeError, RecursionError):   # RecursionError は深すぎる入れ子の JSON
             return None
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
@@ -74,7 +78,7 @@ class OllamaProvider(SummaryProvider):
             raise ProviderUnreachableError(f"ollama {r.status_code}: {r.text[:200]}")
         try:
             content = r.json()["message"]["content"]
-        except (ValueError, KeyError, TypeError) as e:      # TypeError は形の違う JSON（"message" が null・本文が配列など）
+        except (ValueError, KeyError, TypeError, RecursionError) as e:      # TypeError は形の違う JSON（"message" が null・本文が配列など）、RecursionError は深すぎる入れ子
             raise ProviderUnreachableError(f"ollama malformed response: {e}") from e
         return LLMResponse(content=content if isinstance(content, str) else json.dumps(content),
                            model=req.model, duration_ms=int((time.monotonic() - started) * 1000))

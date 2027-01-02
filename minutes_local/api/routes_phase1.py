@@ -24,7 +24,8 @@ from ..db.connection import now_ms
 from ..db.models import AudioChunk, Meeting
 from ..jobs import pipeline
 from ..jobs.context import AppContext
-from ..jobs.handlers import _read_off_loop
+from ..jobs.handlers import _read_off_loop, _write_off_loop
+from ..storage import deletion
 from ..storage.files import InvalidWavError, chunk_relative_path, parse_wav_header, sha256_hex, sync_directories, write_atomic
 from .common import error_body, get_ctx, same_directory
 from .routes_jobs import job_events
@@ -108,9 +109,10 @@ def _meeting_json(m: Meeting) -> bytes:
     """meeting.json（録音メタデータの控え、Phase 1 §13）。作成・再送・確定のどこで書いても同じ形にする。
 
     作成時の要求（req）から書くと、確定後に控えが失われて再送されたとき確定値のない控えに戻る。DB の会議行を正とする。
+    世代（generation）は、DB を古いバックアップに戻した後に、録音が行と同じ世代のものかを確かめるのに使う（storage/deletion.py generation_of）。
     """
     return json.dumps({
-        "meetingId": m.id, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
+        "meetingId": m.id, "generation": m.generation, "title": m.title, "sessionStartEpochMs": m.session_start_epoch_ms,
         "nativeSampleRate": m.native_sample_rate, "consentConfirmedAt": m.consent_confirmed_at,
         "endedAtEpochMs": m.ended_at, "totalAudioFrames": m.total_audio_frames,
         "stopReason": m.stop_reason, "stopDetectedAtEpochMs": m.stop_detected_at,
@@ -150,21 +152,51 @@ async def create_meeting(req: CreateMeetingRequest, request: Request) -> JSONRes
     # （finalize 後の再送で、確定値を持つ meeting.json を作成時の内容へ戻さない）
     rel = f"recordings/{current.id}/meeting.json"
     if created or not (ctx.settings.data_dir / rel).is_file():
-        try:
-            write_atomic(ctx.settings.data_dir, rel, _meeting_json(current))
-        except OSError as e:
-            if e.errno == errno.ENOSPC:
-                return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-            raise
+        failed = await _write_meeting_json(ctx, current)
     else:
         failed = await _sync_stored(ctx, [rel], _reregister_sync_slots)
-        if failed is not None:
-            return failed
+    if failed is not None:
+        return failed
     # status は Phase 1 の契約の値（finalized まで）で返す。確定の応答を受け取れなかったブラウザは、登録からやり直して確定を再送する。処理の状態
     # （transcribing など）をそのまま返すと、壊れた応答として扱われて確定の再送に届かず、「確定待ち」のまま止まる。今の状態は GET /meetings/{id} が返す
     status = current.status if current.status in OPEN_STATUSES else "finalized"
     body = {"meetingId": current.id, "status": status, "dataPath": f"recordings/{current.id}"}
     return JSONResponse(body, status_code=201 if created else 200)
+
+
+async def _store(write: Callable[[], object]) -> JSONResponse | None:
+    """write（write_atomic など）をイベントループの外で行い、終わるまで待つ（_write_off_loop）。書き込みロックの中で呼ぶ。
+
+    戻り値は返すべき失敗の応答（ディスク満杯）。書けたら None
+    """
+    try:
+        await _write_off_loop(write)
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
+        raise
+    return None
+
+
+async def _write_meeting_json(ctx: AppContext, meeting: Meeting) -> JSONResponse | None:
+    """meeting の控え（meeting.json）を、今の行の内容で書く。会議の行をコミットした後に呼ぶ。戻り値は _store と同じ。
+
+    コミットの後・書く前に、会議が削除・作り直しされうるので、書き込みロックを取り直して世代を確かめる。もう無ければ書かない（書くと、消した録音の
+    ディレクトリを作り直すか、作り直した会議の控えを前の会議のものにする）。呼び出し側の操作はコミット済みなので、失敗にはしない。
+    別の世代の録音がある場所にも書かない（deletion.may_write_snapshot。DB を古いバックアップに戻した後など）。これも失敗にしない：ブラウザは Chunk を
+    送る前に必ず登録するので、登録を失敗にすると、残りの録音を保存できず、壊れた録音も書き戻せない。確定を失敗にすると、何度やり直しても終わらない
+    """
+    async with ctx.db.write() as conn:
+        current = repo.get_meeting(conn, meeting.id)
+        if current is None or current.generation != meeting.generation:
+            return None
+        rel, content = f"recordings/{current.id}/meeting.json", _meeting_json(current)
+        directory, generation, registered = (ctx.settings.data_dir / rel).parent, current.generation, deletion.registered_audio(conn, current.id)
+
+        def write() -> None:
+            if deletion.may_write_snapshot(directory, generation, registered):
+                write_atomic(ctx.settings.data_dir, rel, content)
+        return await _store(write)
 
 
 async def _sync_stored(ctx: AppContext, relative_paths: list[str], slots: threading.BoundedSemaphore | None = None) -> JSONResponse | None:
@@ -300,7 +332,7 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             # 修復：登録済みだがファイルが失われた・壊れた。確定後の会議でも受け付ける（finalize の 409 CONFLICT_CHUNKS_MISSING から
             # ブラウザが再送して回復する経路）。照合の後に録音だけが失われる（手で消した・記憶装置の故障など）こともあるので、有無はロックの中で見直す
             if not intact or await _recheck_under_lock(partial(pipeline.missing_chunk_files, ctx.settings.data_dir, [current]), current.id):
-                failed = _restore_chunk_file(ctx, conn, current, data)
+                failed = await _restore_chunk_file(ctx, conn, current, data)
                 if failed is not None:
                     return failed
             else:
@@ -340,15 +372,12 @@ async def put_chunk(meeting_id: str, source: str, sequence_no: int, request: Req
             if latest.status not in OPEN_STATUSES:
                 return JSONResponse(error_body("CONFLICT_MEETING_FINALIZED", "meeting is already finalized"), status_code=409)
             # ファイルも同じロックの中で書く。外で書くと、内容の違う PUT が重なったとき、先に登録した行のファイルを後の PUT が上書きする
-            try:
-                write_atomic(ctx.settings.data_dir, rel, data)
-            except OSError as e:
-                if e.errno == errno.ENOSPC:
-                    return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-                raise
+            failed = await _store(partial(write_atomic, ctx.settings.data_dir, rel, data))
+            if failed is not None:
+                return failed
         elif not await _recheck_under_lock(partial(pipeline.chunk_file_intact, ctx.settings.data_dir, registered), registered.id):
             # 待つ間に同じ内容が登録された。200 を返すのは録音があるときだけなので、無い・壊れていれば書き戻す（上の再送と同じ）
-            failed = _restore_chunk_file(ctx, conn, registered, data)
+            failed = await _restore_chunk_file(ctx, conn, registered, data)
             if failed is not None:
                 return failed
         else:
@@ -382,24 +411,20 @@ async def _recheck_under_lock(check: Callable[[], _T], what: str) -> _T:
     打ち切り・枠が無いときは JobTimeoutError のまま上げる：書き込みロックを手放して 500 になり、ブラウザが再送する。無事か分からないので、
     成功も返さず、壊れているとみなして書き戻しもしない（同じ記憶装置への書き込みも止まりうる）。
     打ち切ってもスレッドは止まらず、ロックを手放した後も続く。渡してよいのは読むだけの処理（と _sync_stored の同期）で、書き込み（write_atomic）は
-    渡さない：後から rename が起きると、削除された会議の録音を作り直し、後の修復を上書きする
+    渡さない：後から rename が起きると、削除された会議の録音を作り直し、後の修復を上書きする（書き込みは、終わるまで待つ _store で行う）
     """
     return await _read_off_loop(check, what, _put_recheck_slots, PUT_RECHECK_TIMEOUT_S)
 
 
-def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:
+async def _restore_chunk_file(ctx: AppContext, conn: sqlite3.Connection, chunk: AudioChunk, data: bytes) -> JSONResponse | None:
     """登録済みの Chunk のファイルを、受け取った同じ内容（呼び出し側が sha256 の一致を確かめた）で書き戻す。書き込みロックの中で呼ぶ。
 
     戻り値は返すべき失敗の応答（ディスク満杯）。書き戻せたら None
     """
-    try:
-        write_atomic(ctx.settings.data_dir, chunk.local_path, data)
-    except OSError as e:
-        if e.errno == errno.ENOSPC:
-            return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-        raise
-    repo.update_chunk(conn, chunk.id, save_status="registered")
-    return None
+    failed = await _store(partial(write_atomic, ctx.settings.data_dir, chunk.local_path, data))
+    if failed is None:
+        repo.update_chunk(conn, chunk.id, save_status="registered")
+    return failed
 
 
 def _chunk_response(c: AudioChunk) -> dict[str, Any]:
@@ -492,12 +517,9 @@ async def finalize(meeting_id: str, req: FinalizeRequest, request: Request) -> A
     # 毎回 transcribing を流すと、completed の会議の画面が再送のたびに処理中へ戻る
     if transitioned and snapshot is not None:
         ctx.events.publish(meeting_id, {"type": "meeting_status", "status": snapshot.status})
-    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12）
+    # コミット後に確定値から書き、meeting.json が DB より先行しないようにする。再送でも毎回書き直す（Phase 1 §12。別の世代の録音があれば書かない）
     if snapshot is not None:
-        try:
-            write_atomic(ctx.settings.data_dir, f"recordings/{meeting_id}/meeting.json", _meeting_json(snapshot))
-        except OSError as e:
-            if e.errno == errno.ENOSPC:
-                return JSONResponse(error_body("INSUFFICIENT_STORAGE", "disk full"), status_code=507)
-            raise
+        failed = await _write_meeting_json(ctx, snapshot)
+        if failed is not None:
+            return failed
     return {"meetingId": meeting_id, "status": "finalized", "registeredChunkCounts": counts}

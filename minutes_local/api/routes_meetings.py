@@ -4,24 +4,29 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..db import repo
 from ..jobs import pipeline
+from ..jobs.events import jobs_event
+from ..jobs.handlers import _write_off_loop
 from ..jobs.selection import refresh_llm, refresh_stt
 from ..storage import deletion
 from .common import MERGED_STATUSES, POST_FINALIZE_STATUSES, clean_settings, error_body, get_ctx, same_directory
-from .routes_jobs import job_events, jobs_event
+from .routes_jobs import job_events
 
 router = APIRouter(prefix="/v1")
 
 # If-Match に載せるノートの revision（0 以上の 10 進数）。str.isdigit() は「²」も通し、int() は 4300 桁を超えると例外になる
 REVISION = re.compile(r"[0-9]{1,18}")
+# SQLite の INTEGER に収まる番号。収まらない int を渡すと OverflowError で 500 になる
+SqliteInt = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
 
 
 class RerunRequest(BaseModel):
@@ -30,7 +35,7 @@ class RerunRequest(BaseModel):
 
 class NotesPutRequest(BaseModel):
     blocknoteJson: Any
-    lastAppliedSummaryVersion: int | None = None
+    lastAppliedSummaryVersion: SqliteInt | None = None
 
 
 class SettingsPutRequest(BaseModel):
@@ -89,8 +94,13 @@ async def delete_meeting(meeting_id: str, request: Request, if_match: Annotated[
                     return JSONResponse(error_body("VALIDATION", "recordings are shared with a meeting whose id differs only in case"), status_code=422)
                 # 録音を消し始めるのは、行の削除が確定した後（storage/deletion.py）。先に消し始めると、途中の失敗・中断で、残った会議の録音が欠ける。
                 # 書き込みロックの中で退け、Chunk の PUT（登録・修復の書き込み）と重ねない
+                registered = deletion.registered_audio(conn, meeting_id)      # 行を消す前に読む
+                # 照合は録音をすべて読むので、イベントループの外で行う。取り消されても、読み終わるまでロックを持つ（_write_off_loop）。行を消した後は
+                # await を挟まない（失敗したとき、ロックを手放した後に録音を戻すので、その前にほかの要求を割り込ませない）
+                check = partial(deletion.check_before_set_aside, recordings_dir, recordings, m.generation, registered)
+                ours = await _write_off_loop(check)
                 repo.delete_meeting(conn, meeting_id)
-                deletion.set_aside(recordings_dir, recordings, m.generation)
+                deletion.set_aside(recordings_dir, recordings, m.generation, registered, ours)
                 moved = recordings
             elif not deletion.is_set_aside(recordings_dir, if_match) or repo.get_meeting_by_generation(conn, if_match) is not None:
                 # 世代が違えば、指した会議はもう無い（削除は済んでいる）。録音だけを消し終えていなければ、下で続きを消す
@@ -142,7 +152,7 @@ async def segments(meeting_id: str, request: Request, includeRejected: bool = Fa
 
 
 @router.get("/meetings/{meeting_id}/summary")
-async def summary(meeting_id: str, request: Request, version: int | None = None) -> Any:
+async def summary(meeting_id: str, request: Request, version: SqliteInt | None = None) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
         s = repo.latest_summary(conn, meeting_id, version)
@@ -197,6 +207,9 @@ async def rerun(meeting_id: str, req: RerunRequest, request: Request) -> Any:
 async def get_notes(meeting_id: str, request: Request) -> Any:
     ctx = get_ctx(request)
     with ctx.db.read() as conn:
+        if repo.get_meeting(conn, meeting_id) is None:
+            # 控えた revision（repo.delete_meeting）は返さない。消した会議の画面が自分の revision とみなし、作り直した会議の最初のノートとして保存できてしまう
+            return JSONResponse(error_body("NOT_FOUND", "meeting not found"), status_code=404)
         n = repo.get_notes(conn, meeting_id)
         revision = repo.notes_revision(conn, meeting_id)
     if n is None:
@@ -228,7 +241,7 @@ async def put_notes(meeting_id: str, req: NotesPutRequest, request: Request,
 
 
 @router.post("/meetings/{meeting_id}/chunks/{source}/{sequence_no}/transcribe", status_code=202)
-async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: int, request: Request) -> Any:
+async def transcribe_silent_chunk(meeting_id: str, source: str, sequence_no: SqliteInt, request: Request) -> Any:
     """has_voice=0 の Chunk を手動で STT（基本設計 §13.2）。"""
     ctx = get_ctx(request)
     async with ctx.db.write() as conn:

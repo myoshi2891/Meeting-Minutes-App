@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import stat
 import sys
 import threading
+import time
 import types
 from collections.abc import AsyncIterator
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool, _ExecutorManagerThread
 from contextlib import AbstractContextManager, asynccontextmanager
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import httpx
@@ -21,28 +26,30 @@ from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.connection import now_ms
 from minutes_local.db.models import Job
-from minutes_local.hw import tiers
+from minutes_local.hw import detect, tiers
 from minutes_local.hw.detect import GpuInfo, Hardware
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.handlers import HANDLERS
-from minutes_local.jobs.retry import (InvalidAudioError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
+from minutes_local.jobs.retry import (InvalidAudioError, JobError, JobTimeoutError, ModelMissingError, OOMError, ProviderUnreachableError,
                                       is_oom_message, normalize_exception)
 from minutes_local.jobs.runner import LEASE_MS, JobRunner
 from minutes_local.jobs.selection import may_overlap, refresh_llm, refresh_stt, select_models
 from minutes_local.jobs.sweeper import sweep_once
+from minutes_local.llm import ollama_provider
 from minutes_local.llm.caveats import caveats_for
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.llm.ollama_provider import OllamaProvider
-from minutes_local.llm.provider import LLMRequest
+from minutes_local.llm.provider import LLMRequest, LLMResponse
 from minutes_local.storage import models_dir
 from minutes_local.storage.model_lock import model_files_lock
+from minutes_local.stt import executor
 from minutes_local.stt.executor import PoolExecutor
 from minutes_local.stt.fake_provider import FakeSTTProvider, probe_in_worker
 from minutes_local.stt.faster_whisper_provider import FasterWhisperProvider
 from minutes_local.stt.provider import STTRequest, STTResult
 from minutes_local.vad import silero_provider
 from minutes_local.vad.fake_provider import FakeVADProvider
-from tests.conftest import CPU_HW, create_meeting, finalize, put_chunk, sine_pcm
+from tests.conftest import CPU_HW, create_meeting, delete_meeting, finalize, put_chunk, sine_pcm
 
 GIB = 1024 ** 3
 
@@ -91,11 +98,75 @@ def test_llm_size_is_matched_as_a_whole_token(tier: tiers.Tier, available: list[
     ("cpu_only", ["llama2:13b", "gemma2:2b"], 4, "gemma2:2b"),                 # 区分の候補に無い大きさでも、載らないものを先頭だからと選ばない
     ("cpu_only", ["llama3.1:70b", "gemma2:2b"], 8, "gemma2:2b"),               # 表の最大（13B 級の 8 GiB）を超える大きさ
     ("cpu_only", ["mistral:latest"], 1, "mistral:latest"),                     # 大きさを読めなければ除かない（載らないとは言えない）
+    ("gpu_medium", ["llama3.1:8b-instruct-fp16"], 6, None),                    # 目安の表は q4 の値。fp16 は 4 倍で、6 GiB には載らない
+    ("gpu_medium", ["llama3.1:8b-instruct-fp16", "llama3.1:8b-instruct-q4_K_M"], 6, "llama3.1:8b-instruct-q4_K_M"),
+    ("gpu_medium", ["llama3.1:8b-instruct-q8_0", "llama3.2:3b"], 8, "llama3.2:3b"),   # q8 は 2 倍（10 GiB）
+    ("gpu_large", ["llama3.1:8b-instruct-q8_0"], 12, "llama3.1:8b-instruct-q8_0"),
+    ("gpu_large", ["llama3.1:70b-instruct-q2_K"], 24, "llama3.1:70b-instruct-q2_K"),  # 表の最大を超える大きさは、従来どおり表の最大とだけ比べる
+    ("gpu_large", ["llama3.1:70b-instruct-fp16"], 24, None),
 ])
 def test_automatic_llm_selection_stays_within_the_memory_budget(tier: tiers.Tier, available: list[str], budget_gib: int,
                                                                 expected: str | None) -> None:
     """自動選定は、目安が予算（VRAM か、GPU が無ければ物理メモリの半分）を超える LLM を選ばない。"""
     assert tiers.select_llm(tier, available, budget_gib * GIB, None) == expected
+
+
+@pytest.mark.parametrize(("name", "gib"), [
+    ("llama3.1:8b", 5), ("llama3.1:8b-instruct-q4_K_M", 5), ("hf.co/x/Llama-3.1-8B-GGUF:IQ4_XS", 5), ("gemma3:8b-it-qat", 5),
+    ("llama3.1:8b-instruct-q2_K", 5),              # q4 より小さくても減らさない（少なく見積もらない）
+    ("llama3.1:8b-instruct-q5_K_M", 6.25), ("llama3.1:8b-instruct-q6_K", 7.5), ("hf.co/x/Llama-3.1-8B-GGUF:Q8_0", 10), ("qwen3:8b-int8", 10),
+    ("llama3.1:8b-instruct-fp16", 20), ("hf.co/x/Llama-3.1-8B-GGUF:BF16", 20), ("hf.co/x/Llama-3.1-8B-GGUF:F32", 40),
+    ("mistral:fp16", None), (None, None),
+])
+def test_llm_estimate_follows_the_quantization(name: str | None, gib: float | None) -> None:
+    """目安メモリの表は q4 の値。名前に量子化の表記があれば、ビット数に合わせて増やす。"""
+    assert tiers.estimate_llm_bytes(name) == (None if gib is None else gib * GIB)
+
+
+_GPUS = ("0, GPU-aaaa1111-0000, NVIDIA GeForce GTX 1050, 2048\n"
+         "1, GPU-bbbb2222-0000, NVIDIA GeForce RTX 4090, 24564\n")
+
+
+@pytest.mark.parametrize(("env", "listed", "expected"), [
+    ({"CUDA_VISIBLE_DEVICES": "GPU-bbbb2222-0000"}, _GPUS, ("NVIDIA GeForce RTX 4090", 24564)),
+    ({"CUDA_VISIBLE_DEVICES": "GPU-bbbb,GPU-aaaa"}, _GPUS, ("NVIDIA GeForce RTX 4090", 24564)),            # 先頭が論理デバイス 0。前方一致でよい
+    ({"CUDA_VISIBLE_DEVICES": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, _GPUS, ("NVIDIA GeForce RTX 4090", 24564)),
+    ({"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, _GPUS, ("NVIDIA GeForce GTX 1050", 2048)),
+    ({"CUDA_VISIBLE_DEVICES": "1"}, _GPUS, (None, None)),            # 既定の番号は速い順で、nvidia-smi の並び（PCI の順）と対応しない
+    ({}, _GPUS, (None, None)),
+    ({"CUDA_VISIBLE_DEVICES": "GPU-cccc"}, _GPUS, (None, None)),
+    ({"CUDA_VISIBLE_DEVICES": "MIG-aaaa1111-0000"}, _GPUS, (None, None)),          # 分割した一部。1 枚の容量ではない
+    ({"CUDA_VISIBLE_DEVICES": "MIG-aaaa1111-0000"}, "0, GPU-aaaa1111-0000, NVIDIA A100, 40960\n", (None, None)),
+    ({"CUDA_VISIBLE_DEVICES": "0"}, "0, GPU-aaaa1111-0000, NVIDIA GeForce RTX 3060, 12288\n", ("NVIDIA GeForce RTX 3060", 12288)),   # 1 枚なら迷わない
+    ({"CUDA_VISIBLE_DEVICES": "1"}, "0, GPU-a, NVIDIA L4, 23034\n1, GPU-b, NVIDIA L4, 23034\n", ("NVIDIA L4", 23034)),    # どれでも同じ
+    ({}, "0, GPU-a, NVIDIA GeForce RTX 3090, 24576\n1, GPU-b, NVIDIA TITAN RTX, 24576\n", (None, 24576)),    # 名前は決まらなくても、容量は決まる
+    ({}, "0, GPU-a, NVIDIA GH200, [N/A]\n", (None, None)),
+    ({}, "", (None, None)),
+], ids=["uuid", "uuid-prefix", "pci-index", "pci-first", "fastest-first-index", "fastest-first", "unknown-uuid", "mig", "mig-single", "single", "identical", "same-memory",
+        "no-memory", "no-rows"])
+def test_detected_gpu_is_the_one_cuda_runs_on(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], listed: str, expected: tuple[str | None, int | None]) -> None:
+    """VRAM は、推論に使う GPU（CUDA の論理デバイス 0）のもの。nvidia-smi は CUDA_VISIBLE_DEVICES を見ずに全部の GPU を並べるので、先頭の行とは限らない。
+    どれか分からなければ、別の GPU の容量を使わずに不明にする。容量がどれも同じなら、名前が違っても容量は使う（不明にすると、選定の予算が上限なしになる）。"""
+    # Arrange
+    for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "ctranslate2", types.SimpleNamespace(get_cuda_device_count=lambda: 1))
+    monkeypatch.setattr(detect.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
+
+    def smi(args: list[str], **_kwargs: object) -> types.SimpleNamespace:
+        fields = args[1].removeprefix("--query-gpu=").split(",")
+        all_fields = ["index", "uuid", "name", "memory.total"]
+        rows = [dict(zip(all_fields, line.split(", "), strict=True)) for line in listed.splitlines()]
+        return types.SimpleNamespace(stdout="".join(", ".join(row[f] for f in fields) + "\n" for row in rows))
+    monkeypatch.setattr(detect.subprocess, "run", smi)
+    # Act
+    gpu = detect._detect_cuda()
+    # Assert
+    name, mib = expected
+    assert gpu is not None
+    assert (gpu.name, gpu.vram_bytes) == (name, None if mib is None else mib * 1024 * 1024)
 
 
 def _cuda(vram_gib: int) -> Hardware:
@@ -124,6 +195,9 @@ async def test_startup_and_refresh_select_the_llm_with_the_same_budget(ctx: AppC
     (8, "llama3.1:8b", True),              # 8 - 1（medium）= 7 GiB に 5 GiB
     (8, "llama2:13b", False),              # 8 GiB は載らない
     (8, "gemma2:9b", False),               # 表に無い大きさは、それ以上で最小の表の値（13b の 8 GiB）で見積もる
+    (20, "llama3.1:8b-instruct-fp16", False),    # 目安は 20 GiB。q4 の値（5 GiB）で決めると重ねてしまう
+    (12, "llama3.1:8b-instruct-q8_0", False),    # 10 GiB。12 - 1.5 × 2 本 = 9 GiB
+    (24, "llama3.1:8b-instruct-q8_0", True),
     (24, "gemma2:27b", False),             # 表の最大を超える・大きさを読めないものは見積もれないので重ねない
     (24, "mistral:latest", False),
 ])
@@ -347,6 +421,46 @@ async def test_ollama_malformed_response_is_unreachable(body: bytes) -> None:
             await OllamaProvider(url, 2.0, 2.0).generate(_LLM_REQUEST)
 
 
+@pytest.mark.parametrize("body", [b"[" * 200_000 + b"]" * 200_000, b'{"models": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"], ids=["array", "models"])
+async def test_ollama_response_nested_beyond_the_decoder_limit_is_a_failed_response(body: bytes) -> None:
+    """入れ子が JSON の読み取りの上限を超えた応答（RecursionError）も、壊れた応答と同じに扱う。ValueError ではないので、捕まえないと要約が INTERNAL になる。"""
+    async with _http_server("200 OK", body) as (url, _):
+        provider = OllamaProvider(url, 2.0, 5.0)
+        assert await provider.list_models() is None
+        with pytest.raises(ProviderUnreachableError):
+            await provider.generate(_LLM_REQUEST)
+
+
+async def test_ollama_inventory_has_a_total_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """モデルの一覧の期限は、応答の全体に掛ける。httpx の期限は 1 回の読み取りごとなので、少しずつ届く応答では、要約の開始と設定画面がいつまでも待つ。"""
+    # Arrange: 期限より短い間隔で 1 バイトずつ、期限を過ぎても送り続ける
+    monkeypatch.setattr(ollama_provider, "INVENTORY_TIMEOUT_S", 0.3)
+    sent = 0
+
+    async def trickle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal sent
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        try:
+            while not writer.is_closing() and sent < 100:
+                writer.write(b" ")
+                await writer.drain()
+                sent += 1
+                await asyncio.sleep(0.05)
+        except ConnectionError:
+            pass            # 期限で切られた
+        finally:
+            writer.close()
+    server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+    async with server:
+        provider = OllamaProvider(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", 2.0, 2.0)
+        # Act
+        models = await asyncio.wait_for(provider.list_models(), 3)
+    # Assert: 送り終わり（5 秒）を待っていない
+    assert models is None
+    assert 0 < sent < 50
+
+
 # ---- faster-whisper の呼び出し（スタブ） ----
 
 class _StubWhisperModel:
@@ -420,6 +534,15 @@ async def test_only_memory_errors_lower_the_model(whisper_dir: Path, message: st
     assert (normalize_exception(RuntimeError(message)).error_class == "OOM") is oom
 
 
+@pytest.mark.parametrize("message", ["", "Unable to allocate 1.8 MiB for an array"])
+def test_python_memory_error_is_oom_whatever_it_says(message: str) -> None:
+    """MemoryError は文言が空のことが多い（PCM の変換の確保の失敗など）。文言ではなく型で OOM にする。ほかの例外は従来どおり。"""
+    err = normalize_exception(MemoryError(message))
+    assert err.error_class == "OOM"
+    assert err.message                    # 空の last_error を残さない
+    assert normalize_exception(ValueError("")).error_class == "INTERNAL"
+
+
 # ---- プロセスプール（実プロセス。基本設計 §5.1「プールの再生成が必要」） ----
 
 def _probe(mode: str) -> STTRequest:
@@ -450,6 +573,249 @@ async def test_pool_is_rebuilt_after_a_worker_crash() -> None:
         ex.shutdown()
 
 
+@pytest.mark.parametrize("failure", ["die", "hang"])
+@pytest.mark.parametrize("healthy_first", [True, False])
+async def test_only_the_request_whose_worker_failed_is_blamed(failure: str, healthy_first: bool) -> None:
+    """並行した 2 件のうち、失敗にするのは自分のワーカーが落ちた・固まった方だけ。1 つのプールを共有すると、落ちたときにどちらの要求も同じ例外を受け、
+    先に気づいた方（先に始めた方）が原因にされる。無事な会議のモデルを落とし、落ちたモデルはそのまま再試行する。"""
+    # Arrange
+    ex = PoolExecutor(2, fn=probe_in_worker)
+    order = ["slow", failure] if healthy_first else [failure, "slow"]
+    try:
+        # Act
+        results = await asyncio.gather(*(ex.transcribe(_probe(mode), 1.0 if mode == "hang" else 30.0) for mode in order), return_exceptions=True)
+        outcome = dict(zip(order, results, strict=True))
+        # Assert: 無事な方は最後まで走る。落ちた方のワーカーだけを作り直し、次の要求はそのまま走る
+        assert isinstance(outcome["slow"], STTResult)
+        assert isinstance(outcome[failure], OOMError if failure == "die" else asyncio.TimeoutError)
+        assert ex.recycle_count == 1
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_crash_is_reported_as_oom_even_if_a_waiting_request_takes_over_the_worker() -> None:
+    """落ちたワーカーの空きを待つ要求があっても、落ちた要求は OOM のまま（モデルを 1 段落として再試行する）。待っていた要求が先に作り直し、
+    落ちた要求が「ほかが止めた」とみなすと、同じモデルのまま再試行して、また落ちる。"""
+    # Arrange: ワーカーは 1 本。2 件目は空きを待つ
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        # Act
+        crashed, waited = await asyncio.gather(ex.transcribe(_probe("die"), 30.0), ex.transcribe(_probe("ok"), 30.0), return_exceptions=True)
+        # Assert
+        assert isinstance(crashed, OOMError)
+        assert isinstance(waited, STTResult)
+        assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+async def test_request_stopped_by_release_is_not_reported_as_oom() -> None:
+    """release_models が止めたワーカーの要求は、メモリ不足とみなさない（モデルを落とさずに再試行する）。"""
+    # Arrange: 走っている推論。実プロセスでは、始まる前に止めると取り消しになるので、渡した時点で実行中にするプールを使う
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    running = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+    await asyncio.sleep(0)
+    # Act: 止められたプールは、走っていた推論を BrokenProcessPool で終わらせる
+    ex.release_models()
+    pool.futures[0].set_exception(BrokenProcessPool("stopped"))
+    (stopped,) = await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 5)
+    # Assert
+    assert isinstance(stopped, JobError) and not isinstance(stopped, OOMError)
+    assert (ex.recycle_count, pool.stopped) == (1, True)
+    ex.shutdown()
+
+
+async def test_worker_that_died_while_idle_is_not_blamed_on_the_next_request() -> None:
+    """待機中に落ちたワーカー（OS のメモリ不足による kill など）は、次の要求のせいにしない。作り直して、その要求を走らせる。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        pool = ex._workers[0].pool
+        for process in list(pool._processes.values()):
+            process.kill()
+            process.join(10)
+        async with asyncio.timeout(10):
+            while not pool._broken:                                   # プールの管理スレッドが気づくまで
+                await asyncio.sleep(0.01)
+        # Act / Assert
+        assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
+        assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+class _ManualPool:
+    """推論がいつ終わるかをテストが決めるプール。"""
+
+    def __init__(self) -> None:
+        self.futures: list[Future[STTResult]] = []
+        self.starts = True          # False なら、渡された推論を始めない（取り消せる）
+        self.stopped = False
+
+    def submit(self, _fn: object, _req: STTRequest) -> Future[STTResult]:
+        future: Future[STTResult] = Future()
+        if self.starts:
+            future.set_running_or_notify_cancel()
+        self.futures.append(future)
+        return future
+
+    def kill_workers(self) -> None:
+        self.stopped = True
+
+    def shutdown(self, **_kwargs: object) -> None:
+        self.stopped = True
+
+
+async def test_late_timeout_does_not_stop_the_worker_reused_by_another_request() -> None:
+    """推論が終わるのと同時に期限が来ると、空いたワーカーで次の要求が始まった後に、前の要求が打ち切りに気づく。そこでワーカーを止めると、
+    無関係な次の要求が失敗する。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    first = asyncio.create_task(ex.transcribe(_probe("first"), 0.2))
+    second = asyncio.create_task(ex.transcribe(_probe("second"), 30.0))
+    await asyncio.sleep(0)
+    assert len(pool.futures) == 1
+    # Act: 1 件目が終わった後（プールの管理スレッドが知らせる）、イベントループが次に回るまでに期限が過ぎる
+    ending = threading.Thread(target=pool.futures[0].set_result, args=(STTResult(segments=(), language="ja", model_name="first"),))
+    ending.start()
+    ending.join()
+    time.sleep(0.25)
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    # Assert: 2 件目は同じワーカーで始まっていて、止められない
+    assert len(pool.futures) == 2
+    assert (ex.recycle_count, pool.stopped) == (0, False)
+    pool.futures[1].set_result(STTResult(segments=(), language="ja", model_name="second"))
+    assert (await asyncio.wait_for(second, 5)).model_name == "second"
+    ex.shutdown()
+
+
+async def test_cancelled_request_keeps_its_worker_busy_until_it_ends() -> None:
+    """待つ側が取り消されても、推論のワーカーは止まらない。空いたとみなして次の要求を渡すと、終わるまで順番待ちになる。"""
+    # Arrange: 1 件目の推論が走っている間に取り消す。busy は渡した時点で立ち、プールがまだ始めていない推論は取り消せてしまうので、
+    # 走り始めたことは、渡した時点で実行中にするプールで決める
+    ex, pool = PoolExecutor(2, fn=probe_in_worker), _ManualPool()
+    running = ex._workers[0]
+    running.pool = pool  # type: ignore[assignment]
+    try:
+        cancelled = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+        await asyncio.sleep(0)
+        assert [f.running() for f in pool.futures] == [True]
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        # Act / Assert: 空いている方のワーカーで走る（走っている方に渡すと、終わらない）
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+        assert len(pool.futures) == 1
+        assert (ex.recycle_count, pool.stopped, running.busy) == (0, False, True)
+        # Act / Assert: 推論が終われば空く
+        pool.futures[0].set_result(STTResult(segments=(), language="ja", model_name="first"))
+        async with asyncio.timeout(5):
+            while running.busy:
+                await asyncio.sleep(0)
+    finally:
+        ex.shutdown()
+
+
+async def test_worker_that_died_after_its_request_was_cancelled_is_replaced() -> None:
+    """取り消された要求のワーカーが後から落ちたら、失敗を受け取る要求はもう無い。それでも作り直し、次の要求を走らせる（塞がったままにしない）。"""
+    # Arrange: 走っている推論の要求を取り消す
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+    try:
+        cancelled = asyncio.create_task(ex.transcribe(_probe("first"), 30.0))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        # Act
+        pool.futures[0].set_exception(BrokenProcessPool("killed"))
+        # Assert
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+        assert ex.recycle_count == 1
+    finally:
+        ex.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["crash", "timeout"])
+async def test_worker_is_replaced_later_if_a_new_pool_cannot_be_created_now(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """ワーカーが落ちた・固まったときに、資源の不足（ファイル記述子など）で新しいプールを作れなくても、失敗の理由を変えず、待っている要求を
+    止めたままにしない。資源が戻れば、次の要求が作り直したワーカーで走る。"""
+    # Arrange: 1 件目が走り、2 件目がワーカーの空きを待つ。新しいプールは作れない
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    ex._workers[0].pool = pool  # type: ignore[assignment]
+
+    def exhausted(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EMFILE, "Too many open files")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor, "ProcessPoolExecutor", exhausted)
+            first = asyncio.create_task(ex.transcribe(_probe("first"), 30.0 if failure == "crash" else 0.05))
+            waiting = asyncio.create_task(ex.transcribe(_probe("ok"), 30.0))
+            await asyncio.sleep(0)
+            # Act
+            if failure == "crash":
+                pool.futures[0].set_exception(BrokenProcessPool("killed"))
+            failed, waited = await asyncio.wait_for(asyncio.gather(first, waiting, return_exceptions=True), 5)
+        # Assert: 固まったワーカーは、代わりを作れなくても止める
+        assert isinstance(failed, OOMError if failure == "crash" else asyncio.TimeoutError)
+        assert isinstance(waited, OSError) and waited.errno == errno.EMFILE
+        assert pool.stopped
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_request_whose_process_could_not_start_is_not_run_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動できなかった要求は失敗で返る。プールの列に残すと、資源が戻った後、次の要求がその推論の終わりを待つ。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+
+    def exhausted(_pool: object) -> None:
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(executor.ProcessPoolExecutor, "_adjust_process_count", exhausted)
+            with pytest.raises(OSError):
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Act / Assert
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        ex.shutdown()
+
+
+async def test_process_of_a_pool_that_could_not_take_its_first_request_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """プロセスを起動した後に、プールの管理スレッドを起動できないことがある（スレッド数の上限など）。プールを捨てるだけでは、誰も使わない
+    プロセスがサーバーの終了まで残る。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    spawned: list[BaseProcess] = []
+
+    def exhausted(thread: _ExecutorManagerThread) -> None:
+        spawned.extend(thread.processes.values())
+        raise RuntimeError("can't start new thread")
+    try:
+        # Act: 例外（failure）は最後まで持っておく。手放すとプールのセマフォも消え、起動中のプロセスが止めなくても落ちて、確かめにならない
+        with monkeypatch.context() as m:
+            m.setattr(_ExecutorManagerThread, "start", exhausted)
+            with pytest.raises(RuntimeError) as failure:
+                await ex.transcribe(_probe("hang"), 15.0)
+        # Assert
+        assert "can't start new thread" in str(failure.value)
+        assert len(spawned) == 1
+        await asyncio.to_thread(spawned[0].join, 5)
+        assert not spawned[0].is_alive()
+        assert (await ex.transcribe(_probe("ok"), 15.0)).model_name == "ok"
+    finally:
+        for process in spawned:
+            process.kill()
+        ex.shutdown()
+
+
 async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
     """ワーカーはジョブが終わってもモデルを抱えたまま。どのモデルを読んだかを答え、手放した後は空になり、次の STT はそのまま走る。"""
     ex = PoolExecutor(1, fn=probe_in_worker)
@@ -463,6 +829,76 @@ async def test_pool_reports_and_releases_the_models_its_workers_hold() -> None:
         assert (await ex.transcribe(_probe("ok"), 30.0)).model_name == "ok"
     finally:
         ex.shutdown()
+
+
+async def test_replaced_model_is_counted_until_the_worker_finishes_with_the_next_one() -> None:
+    """別のモデルの要求を渡しただけでは、ワーカーは前のモデルを手放していない（手放すのは、次のモデルを読み始めるとき）。次のモデルでの推論が
+    成功するまで両方を数える。渡した時点で前のモデルを忘れると、小さいモデルだけを見て、大きいモデルが残るメモリに LLM を重ねる。"""
+    # Arrange: 前のモデルを抱えたワーカー
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        # Act: 別のモデルの要求を渡す
+        switching = asyncio.create_task(ex.transcribe(_probe("slow"), 30.0))
+        async with asyncio.timeout(10):
+            while not ex._workers[0].busy:
+                await asyncio.sleep(0.01)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "slow"}
+        await switching
+        assert set(ex.resident_models()) == {"slow"}
+    finally:
+        ex.shutdown()
+
+
+async def test_failed_request_does_not_confirm_that_the_previous_model_was_released() -> None:
+    """失敗した要求からは、前のモデルを手放したかが分からない。次の成功か、ワーカーの作り直しまで数え続ける。"""
+    # Arrange
+    ex = PoolExecutor(1, fn=probe_in_worker)
+    try:
+        await ex.transcribe(_probe("ok"), 30.0)
+        failing = _probe("fail")
+        # Act
+        with pytest.raises(RuntimeError):
+            await ex.transcribe(failing, 30.0)
+        # Assert
+        assert set(ex.resident_models()) == {"ok", "fail"}
+        ex.release_models()
+        assert set(ex.resident_models()) == set()
+        await ex.transcribe(_probe("ok"), 30.0)
+        assert set(ex.resident_models()) == {"ok"}
+    finally:
+        ex.shutdown()
+
+
+@pytest.mark.parametrize("previous", [None, "large-v3"])
+async def test_request_cancelled_before_it_starts_leaves_the_worker_as_it_was(previous: str | None) -> None:
+    """ワーカーに届く前に取り消された要求のモデルは、読み込まれていない。抱えているとみなすと、載る要約を待たせ、次の要求を渡すワーカーの
+    順（reuse_rank）も誤って、別のワーカーに同じモデルをもう 1 つ読ませる。"""
+    # Arrange: previous を抱えたワーカー（None は、まだ何も読んでいない）
+    ex, pool = PoolExecutor(1, fn=probe_in_worker), _ManualPool()
+    worker = ex._workers[0]
+    worker.pool = pool  # type: ignore[assignment]
+    if previous is not None:
+        loading = asyncio.create_task(ex.transcribe(_probe(previous), 30.0))
+        await asyncio.sleep(0)
+        pool.futures[0].set_result(STTResult(segments=(), language="ja", model_name=previous))
+        await loading
+    # Act
+    pool.starts = False
+    cancelled = asyncio.create_task(ex.transcribe(_probe("tiny"), 30.0))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    async with asyncio.timeout(5):
+        while worker.busy:
+            await asyncio.sleep(0)
+    # Assert
+    assert pool.futures[-1].cancelled()
+    assert set(ex.resident_models()) == ({previous} if previous is not None else set())
+    assert worker.model == previous
+    ex.shutdown()
 
 
 async def test_overlap_counts_a_model_left_in_an_idle_worker(ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -556,6 +992,171 @@ async def test_waiting_job_does_not_block_overlap_before_it_can_run(ctx: AppCont
         conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,created_at,updated_at) VALUES ('llm','m-llm','synthesize_minutes','processing',1,1)")
     # Act / Assert
     assert "transcribe_chunk" in JobRunner(ctx, {}).allowed_types()
+
+
+async def _budget(ctx: AppContext, llm_provider: FakeSummaryProvider, *, vram_gib: int, stt: str, llm: str, workers: int = 1) -> None:
+    """vram_gib の CUDA で、stt（配置済み）と llm を選んだ状態にする。"""
+    _install(ctx, stt, b"x")
+    ctx.hardware = _cuda(vram_gib)
+    ctx.settings = ctx.settings.with_overrides({"stt_model": stt, "llm_model": llm, "max_concurrent_stt": workers})
+    llm_provider.models = ["llama3.2:3b", "llama3.1:8b", "llama2:13b"]
+    ctx.models = select_models(ctx.settings, ctx.hardware, llm_provider.models, True)
+
+
+async def _summarized_meeting(client: httpx.AsyncClient, runner: JobRunner) -> None:
+    """要約まで終えた会議 m-1。"""
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    await runner.run_until_idle()
+
+
+async def _running_elsewhere(ctx: AppContext, job_type: str) -> None:
+    """別の会議のジョブが、別のワーカーで実行中。"""
+    async with ctx.db.write() as conn:
+        conn.execute("INSERT INTO meetings (id,title,status,session_start_epoch_ms,native_sample_rate,consent_confirmed_at,created_at,updated_at) "
+                     "VALUES ('m-other','t','transcribed',0,16000,1,1,1)")
+        conn.execute("INSERT INTO processing_jobs (id,meeting_id,job_type,status,lease_owner,lease_until,created_at,updated_at) "
+                     "VALUES ('other','m-other',?,'processing','w-other',?,1,1)", (job_type, now_ms() + LEASE_MS))
+
+
+async def test_summary_waits_when_the_llm_chosen_at_its_start_does_not_fit_beside_running_stt(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                             llm_provider: FakeSummaryProvider) -> None:
+    """要約は始めるときに LLM を選び直す。lease のときより大きい LLM になり、実行中の STT と一緒に載らなければ、推論を始めずに待機へ戻す。"""
+    # Arrange: 6 GiB。small（0.5 GiB）と 8B 級（5 GiB）は重ねられるが、13B 級（8 GiB）は載らない。STT は別の会議で実行中
+    await _summarized_meeting(client, runner)
+    await _budget(ctx, llm_provider, vram_gib=6, stt="small", llm="llama3.1:8b")
+    await _running_elsewhere(ctx, "transcribe_chunk")
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    llm_provider.requests.clear()
+    ctx.settings = ctx.settings.with_overrides({"llm_model": "llama2:13b"})         # lease の判定は、まだ 8B 級で行う
+    # Act
+    assert await runner.run_once()
+    # Assert: LLM を呼ばず、試行回数も使わない。会議は transcript を読める状態に戻る
+    job = await _summary_job(ctx)
+    assert llm_provider.requests == []
+    assert (job.status, job.attempts) == ("pending", 0)
+    assert (await client.get("/v1/meetings/m-1")).json()["status"] == "transcribed"
+    # Assert: STT が走っている間は、取り直しを繰り返さない。終われば要約する
+    assert await runner.run_once() is False
+    async with ctx.db.write() as conn:
+        conn.execute("DELETE FROM meetings WHERE id = 'm-other'")
+    await runner.run_until_idle()
+    assert (await client.get("/v1/meetings/m-1")).json()["latestSummaryVersion"] == 2
+
+
+async def test_summary_releases_idle_stt_models_for_the_llm_chosen_at_its_start(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                llm_provider: FakeSummaryProvider, monkeypatch: pytest.MonkeyPatch) -> None:
+    """選び直した LLM が待機中の STT のワーカーと一緒に載らなければ、モデルを手放してから推論を始める（lease のときの判定では手放していない）。"""
+    # Arrange
+    await _summarized_meeting(client, runner)
+    await _budget(ctx, llm_provider, vram_gib=6, stt="small", llm="llama3.1:8b")
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    ctx.settings = ctx.settings.with_overrides({"llm_model": "llama2:13b"})
+    llm_provider.requests.clear()
+    calls_at_release: list[int] = []
+    monkeypatch.setattr(ctx.stt, "release_models", lambda: calls_at_release.append(len(llm_provider.requests)))
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert calls_at_release == [0]
+    assert len(llm_provider.requests) == 1
+
+
+async def test_summary_that_lost_its_job_while_choosing_the_llm_does_not_send_a_transcript(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                          llm_provider: FakeSummaryProvider,
+                                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """LLM の選び直しを待つ間に会議が削除され、同じ ID で作り直されても、前のジョブが新しい会議の transcript を LLM に送らない。"""
+    # Arrange: 選び直しの間に、作り直した会議の transcript までできる
+    await _summarized_meeting(client, runner)
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    llm_provider.requests.clear()
+    real_list = llm_provider.list_models
+
+    async def recreated_meanwhile() -> list[str] | None:
+        monkeypatch.setattr(llm_provider, "list_models", real_list)
+        assert (await delete_meeting(client, "m-1")).status_code == 204
+        await create_meeting(client)
+        await put_chunk(client, "m-1", 0, sine_pcm(1))
+        await finalize(client, "m-1", mic=1)
+        other = JobRunner(ctx, HANDLERS, 1)
+        while (await client.get("/v1/meetings/m-1")).json()["transcriptVersion"] == 0:
+            assert await other.run_once()
+        return await real_list()
+    monkeypatch.setattr(llm_provider, "list_models", recreated_meanwhile)
+    ctx.models.allow_concurrent_stt_and_llm = True
+    # Act
+    assert await runner.run_once()
+    # Assert
+    assert llm_provider.requests == []
+    assert ctx.llm_in_flight == []
+
+
+@pytest.mark.parametrize("changed_by", ["settings", "models-screen"])
+async def test_overlap_counts_the_llm_that_is_still_running(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner, llm_provider: FakeSummaryProvider,
+                                                            monkeypatch: pytest.MonkeyPatch, changed_by: str) -> None:
+    """要約の推論中に LLM の指定を変えても、走っているのは前の LLM。重ねてよいかを変えた後の LLM だけで決めると、予算を超えて STT を始める。"""
+    # Arrange: 12 GiB・large-v3（3 GiB）が 2 本。13B 級（8 GiB）は載らず、3B 級（2 GiB）なら載る
+    await _summarized_meeting(client, runner)
+    await _budget(ctx, llm_provider, vram_gib=12, stt="large-v3", llm="llama2:13b", workers=2)
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+    started, release = asyncio.Event(), asyncio.Event()
+    real_generate = llm_provider.generate
+
+    async def slow(req: LLMRequest) -> LLMResponse:
+        started.set()
+        await release.wait()
+        return await real_generate(req)
+    monkeypatch.setattr(llm_provider, "generate", slow)
+    task = asyncio.create_task(runner.run_once())
+    other = JobRunner(ctx, HANDLERS, 1)
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        # Act
+        if changed_by == "settings":
+            assert (await client.put("/v1/settings", json={"llmModel": "llama3.2:3b"})).status_code == 200
+        else:
+            ctx.settings = ctx.settings.with_overrides({"llm_model": "llama3.2:3b"})
+            assert (await client.get("/v1/models")).status_code == 200
+        # Assert
+        assert ctx.models.llm == "llama3.2:3b"
+        assert ctx.models.allow_concurrent_stt_and_llm
+        assert "transcribe_chunk" not in other.allowed_types()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 10)
+    assert "transcribe_chunk" in other.allowed_types()
+
+
+async def test_stt_waits_when_the_model_chosen_at_its_start_does_not_fit_beside_a_running_summary(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                                  llm_provider: FakeSummaryProvider,
+                                                                                                  stt_provider: FakeSTTProvider) -> None:
+    """モデルが未配置のまま lease した STT は、始めるときにモデルを選ぶ。実行中の要約と一緒に載らなければ、推論を始めずに待機へ戻す。"""
+    # Arrange: 6 GiB で 8B 級（5 GiB）の要約が実行中。STT のモデルは無く（目安 0）、始める直前に large-v3（3 GiB）が置かれる
+    await _budget(ctx, llm_provider, vram_gib=6, stt="large-v3", llm="llama3.1:8b")
+    model = models_dir.whisper_model_dir(ctx.settings.models_dir, "large-v3")
+    model.rename(model.with_name("elsewhere"))
+    refresh_stt(ctx)
+    assert ctx.models.stt is None
+    assert ctx.models.allow_concurrent_stt_and_llm
+    await create_meeting(client)
+    await put_chunk(client, "m-1", 0, sine_pcm(1))
+    await finalize(client, "m-1", mic=1)
+    assert await runner.run_once()                                    # vad
+    await _running_elsewhere(ctx, "synthesize_minutes")
+    model.with_name("elsewhere").rename(model)
+    # Act
+    assert await runner.run_once()
+    # Assert: 要約が走っている間は取り直しを繰り返さない。終われば large-v3 で走る
+    with ctx.db.read() as conn:
+        [job] = [j for j in repo.list_jobs(conn, "m-1") if j.job_type == "transcribe_chunk"]
+    assert stt_provider.calls == []
+    assert (job.status, job.attempts) == ("pending", 0)
+    assert await runner.run_once() is False
+    async with ctx.db.write() as conn:
+        conn.execute("DELETE FROM meetings WHERE id = 'm-other'")
+    assert await runner.run_once()
+    assert [c.model_name for c in stt_provider.calls] == ["large-v3"]
 
 
 # ---- ダウングレード（基本設計 §7.3） ----

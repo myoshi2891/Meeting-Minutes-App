@@ -160,8 +160,8 @@ GPU（CUDA / Metal）を握るのは STT ワーカープロセスだけとし、
 
 | 規則 | 内容 |
 | --- | --- |
-| 同時実行の排他 | `synthesize_minutes` ジョブは、実行中（`leased` / `processing`）の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約）。逆も同じで、要約の実行中は新しい `transcribe_chunk` を lease しない（要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る）。STT の再実行・会議の削除・lease 切れの回収で行が消えても・待機に戻っても、推論が終わるまでは実行中として数える（行の状態は推論を止めない）。どちらも、下の VRAM 予算で重ねてよいと判定したときは掛けない。判定に使う STT の必要量は、選定中のモデルではなく、実行中・これから lease するジョブが実際に読むモデルと、前のジョブで読んで待機中のワーカーが抱えているモデルのもの（再実行で指定したモデル・前のモデルのままの会議を含む。詳細設計 server §13 `allowed_types`）。STT のワーカーはジョブが終わってもモデルを手放さず、STT の終わりを待つだけでは LLM の分が空かないので、重ねない要約を始める前に待機中のワーカーを止めてモデルを手放す（次の STT は読み直す） |
-| VRAM 予算 | HW Detector が `vramBytes` から STT モデルの必要量（§7.2 の表）をワーカーの本数（`maxConcurrentStt`）分引いた残りを Ollama 用として見積もり（ワーカーは 1 本ずつモデルを抱える。1 本分だけ引くと、large-v3 を 2 本で持つ 12 GiB の GPU に 13B 級を重ねて 14 GiB になる）、残りが LLM モデルの必要量を下回る場合は「STT 完了後に要約」を強制する。必要量は選んだ LLM の目安（§7.2 の表。表に無い大きさは、それ以上で最小の表の値）で、見積もれないモデル（表の最大を超える・名前から大きさを読めない）でも強制する。区分の候補に無い STT モデルを利用者が指定したときの必要量は、§7.2 の表のそのモデルの最大の値とする（0 とみなさない）。STT・LLM のどちらを選び直しても計算し直す（詳細設計 server §9・§13.1） |
+| 同時実行の排他 | `synthesize_minutes` ジョブは、実行中（`leased` / `processing`）の `transcribe_chunk` が 0 件のときだけ lease する（ジョブ種別間の優先度：STT > 要約）。逆も同じで、要約の実行中は新しい `transcribe_chunk` を lease しない（要約の側だけを止めると、要約の途中で始まった STT が同じ GPU に載る）。STT の再実行・会議の削除・lease 切れの回収で行が消えても・待機に戻っても、推論が終わるまでは実行中として数える（行の状態は推論を止めない）。どちらも、下の VRAM 予算で重ねてよいと判定したときは掛けない。判定に使う STT の必要量は、選定中のモデルではなく、実行中・これから lease するジョブが実際に読むモデルと、ワーカーが前のジョブで読んで抱えているモデル（別のモデルに替えている間は、替え終わるまで前のモデルも）のもの（再実行で指定したモデル・前のモデルのままの会議を含む。詳細設計 server §13 `allowed_types`）。LLM の必要量も、選定中のものに加えて、実行中の要約が使っているもので見る（推論中に設定を変えても、走っているのは前の LLM）。要約は始めるときに LLM を、STT は未配置だったときにモデルを選び直すので、選び直した後にもう一度判定し、載らなければ始めずに待機へ戻す（試行回数は使わない）。STT のワーカーはジョブが終わってもモデルを手放さず、STT の終わりを待つだけでは LLM の分が空かないので、重ねない要約を始める前に待機中のワーカーを止めてモデルを手放す（次の STT は読み直す） |
+| VRAM 予算 | HW Detector が `vramBytes` から STT モデルの必要量（§7.2 の表）をワーカーの本数（`maxConcurrentStt`）分引いた残りを Ollama 用として見積もり（ワーカーは 1 本ずつモデルを抱える。1 本分だけ引くと、large-v3 を 2 本で持つ 12 GiB の GPU に 13B 級を重ねて 14 GiB になる）、残りが LLM モデルの必要量を下回る場合は「STT 完了後に要約」を強制する。必要量は選んだ LLM の目安（§7.2 の表。表に無い大きさは、それ以上で最小の表の値。表は q4 の値なので、モデル名に q8・fp16 などの表記があればビット数に合わせて増やす）で、見積もれないモデル（表の最大を超える・名前から大きさを読めない）でも強制する。区分の候補に無い STT モデルを利用者が指定したときの必要量は、§7.2 の表のそのモデルの最大の値とする（0 とみなさない）。STT・LLM のどちらを選び直しても計算し直す（詳細設計 server §9・§13.1） |
 | OOM 時 | STT の OOM は retryable。1 段小さいモデルに落として再試行（§9.4）。LLM の OOM（Ollama が 5xx を返す）も retryable で、`num_ctx` を縮めるか 1 段小さい LLM に落とす |
 
 「GPU を同時に使っても壊れない」ことは断定しない。上記は競合を減らす規則であり、OOM は必ず起きうる前提で retryable にしている（§6）。
@@ -171,14 +171,14 @@ GPU（CUDA / Metal）を握るのは STT ワーカープロセスだけとし、
 ```mermaid
 sequenceDiagram
     participant U as 利用者
-    participant CLI as minutes-local CLI
+    participant CLI as CLI（minutes_local）
     participant HW as HW Detector
     participant DB as SQLite
     participant API as FastAPI
     participant POOL as STT Pool
     participant OL as Ollama
 
-    U->>CLI: minutes-local serve
+    U->>CLI: python -m minutes_local serve
     CLI->>DB: open + migrate（schema_version 確認）
     CLI->>HW: detect()
     HW-->>CLI: capabilities（gpu / vram / cpu / 推奨モデル）
@@ -218,12 +218,12 @@ Phase 1 §5 に加えて、Phase 2 で新たに「断定しない」事項。
 
 | 順 | 検出項目 | 方法 | 失敗時 |
 | --- | --- | --- | --- |
-| 1 | CUDA GPU | `ctranslate2.get_cuda_device_count()` と `torch.cuda`（torch がある場合のみ）。VRAM は `nvidia-smi --query-gpu=memory.total` の出力を解析 | `gpu.available=false` |
+| 1 | CUDA GPU | `ctranslate2.get_cuda_device_count()` と `torch.cuda`（torch がある場合のみ）。VRAM は `nvidia-smi` の出力のうち、推論に使う GPU（CUDA の論理デバイス 0）の行のもの。`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ずに全部の GPU を並べるので、UUID か `CUDA_DEVICE_ORDER=PCI_BUS_ID` の番号で対応を取る。どちらの指定も無ければ、どの GPU も同じ容量のときだけその値を使う。それ以外（MIG・一致しない UUID を含む）は不明にする（詳細設計 server §9） | `gpu.available=false` |
 | 2 | Apple Silicon | `platform.machine() == "arm64"` かつ macOS。統合メモリのため `vramBytes` は「物理メモリの 50%」を暫定値とし、`gpu.name="apple-silicon"` を返す | 同上 |
 | 3 | CPU コア数 | `os.cpu_count()`（物理コアが取れる場合は物理コア） | 1 |
 | 4 | 物理メモリ | `psutil.virtual_memory().total` | 0（区分 CPU 小） |
 | 5 | 空きディスク | `shutil.disk_usage(dataDir).free` | 0 |
-| 6 | Ollama 到達性 | `GET http://127.0.0.1:11434/api/tags`、タイムアウト 2 秒 | `llmModel=null` |
+| 6 | Ollama 到達性 | `GET http://127.0.0.1:11434/api/tags`、タイムアウト 2 秒（接続から応答の全体まで） | `llmModel=null` |
 | 7 | モデルファイル | `{dataDir}/models/whisper/{name}/` の存在。Ollama のモデルは `/api/tags` の一覧 | 未配置は候補から除外 |
 
 検出結果は `capabilities`（Phase 1 §7 の `LocalBackendCapabilities`）として `/v1/health` で返す。Phase 2 では次を追加する。
@@ -695,7 +695,7 @@ v4.0 §50〜§51 をローカルの障害種別に読み替える。
 
 | `error_class` | 発生源 | retryable | 追加動作 |
 | --- | --- | --- | --- |
-| `OOM` | CUDA OOM・メモリの確保の失敗（文言がそれを名指しするものだけ。cuBLAS のほかの失敗やライブラリが無いことは含めない）、Ollama 5xx（メモリ） | yes | STT：会議単位でモデルを 1 段ダウングレード（§7.3）。LLM：`num_ctx` を半減、次に 1 段小さいモデル |
+| `OOM` | CUDA OOM・メモリの確保の失敗（文言がそれを名指しするものと、Python の `MemoryError`（文言が空のことが多いので型で見る）だけ。cuBLAS のほかの失敗やライブラリが無いことは含めない）、Ollama 5xx（メモリ） | yes | STT：会議単位でモデルを 1 段ダウングレード（§7.3）。LLM：`num_ctx` を半減、次に 1 段小さいモデル |
 | `MODEL_MISSING` | モデル未配置 | yes（無期限） | `next_run_at = now + 5min`。`attempts` は増やさない。UI に「モデルを配置してください」 |
 | `PROVIDER_UNREACHABLE` | Ollama 未起動 | yes（無期限） | 同上 |
 | `TIMEOUT` | STT / LLM が上限時間を超過。VAD・STT の音声の読み取り（イベントループの外のスレッドで行う）が上限（30 秒）を超えたときも同じで、無事か分からないので Chunk を missing にしない（詳細設計 server §20 `_read_off_loop`）。読み取りの枠が止まった読み取りで埋まり、読み取りを始めなかったときも `TIMEOUT` として記録する | yes | backoff。枠が無く読み取りを始めなかったときは `next_run_at = now + 5min` で、`attempts` は増やさない（ファイルを読んでいないので、無事なファイルのジョブを回数切れの `failed` にしない。詳細設計 server §11 `ReadSlotBusyError`）。例外は STT が Overlap に使う前の Chunk の読み取りで、打ち切り・枠が無いときとも待たず、再試行にもせず、Overlap なしで続ける（§10.3。詳細設計 server §20 `handle_transcribe`） |
@@ -724,6 +724,8 @@ flowchart LR
 | `transcribe_chunk` 完了 → `merge_transcript` | `SELECT COUNT(*) FROM audio_chunks WHERE meeting_id=? AND stt_status NOT IN ('completed','skipped')` が 0 | §57〜§60 |
 | `merge_transcript` 完了 → `synthesize_minutes` | 即時。ただし §5.2 の排他規則で lease は STT 完了後 | §61 |
 | いずれかが `failed` | 後続を生成しない。`transcribe_chunk` の失敗は UI で「失敗 Chunk を再試行 / 除外して生成」を選ばせる。`vad_chunk` と `merge_transcript` の失敗は再試行のみで、除外の対象ではない（`exclude-failed` が取り消すのは `transcribe_chunk` の `failed` ジョブだけ。詳細設計 §14）。例外：結果をコミットした後に `failed` で確定した `vad_chunk` は、全 Chunk が終わっていれば `merge_transcript` を生成する（後に生成する完了が無く、会議が止まるため） | §97〜§98 |
+
+待機中の `merge_transcript` は、後から受け付けた無音 Chunk の手動 STT（§13.2）が終わる（または除外される）まで始めない。始めると、その Chunk を欠いた版を公開する（詳細設計 server §13）。
 
 「除外して生成」は確定後の会議だけで受け付ける（録音中に通すと、Chunk がまだ無い会議に merge が作られて確定済みに進み、以後の Chunk を保存できない）。選んだ場合、`failed` の `transcribe_chunk` を `cancelled` にし、`audio_chunks.stt_status='failed'` のまま `merge_transcript` を生成する。要約の入力には「この区間は文字起こしに失敗しました」を明示的に挿入する（v4.0 §98：AI に黙って欠落データを渡さない）。
 
@@ -917,9 +919,9 @@ COMMIT;
 
 ローカル LLM のコンテキスト長は 4k〜32k トークン程度であり、2 時間会議の transcript（日本語で 3〜5 万文字）は収まらないことがある。方針は Map-Reduce とする。
 
-1. transcript を `num_ctx` の 60% 以内に収まる時間窓に分割（発話境界で切る）
+1. transcript を、`num_ctx` から出力の分（2,048）を除いた残りの 60% 以内に収まる時間窓に分割（発話境界で切る）。長さは、文字の種類ごとの多めの見積もりでトークンに直して比べる（日本語は 1 文字で 1 トークンと数える。詳細設計 server §19.5 `estimate_tokens`）
 2. 各窓で「窓内の要約 + 決定事項 + アクションアイテム」を `MeetingSummary` と同じスキーマで生成（Map）
-3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds`・`quote`・`evidenceSpan` は Map 段階の値を保持させる。Reduce の入力も指示文を含めて予算に収め、全部が入らなければ、収まる組ごとに段階を分けて統合する。どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ（超えて送ると Ollama が入力を黙って切り、前の区間の決定事項が消える。詳細設計 server §19.5）
+3. 窓ごとの結果を連結し、再度 LLM に「統合」させる（Reduce）。`sourceSegmentIds`・`quote`・`evidenceSpan` は Map 段階の値を保持させる。Reduce の入力も指示文を含めて予算に収め、全部が入らなければ、収まる組ごとに段階を分けて統合する。どの 2 つも 1 回に入らなければ LLM を通さずにつなぐ（1 区間の項目が多い会議で起きる。重複の統合と全体の要約文の書き直しは行われない。超えて送ると Ollama が入力を黙って切り、前の区間の決定事項が消える。詳細設計 server §19.5）
 4. Reduce の出力に対して §12.5 の検証を行う
 
 窓が 1 つで済む会議は Map = 最終出力とし Reduce を省く。分割数は `meeting_summary_versions.validation_json` に記録する。
@@ -1281,10 +1283,10 @@ minutes_local/
 
 | パッケージング | 内容 |
 | --- | --- |
-| 配布 | `pipx install minutes-local`（PyPI または wheel ファイル）。GPU 向けは `minutes-local[cuda]` extra で CTranslate2 の CUDA ビルドを引く |
+| 配布 | `pipx install minutes-local`（PyPI または wheel ファイル）。配布するときに、`pyproject.toml` へ `[build-system]` と `[project.scripts]`（`minutes-local` コマンド）を合わせて足す。それまでの起動は `python -m minutes_local`（`[build-system]` が無いと `uv` はコマンドを入れない。詳細設計 server §1.2）。GPU 向けは `minutes-local[cuda]` extra で CTranslate2 の CUDA ビルドを引く |
 | Python | 3.11 以上。Windows では 3.11.10 以上（3.12 系は 3.12.4 以上、3.13 系は先行版の 3.13.0b1 以上）が要り、それより前の版（先行版の 3.11.10rc1・3.12.4rc1・3.13.0a1〜a6 を含む。版の番号は正式版と同じなので、リリースレベルで見分ける）ではどのコマンドもデータディレクトリに触れずに終了コード 2 で終わる（`require_windows_mkdir_acl`）。Windows の `mkdir(mode=0o700)` が新しいデータディレクトリを作成の瞬間から現在のユーザーと管理者だけに開く ACL にするのがこの版からで（CVE-2024-4030）、それより前は mode を無視して親の ACL を継承し、`restrict_to_current_user` で締めるまでの間、他の利用者から開ける。ただし英語以外の Windows では、3.13.0b1 の `mkdir(mode=0o700)` が ACL の作成に失敗して `OSError`（WinError 1332）を投げ、新しいデータディレクトリを確実には作れないので、3.13.0b2 以上を勧める（gh-118773。3.13.0b2 で修正された。ACL を締めないまま作るのではなく作成が失敗するので、`require_windows_mkdir_acl` は 3.13.0b1 を断らない。3.11・3.12 の境目と英語の Windows はこのまま）。Windows 以外は mode が効くので版を問わない（`requires-python` で上げると、修正を版を変えずに取り込むディストリビューションの Python まで締め出す。詳細設計 server §22） |
 | 主要依存 | fastapi, uvicorn, faster-whisper, onnxruntime（Silero）, httpx（Ollama）, psutil |
-| 起動 | `minutes-local serve`。初回は `minutes-local doctor` でハードウェア・モデル配置・Ollama 到達性を診断 |
+| 起動 | `python -m minutes_local serve`。初回は `python -m minutes_local doctor` でハードウェア・モデル配置・Ollama 到達性を診断 |
 | 静的ファイル | ブラウザアプリのビルド成果物を同梱し `GET /` で配信する（Phase 1 §4.3 の Cookie 方式が使える） |
 
 ---
@@ -1477,7 +1479,7 @@ v4.0 §69〜§72 をそのまま継承する。ローカル版で変わるのは
 | --- | --- | --- |
 | サーバー側 WAV ファイルの欠損（ディスク障害・誤削除） | finalize 検証で `save_status='missing'`、STT は `INVALID_AUDIO` | ブラウザ IndexedDB に Blob が残っていれば（Phase 1 §26 の 24 時間保持内）、`GET /chunks` の `missing` を見て自動再送する「逆同期」 |
 | `minutes.sqlite` の破損 | 起動失敗 | 起動時に `PRAGMA integrity_check`。失敗時は `{dataDir}/backups/` の直近バックアップから復元。バックアップは `completed` 遷移ごとに `VACUUM INTO` で作成 |
-| `audio_chunks` 行の欠損（ファイルはある） | 該当 Chunk が STT されない | `{dataDir}/recordings/` を走査し、`meeting.json` と WAV ヘッダから `audio_chunks` を再構築する `minutes-local doctor --rebuild` |
+| `audio_chunks` 行の欠損（ファイルはある） | 該当 Chunk が STT されない | `{dataDir}/recordings/` を走査し、`meeting.json` と WAV ヘッダから `audio_chunks` を再構築する `python -m minutes_local doctor --rebuild` |
 | Phase 1 §29 の Blob 保持期間 | 既定 24 時間 | 逆同期の実績を見て延長・短縮を判断 |
 
 ---

@@ -76,6 +76,23 @@ def chunk_relative_path(meeting_id: str, source: str, sequence_no: int) -> str:
     return f"recordings/{meeting_id}/{source}/{sequence_no:06d}.wav"
 
 
+def sync_fd(fd: int) -> None:
+    """fd の内容を、電源断でも失われないところまで書き出す。
+
+    macOS の fsync は、記憶装置の書き込みキャッシュに渡すところまでしか待たない（man 2 fsync）。その先は F_FULLFSYNC で頼む。
+    頼めないファイルシステム（ネットワーク共有など）では fsync までで成功とする。書き出しそのものの失敗は、どちらも呼び出し側へ上げる
+    """
+    os.fsync(fd)
+    if sys.platform != "darwin":
+        return
+    import fcntl      # Windows には無い
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOTTY):
+            raise
+
+
 def sync_directories(leaf: Path, top: Path) -> None:
     """leaf から親をたどって top まで（両端を含む。top は leaf の祖先か leaf 自身）のディレクトリを同期する。
 
@@ -88,7 +105,7 @@ def sync_directories(leaf: Path, top: Path) -> None:
     for directory in (leaf, *leaf.parents):
         fd = os.open(directory, os.O_RDONLY)
         try:
-            os.fsync(fd)
+            sync_fd(fd)
         except OSError as e:
             if e.errno not in (errno.EINVAL, errno.ENOTSUP):
                 raise
@@ -112,7 +129,7 @@ def write_atomic(data_dir: Path, relative_path: str, data: bytes) -> Path:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())
+            sync_fd(f.fileno())
         os.replace(part, final)
     except BaseException:
         Path(part).unlink(missing_ok=True)

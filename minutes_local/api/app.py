@@ -85,9 +85,14 @@ def create_app(ctx: AppContext, token: str) -> FastAPI:
     return app
 
 
+def _same_token(candidate: str, token: str) -> bool:
+    """バイト列で比べる。hmac.compare_digest は ASCII でない str に TypeError を投げ、認証の前に 500 になる。"""
+    return hmac.compare_digest(candidate.encode("utf-8"), token.encode("utf-8"))
+
+
 def _check_token(request: Request, token: str) -> bool:
     header = request.headers.get("authorization", "")
     if header.startswith("Bearer "):
-        return hmac.compare_digest(header[7:].strip(), token)
+        return _same_token(header[7:].strip(), token)
     cookie = request.cookies.get("minutes_token")
-    return cookie is not None and hmac.compare_digest(cookie, token)
+    return cookie is not None and _same_token(cookie, token)

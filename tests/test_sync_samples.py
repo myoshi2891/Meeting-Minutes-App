@@ -41,6 +41,20 @@ async def test_drift_samples_are_stored_and_aggregated(client: httpx.AsyncClient
     assert again == detail["syncDriftMs"]
 
 
+async def test_drift_difference_beyond_float_does_not_break_the_meeting(client: httpx.AsyncClient) -> None:
+    """どちらも有限の値でも、差は無限大になりうる。JSON にできず会議の詳細が 500 になるので、集計から除く。"""
+    # Arrange: 0 番の組だけ、差が float の範囲を超える
+    await create_meeting(client)
+    for seq, mic, system in ((0, 1e308, -1e308), (1, 5.0, 3.0)):
+        for source, drift in (("mic", mic), ("system", system)):
+            assert (await put_chunk(client, "m-1", seq, sine_pcm(30), source=source, meta=_meta(seq, source, drift))).status_code == 201
+    # Act
+    detail = await client.get("/v1/meetings/m-1")
+    # Assert
+    assert detail.status_code == 200
+    assert detail.json()["syncDriftMs"] == {"p95": 2.0, "p99": 2.0}
+
+
 async def test_missing_drift_field_is_ignored_not_rejected(client: httpx.AsyncClient, ctx: AppContext) -> None:
     """Phase 1 クライアントは frameClockDriftMs を送らない。422 にせず行も作らない（§2 の後方互換）。"""
     await create_meeting(client)

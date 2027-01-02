@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import errno
 import json
 import logging
@@ -18,11 +19,14 @@ import stat
 import subprocess
 import sys
 import threading
+import types
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import anyio
 import httpx
 import pytest
 from fastapi import Request
@@ -34,7 +38,7 @@ from minutes_local.bootstrap import (acquire_data_dir_lock, bind_listen_socket, 
 from minutes_local.config import Settings
 from minutes_local.db import repo
 from minutes_local.db.models import AudioChunk
-from minutes_local.jobs import pipeline
+from minutes_local.jobs import handlers, pipeline
 from minutes_local.jobs.context import AppContext
 from minutes_local.jobs.runner import JobRunner
 from minutes_local.llm.fake_provider import FakeSummaryProvider
@@ -68,6 +72,20 @@ async def _raw_put(client: httpx.AsyncClient, *, meeting_id: str = "m-1", seq: i
 
 
 # ---- CORS とエラー応答の形（Phase 1 §12） ----
+
+@pytest.mark.parametrize("headers", [
+    {"Authorization": b"Bearer \xe9"}, {"Cookie": b"minutes_token=\xe9"}, {"Cookie": rb'minutes_token="\303\251"'},
+], ids=["bearer", "cookie", "escaped-cookie"])
+async def test_non_ascii_credentials_are_rejected_not_an_error(ctx: AppContext, headers: dict[str, bytes]) -> None:
+    """ASCII でないトークンも、ただの不一致として 401 にする。hmac.compare_digest は ASCII でない str に TypeError を投げ、認証の前に 500 になる。"""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(ctx, TOKEN)), base_url=BASE) as c:
+        denied = await c.get("/v1/meetings", headers=headers)
+        health = await c.get("/v1/health", headers=headers)
+    assert denied.status_code == 401
+    assert denied.json()["code"] == "UNAUTHORIZED"
+    assert health.status_code == 200
+    assert "capabilities" not in health.json()
+
 
 async def test_preflight_is_answered_without_token_for_dev_origin_only(ctx: AppContext) -> None:
     app = create_app(ctx, TOKEN)
@@ -860,6 +878,147 @@ async def test_stalled_storage_does_not_hold_the_write_lock_or_acknowledge(clien
     assert again.status_code == 200
 
 
+@pytest.mark.parametrize("operation", ["create", "store", "repair", "finalize"])
+async def test_stalled_write_does_not_block_the_server(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    """録音と meeting.json の書き込みはイベントループの外で行う。ループで書くと、止まった記憶装置（取り外し中など）で、読み取りの API・SSE まで止まる。"""
+    # Arrange: 書き込みが、一時ファイルを最終の名前へ置き換えるところで止まる
+    if operation != "create":
+        await client.post("/v1/meetings", json=MEETING)
+    if operation in ("repair", "finalize"):
+        assert (await _raw_put(client)).status_code == 201
+    if operation == "repair":
+        (recording_dir(ctx, "m-1") / "mic/000000.wav").unlink()
+    resume, writing, written = threading.Event(), threading.Event(), threading.Event()
+    real_replace = os.replace
+
+    def stalled(src: str, dst: str | Path) -> None:
+        writing.set()
+        resume.wait(timeout=2)
+        real_replace(src, dst)
+        written.set()
+    monkeypatch.setattr(os, "replace", stalled)
+    send = {"create": lambda: client.post("/v1/meetings", json=MEETING), "finalize": lambda: finalize(client, "m-1", mic=1)}.get(operation, lambda: _raw_put(client))
+    task = asyncio.create_task(send())
+    try:
+        await _wait_until(writing.is_set)
+        # Act: 書き込みの途中で、別の要求に答えられる
+        listed = await asyncio.wait_for(client.get("/v1/meetings"), timeout=1)
+        # Assert: 書き終わるまで、書き込みロックは手放さない（会議の削除と入れ替わらない）
+        assert listed.status_code == 200
+        assert not written.is_set()
+        assert ctx.db._lock.locked()
+    finally:
+        resume.set()
+        response = await asyncio.wait_for(task, 5)
+    assert response.status_code in (200, 201)
+    assert written.is_set()
+
+
+async def test_cancelled_put_keeps_the_write_lock_until_its_write_ends(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """要求が打ち切られても、始まった書き込みのスレッドは止められない。終わるまでロックを持つ。先に手放すと、その間に削除した会議の録音を、
+    後からの rename が作り直す。"""
+    # Arrange
+    from minutes_local.api import routes_phase1
+    await client.post("/v1/meetings", json=MEETING)
+    resume, writing = threading.Event(), threading.Event()
+
+    def stalled(*args: object) -> Path:
+        writing.set()
+        resume.wait(timeout=5)
+        return write_atomic(*args)  # type: ignore[arg-type]
+    monkeypatch.setattr(routes_phase1, "write_atomic", stalled)
+    putting = asyncio.create_task(_raw_put(client))
+    await _wait_until(writing.is_set)
+    # Act: 何度打ち切っても待つ。その間に来た削除は、書き込みの後になる
+    deleting = asyncio.create_task(delete_meeting(client, "m-1"))
+    for _ in range(3):
+        putting.cancel()
+        await asyncio.sleep(0.01)
+    still_locked = ctx.db._lock.locked() and not deleting.done()
+    resume.set()
+    # Assert
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(putting, 5)
+    assert still_locked
+    assert (await asyncio.wait_for(deleting, 5)).status_code == 204
+    assert not recording_dir(ctx, "m-1").exists()
+
+
+async def test_cancelled_write_is_awaited_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """anyio は、取り消した要求が終わるまで、イベントループの 1 周ごとに取り消しを送り直す。受け取るたびに待ち直すと、書き込みが止まっている間
+    （取り外し中の記憶装置など）ループが空回りし、CPU を使い続ける。"""
+    # Arrange
+    resume, writing = threading.Event(), threading.Event()
+    waits, real_wait = 0, asyncio.wait
+
+    def stalled() -> None:
+        writing.set()
+        resume.wait(timeout=5)
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal waits
+        waits += 1
+        return await real_wait(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "wait", counted)
+    scope = anyio.CancelScope()
+
+    async def write() -> None:
+        with scope:
+            await handlers._write_off_loop(stalled)
+    task = asyncio.create_task(write())
+    await _wait_until(writing.is_set)
+    # Act
+    scope.cancel()
+    await asyncio.sleep(0.1)
+    waits_while_stalled, ended_early = waits, task.done()
+    resume.set()
+    await asyncio.wait_for(task, 5)
+    # Assert: 書き終わるまで待ち、取り消しは終わった後に伝わる
+    assert not ended_early
+    assert waits_while_stalled <= 2
+    assert scope.cancelled_caught
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_meeting_json_is_not_written_for_a_meeting_deleted_after_the_commit(client: httpx.AsyncClient, ctx: AppContext, monkeypatch: pytest.MonkeyPatch,
+                                                                                  recreated: bool) -> None:
+    """確定の控え（meeting.json）はコミットの後に書く。その間に会議が削除されていれば書かない。書くと、消した録音のディレクトリを作り直すか、
+    同じ ID で作り直した会議の控えを前の会議の内容にする。"""
+    # Arrange: 確定のコミットの直後（控えを書く前）に、削除（と作り直し）が終わる
+    await client.post("/v1/meetings", json=MEETING)
+    assert (await _raw_put(client)).status_code == 201
+    real_publish = ctx.events.publish
+    changes: list[asyncio.Task[None]] = []
+    changing: contextvars.ContextVar[bool] = contextvars.ContextVar("changing", default=False)   # 要求が作る子タスクにも引き継がれる
+
+    async def replace_meeting() -> None:
+        changing.set(True)
+        assert (await delete_meeting(client, "m-1")).status_code == 204
+        if recreated:
+            assert (await client.post("/v1/meetings", json={**MEETING, "title": "次の会議"})).status_code == 201
+
+    def deleted_after_commit(meeting_id: str, event: dict[str, object]) -> None:
+        real_publish(meeting_id, event)
+        if not changes:
+            changes.append(asyncio.create_task(replace_meeting()))
+    monkeypatch.setattr(ctx.events, "publish", deleted_after_commit)
+    lock = ctx.db._lock
+    real_acquire = lock.acquire
+
+    async def acquire_after_the_change() -> bool:
+        if changes and not changing.get():
+            await asyncio.wait({changes[0]}, timeout=5)
+        return await real_acquire()
+    monkeypatch.setattr(lock, "acquire", acquire_after_the_change)
+    # Act
+    r = await finalize(client, "m-1", mic=1)
+    await changes[0]
+    # Assert: 確定はコミット済みなので成功のまま
+    assert r.status_code == 200
+    path = recording_dir(ctx, "m-1") / "meeting.json"
+    assert (json.loads(path.read_text(encoding="utf-8"))["title"] == "次の会議") if recreated else not path.parent.exists()
+
+
 async def test_parallel_reregistrations_do_not_run_out_of_sync_workers(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """登録の再送の同期はロックの外なので重なる。ブラウザが同時に開く接続の数（6 本）までは、枠が足りずに失敗させない。"""
     # Arrange: 6 件の同期が同時に走るまで、どれも終わらない
@@ -917,6 +1076,53 @@ def test_atomic_write_syncs_the_directories_after_the_rename(tmp_path: Path, mon
         write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
         # Assert
         assert events == ["replace", "recordings/m-1/mic", "recordings/m-1", "recordings", "."]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize("unsupported", [None, errno.ENOTSUP, errno.EINVAL, errno.ENOTTY], ids=lambda c: "supported" if c is None else errno.errorcode[c])
+def test_mac_writes_are_flushed_past_the_drive_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsupported: int | None) -> None:
+    """macOS の fsync は、記憶装置の書き込みキャッシュまでしか書き出さない。F_FULLFSYNC まで頼まないと、保存の成功を返した録音が電源断で消えうる。
+    対応していないファイルシステム（ネットワーク共有など）では、fsync までで成功とする。"""
+    # Arrange: Linux でも、macOS として走らせる
+    calls: list[tuple[str, int]] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd: int) -> None:
+        calls.append(("fsync", os.fstat(fd).st_ino))
+        real_fsync(fd)
+
+    def fake_fcntl(fd: int, command: int) -> int:
+        assert command == 51
+        calls.append(("full", os.fstat(fd).st_ino))
+        if unsupported is not None:
+            raise OSError(unsupported, os.strerror(unsupported))
+        return 0
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=fake_fcntl))
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    # Act
+    path = write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
+    # Assert: ファイル → 親からデータディレクトリまでの順に、どれも fsync と F_FULLFSYNC の両方を通す
+    order = [p.stat().st_ino for p in (path, path.parent, tmp_path / "recordings/m-1", tmp_path / "recordings", tmp_path)]
+    assert calls == [(kind, inode) for inode in order for kind in ("fsync", "full")]
+
+
+def test_mac_flush_failure_is_not_reported_as_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き出しそのものの失敗（I/O エラー）は、対応していないのとは違うので隠さない。"""
+    def broken(_fd: int, _command: int) -> int:
+        raise OSError(errno.EIO, "Input/output error")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=broken))
+    with pytest.raises(OSError):
+        write_atomic(tmp_path, "recordings/m-1/mic/000000.wav", b"x")
+    assert list(tmp_path.rglob("*.wav")) == []
+    assert list(tmp_path.rglob("*.part")) == []
+
+
+def test_checkpoints_are_flushed_past_the_drive_cache(ctx: AppContext) -> None:
+    """録音を消す前の、行の削除の書き出し（flush_commits のチェックポイント）も同じ。"""
+    with ctx.db.read() as conn:
+        assert conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
 
 
 def _directory_sync(monkeypatch: pytest.MonkeyPatch, code: int | None) -> list[int]:
@@ -1222,6 +1428,58 @@ def test_acquire_data_dir_lock_allows_only_one_server(tmp_path: Path) -> None:
     again = acquire_data_dir_lock(data_dir)
     assert again is not None
     os.close(again)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+@pytest.mark.parametrize("entry", ["lock", "context"])
+async def test_new_data_dir_is_synced_into_its_parents(settings: Settings, stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider,
+                                                       monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry: str) -> None:
+    """データディレクトリを作ったら、それを載せている親も同期する。しないと、保存の成功を返した録音ごと、電源断でディレクトリが消えうる
+    （write_atomic が同期するのはデータディレクトリまで）。前の起動が同期に失敗していても、次の起動で同期する。"""
+    # Arrange: 親も無いデータディレクトリ。1 回目の起動は同期に失敗する
+    data_dir = tmp_path / "new" / "minutes"
+
+    async def start() -> None:
+        if entry == "lock":
+            fd = acquire_data_dir_lock(data_dir)
+            assert fd is not None
+            os.close(fd)
+            return
+        c = await build_context(replace(settings, data_dir=data_dir), stt_provider=stt_provider, vad_provider=FakeVADProvider(),
+                                llm_provider=llm_provider, hardware=CPU_HW)
+        c.stt.shutdown()
+        c.db.close()
+    with monkeypatch.context() as m:
+        _directory_sync(m, errno.EIO)
+        with pytest.raises(OSError):
+            await start()
+    assert data_dir.is_dir()
+    # Act
+    synced = _directory_sync(monkeypatch, None)
+    await start()
+    # Assert
+    assert {(tmp_path / "new").stat().st_ino, tmp_path.stat().st_ino} <= set(synced)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows はディレクトリを開いて同期できない")
+def test_unreadable_ancestors_do_not_stop_the_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """書き込めない祖先（利用者が読めない /home など）には何も作れないので、同期しない。開こうとすると、起動できなくなる。"""
+    # Arrange: tmp_path より上は、開くことも書くこともできない
+    real_open, real_access = os.open, os.access
+
+    def guarded_open(path: str | os.PathLike[str], *args: object, **kwargs: object) -> int:
+        if Path(path) in tmp_path.resolve().parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+    monkeypatch.setattr(os, "open", guarded_open)
+    monkeypatch.setattr(os, "access", lambda path, mode, **kw: Path(path) not in tmp_path.resolve().parents and real_access(path, mode, **kw))
+    synced = _directory_sync(monkeypatch, None)
+    # Act
+    fd = acquire_data_dir_lock(tmp_path / "data")
+    # Assert
+    assert fd is not None
+    assert tmp_path.stat().st_ino in synced
+    os.close(fd)
 
 
 def _record_created_dir_modes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:

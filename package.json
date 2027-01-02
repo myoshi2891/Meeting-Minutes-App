@@ -15,7 +15,7 @@
     "@types/node": "^22.20.4",
     "fake-indexeddb": "^6.2.5",
     "typescript": "^7.0.2",
-    "vite": "^7.3.7",
+    "vite": "^7.3.8",
     "vitest": "^5.1.0"
   }
 }

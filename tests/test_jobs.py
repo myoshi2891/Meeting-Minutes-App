@@ -7,7 +7,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from minutes_local.jobs.sweeper import resume_finalized, sweep_once
 from minutes_local.llm.fake_provider import FakeSummaryProvider
 from minutes_local.stt.fake_provider import FakeSTTProvider
 from minutes_local.stt.provider import STTRequest, STTSegment
+from minutes_local.vad.fake_provider import FakeVADProvider
 from tests.conftest import create_meeting, delete_meeting, finalize, put_chunk, silence_pcm, sine_pcm
 
 
@@ -1968,26 +1969,16 @@ async def test_chunk_read_unfinished_at_deadline_is_job_timeout(monkeypatch: pyt
             raise OSError("read failed")
         return b"pcm"
 
-    async def finish_read_after_deadline() -> None:
-        release.set()
-        await asyncio.sleep(0.2)   # 読み取りのスレッドが終わり、結果がループへ届くまで待つ
-    real_wait_for = asyncio.wait_for
     real_wait = asyncio.wait
-
-    async def wait_for_then_finish(aw: Awaitable[bytes], timeout: float | None) -> bytes:
-        try:
-            return await real_wait_for(aw, timeout)
-        except TimeoutError:
-            await finish_read_after_deadline()
-            raise
 
     async def wait_then_finish(fs: set[asyncio.Future[bytes]], *, timeout: float | None = None
                                ) -> tuple[set[asyncio.Future[bytes]], set[asyncio.Future[bytes]]]:
         result = await real_wait(fs, timeout=timeout)
-        if result[1]:
-            await finish_read_after_deadline()
-        return result
-    monkeypatch.setattr(handlers.asyncio, "wait_for", wait_for_then_finish)
+        assert result[1] == fs                         # 上限の時点では終わっていない
+        release.set()
+        settled, _ = await real_wait(fs, timeout=5)    # 読み取りのスレッドが終わり、結果がループへ届くまで待つ
+        assert settled == fs
+        return result                                  # 呼び出し側には、上限の時点の結果をそのまま返す
     monkeypatch.setattr(handlers.asyncio, "wait", wait_then_finish)
     try:
         # Act / Assert
@@ -2189,3 +2180,206 @@ async def test_exclusion_before_the_failure_record_is_kept(client: httpx.AsyncCl
         meeting = repo.get_meeting(conn, "m-1")
     assert statuses["transcribe_chunk"] == "cancelled"
     assert meeting is not None and meeting.status == "completed"
+
+
+@pytest.mark.parametrize(("started", "expected"), [(True, "transcribed"), (False, "completed")])
+async def test_expired_summary_returns_the_meeting_to_a_readable_status(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                        monkeypatch: pytest.MonkeyPatch, started: bool, expected: str) -> None:
+    """要約の途中でワーカーが落ちて待機に戻ったら、会議も transcribed に戻す（Runner の後回しと同じ）。summarizing のままだと、走っていない要約を
+    実行中と見せる。始める前（lease しただけ）に落ちた再生成では、会議の状態は変わっていないので触らない。"""
+    # Arrange: 要約まで終えた会議の再生成
+    await _seed(client, 1)
+    await runner.run_until_idle()
+    assert (await client.post("/v1/meetings/m-1/summary/regenerate")).status_code == 202
+
+    async def lost(_ctx: AppContext, _job: Job) -> str | None:
+        raise asyncio.CancelledError
+    if started:
+        losing = JobRunner(ctx, {"synthesize_minutes": lost})
+        with pytest.raises(asyncio.CancelledError):
+            await losing.run_once()
+    async with ctx.db.write() as conn:
+        if not started:
+            assert repo.lease_job(conn, "w-dead", ["synthesize_minutes"], now_ms()) is not None
+        conn.execute("UPDATE processing_jobs SET lease_until = 0 WHERE job_type = 'synthesize_minutes'")
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    # Act
+    assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert
+    with ctx.db.read() as conn:
+        assert repo.get_meeting(conn, "m-1").status == expected
+    assert [e["status"] for e in published if e["type"] == "meeting_status"] == [expected]
+
+
+async def _two_silent_chunks(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """2 つの Chunk が無音と判定され、版 1 の transcript と要約まで終えた会議。手動 STT を受け付けられる。"""
+    ctx.vad = FakeVADProvider(rms_threshold=0.9)
+    await _seed(client, 2)
+    await runner.run_until_idle()
+
+
+async def _transcribe_silent(client: httpx.AsyncClient, seq: int) -> str:
+    r = await client.post(f"/v1/meetings/m-1/chunks/mic/{seq}/transcribe")
+    assert r.status_code == 202
+    return str(r.json()["jobId"])
+
+
+def _merges(ctx: AppContext) -> list[Job]:
+    with ctx.db.read() as conn:
+        return [j for j in repo.list_jobs(conn, "m-1") if j.job_type == "merge_transcript"]
+
+
+@pytest.mark.parametrize("stt_ends", ["retrying", "failed"])
+async def test_waiting_merge_does_not_start_while_a_chunk_is_unfinished(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                        stt_provider: FakeSTTProvider, monkeypatch: pytest.MonkeyPatch, stt_ends: str) -> None:
+    """待機中の merge は、後から受け付けた手動 STT が終わるまで始めない。始めると、その Chunk を欠いた版を公開する。"""
+    # Arrange: 1 つ目の手動 STT で merge が待機に入った後、2 つ目の手動 STT を受け付け、その STT が失敗する
+    await _two_silent_chunks(client, ctx, runner)
+    await _transcribe_silent(client, 0)
+    only_stt = JobRunner(ctx, handlers.HANDLERS)
+    monkeypatch.setattr(only_stt, "allowed_types", lambda: ["transcribe_chunk"])
+    assert await only_stt.run_once()
+    second = await _transcribe_silent(client, 1)
+    assert [j.status for j in _merges(ctx)] == ["pending"]
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = ? WHERE id = ?", (5 if stt_ends == "retrying" else 1, second))
+    stt_provider.fail_first = JobError("stt failed")
+    # Act: 待つ間、merge を取っては戻すことも繰り返さない
+    ran = await runner.run_until_idle(max_jobs=20)
+    # Assert
+    with ctx.db.read() as conn:
+        assert ran == 1
+        assert repo.get_job(conn, second).status == stt_ends
+        assert repo.get_meeting(conn, "m-1").transcript_version == 1
+    # Act / Assert: STT が終われば、両方の Chunk を載せて 1 回だけ版を上げる
+    if stt_ends == "failed":
+        assert (await client.post(f"/v1/jobs/{second}/retry")).status_code == 200
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET next_run_at = 0")
+    await runner.run_until_idle()
+    transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+
+
+async def test_excluding_the_unfinished_chunk_lets_the_waiting_merge_start(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                           stt_provider: FakeSTTProvider, monkeypatch: pytest.MonkeyPatch) -> None:
+    """待っていた merge は、失敗した Chunk を利用者が除外すれば進む（除外は merge を作り直さない。待機の行が既にある）。"""
+    # Arrange
+    await _two_silent_chunks(client, ctx, runner)
+    await _transcribe_silent(client, 0)
+    only_stt = JobRunner(ctx, handlers.HANDLERS)
+    monkeypatch.setattr(only_stt, "allowed_types", lambda: ["transcribe_chunk"])
+    assert await only_stt.run_once()
+    second = await _transcribe_silent(client, 1)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET max_attempts = 1 WHERE id = ?", (second,))
+    stt_provider.fail_first = JobError("stt failed")
+    await runner.run_until_idle()
+    # Act
+    assert (await client.post("/v1/meetings/m-1/jobs/exclude-failed")).json()["excluded"] == 1
+    await runner.run_until_idle()
+    # Assert
+    transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0}
+
+
+async def test_leased_merge_waits_for_a_chunk_requested_before_it_writes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner) -> None:
+    """lease した後・書き込む前に手動 STT を受け付けた merge は、その Chunk を欠いた版を書かずに待機へ戻る。"""
+    # Arrange
+    await _two_silent_chunks(client, ctx, runner)
+    await _transcribe_silent(client, 0)
+    real_merge = handlers.HANDLERS["merge_transcript"]
+    requested = False
+
+    async def request_then_merge(c: AppContext, job: Job) -> str | None:
+        nonlocal requested
+        if not requested:
+            requested = True
+            await _transcribe_silent(client, 1)
+        return await real_merge(c, job)
+    racing = JobRunner(ctx, {**handlers.HANDLERS, "merge_transcript": request_then_merge})
+    # Act
+    await racing.run_until_idle()
+    # Assert: 版は 1 回だけ上がり、両方の Chunk が載る。試行回数も使わない
+    transcript = (await client.get("/v1/meetings/m-1/transcript")).json()
+    assert requested
+    assert transcript["transcriptVersion"] == 2
+    assert {s["chunkSequenceNo"] for s in transcript["segments"]} == {0, 1}
+    assert [(j.status, j.attempts) for j in _merges(ctx)] == [("completed", 1)]
+
+
+async def test_removing_the_merge_without_a_replacement_publishes_the_whole_list(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """STT の完了が終わった merge の行を消し、ほかの Chunk を待つので作り直せないときは、今の全件を流す。流さないと、消えた merge が画面に残る。"""
+    # Arrange: merge の実行中に 2 つの手動 STT を受け付け（実行中の merge は消せない）、その merge が終わる
+    await _two_silent_chunks(client, ctx, runner)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'processing' WHERE job_type = 'merge_transcript'")
+    for seq in range(2):
+        await _transcribe_silent(client, seq)
+    async with ctx.db.write() as conn:
+        conn.execute("UPDATE processing_jobs SET status = 'completed' WHERE job_type = 'merge_transcript'")
+    [merge] = _merges(ctx)
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    # Act: 1 つ目の STT だけが終わる
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["transcribe_chunk"])
+    assert await runner.run_once()
+    # Assert
+    assert _merges(ctx) == []
+    lists = [[j["id"] for j in e["jobs"]] for e in published if e["type"] == "jobs"]
+    assert len(lists) == 1
+    assert merge.id not in lists[0]
+    assert len(lists[0]) == 5          # vad 2 件・STT 2 件・要約
+
+
+@pytest.mark.parametrize("ended_by", ["failure", "lease-expired"])
+async def test_failed_merge_removed_without_a_replacement_publishes_the_whole_list(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                                  stt_provider: FakeSTTProvider, monkeypatch: pytest.MonkeyPatch,
+                                                                                  ended_by: str) -> None:
+    """failed になった merge の行を入れ替え待ちの撮り直しのために消しても、ほかの Chunk を待つので作り直せないことがある。失敗を流した後に
+    今の全件も流す。流さないと、もう無い merge が失敗のまま画面に残り、再試行もできない。"""
+    # Arrange: merge の間に撮り直しが置かれ、別の Chunk の STT がまだ残っている
+    leased = await _stage_retry_while_merge_runs(client, ctx, runner, stt_provider, commit_merge=False)
+    async with ctx.db.write() as conn:
+        [chunk] = repo.list_chunks(conn, "m-1")
+        repo.upsert_chunk(conn, chunk.model_copy(update={"id": "c-waiting", "sequence_no": 1, "stt_status": "queued"}))
+        merge = repo.get_job(conn, leased.id)
+    assert merge is not None
+    runner.owner = "w-merge"
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(ctx.events, "publish", lambda _meeting_id, event: published.append(event))
+    # Act
+    if ended_by == "failure":
+        await runner._on_failure(merge, JobError("merge crashed"), 0)
+    else:
+        assert await sweep_once(ctx.db, ctx.events) == 1
+    # Assert: 失敗 → 全件の順
+    assert _merges(ctx) == []
+    seen = [(e["type"], [j["id"] for j in e["jobs"]] if e["type"] == "jobs" else e["job"]["id"]) for e in published if e["type"] in ("job", "jobs")]
+    with ctx.db.read() as conn:
+        assert seen == [("job", merge.id), ("jobs", [j.id for j in repo.list_jobs(conn, "m-1")])]
+
+
+async def test_downgrade_advances_updated_at_of_the_waiting_jobs_it_changes(client: httpx.AsyncClient, ctx: AppContext, runner: JobRunner,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """モデルを落としたときの一括更新も updated_at を進める。進めないと、落とす前に読んだ一覧と区別できず、後から届いた古い応答が画面の新しいモデルを戻す。"""
+    # Arrange: 2 件目は待機中
+    await _seed(client, 2)
+    monkeypatch.setattr(runner, "allowed_types", lambda: ["vad_chunk"])
+    await runner.run_until_idle()
+    async with ctx.db.write() as conn:
+        running = repo.lease_job(conn, runner.owner, ["transcribe_chunk"], now_ms())
+        assert running is not None
+        conn.execute("UPDATE processing_jobs SET updated_at = ? WHERE status = 'pending'", (now_ms() + 3_600_000,))
+        [before] = [j for j in repo.list_jobs(conn, "m-1") if j.status == "pending"]
+    # Act
+    await runner._on_failure(running, OOMError("out of memory"), 0)
+    # Assert
+    with ctx.db.read() as conn:
+        after = repo.get_job(conn, before.id)
+    assert (before.model_name, after.model_name) == ("small", "base")
+    assert after.updated_at == before.updated_at + 1
