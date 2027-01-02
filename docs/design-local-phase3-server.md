@@ -134,7 +134,7 @@ Phase 2 では `settings.language` が `ja` / `en` / `auto` で、`auto` は「�
 * 起動時 `PRAGMA integrity_check`。`ok` 以外なら、壊れたファイルを `minutes.sqlite.corrupt-{epoch}` に退避し、**検査に通る最も新しいバックアップ**を復元して開く（最新が壊れている・このアプリのスキーマ（`schema_version`）を持たなければ 1 つ古いものへ下がる）。使えるバックアップが 1 つもなければ**空の DB で起動する**（起動を止めない。サーバーが動いていなければブラウザは Chunk を送れない）
 * 復元の直後に、録音ファイルから DB にない会議と Chunk を作り直す（下の rebuild と同じ処理を `build_context` が自動で行う）。バックアップより後に録音した会議は DB にないが、ファイルは残っているためである。作り直した会議は transcript から処理し直す。バックアップより後の要約とノートは失われる。バックアップより後に行った手動の文字起こし（無音と判定した Chunk の手動 STT。`POST .../chunks/{source}/{sequenceNo}/transcribe`）も失われ、その Chunk は `skipped` のまま残る（バックアップの時点で STT の前なら、処理し直しで再び `skipped` になる）。手動の STT はもう一度実行する。起動時に、復元元と作り直した件数を標準エラーに警告として出す（黙って古い状態に戻さない）
 * `doctor --rebuild`：`recordings/` を走査し、`meeting.json`（finalize 時に書く。Phase 1 §13 の規約を Phase 3 で実装）と WAV/FLAC ヘッダから `meetings` / `audio_chunks` の欠損行を再構築する。既存行は上書きしない。会議の削除の途中で退けた録音（`recordings/.deleted/`。Phase 2 §10.4）は、走査の前に、会議の行が残っていれば元へ戻す。戻す先に別の録音があれば、同じ世代だと確かめられたときだけ合わせる。行が無ければ会議として復元せず、録音はそのまま残す（消すのは次の `serve`。`rebuild` は書き込みトランザクションの中で動くので、行の削除がディスクに残ったことを確かめられない）。**serve が動いているデータディレクトリには実行しない**（ロックが取れなければ終了コード 1。同じ Chunk の行を 2 つのプロセスが作り合う）
-* 録り直した会議との区別：会議を削除して同じ ID で録り直した後に、DB を削除の前のバックアップに戻すと、行は前の世代に戻るのに、`recordings/{userId}/{meetingId}/` には後の世代の録音がある。rebuild は、控えの世代（`meeting.json` の `generation`）が行と違うディレクトリと、退けた録音を同じ世代だと確かめられずに戻せなかった会議のディレクトリからは、行に Chunk も確定の状態も足さず、ファイルも動かさない（足すと 2 つの録音が 1 つの会議に混ざる）。行の Chunk は、内容が合わないものが `missing` になる。ディレクトリを `RebuildReport.other_recordings` に入れ、起動時の復旧の警告と `doctor --rebuild` の出力が手順を示す：古い会議を画面で削除し（後の録音は消えない。Phase 2 §10.4）、サーバーを止めて `doctor --rebuild` を実行すると、後の録音が会議として戻る。後の録音が古い会議と同じ内容を含むとき（ブラウザが同じ録音を送り直した）は、どちらの録音かを決められないので、削除は `500` で断られる。そのときは、サーバーを止めてディレクトリを `recordings/` の外（`{dataDir}` の直下。`backups/`・`tmp/` の下は避ける）へ移し、起動して古い会議を削除し、サーバーを止めてディレクトリを戻してから `doctor --rebuild` を実行する。何も動かしていないので、元の DB に戻せば元の状態に戻る。**どちらを残すかは自動で決めない**（古い行を消すと、その要約とノートも失われる）
+* 録り直した会議との区別：会議を削除して同じ ID で録り直した後に、DB を削除の前のバックアップに戻すと、行は前の世代に戻るのに、`recordings/{userId}/{meetingId}/` には後の世代の録音がある。rebuild は、控えの世代（`meeting.json` の `generation`）が行と違うディレクトリと、退けた録音を同じ世代だと確かめられずに戻せなかった会議のディレクトリからは、行に Chunk も確定の状態も足さず、ファイルも動かさない（足すと 2 つの録音が 1 つの会議に混ざる）。行の Chunk は、内容が合わないものが `missing` になる。ディレクトリを `RebuildReport.other_recordings` に入れ、起動時の復旧の警告と `doctor --rebuild` の出力が手順を示す：サーバーを止めてディレクトリを `recordings/` の外（`{dataDir}` の直下。`backups/`・`tmp/` の下は避ける）へ移し、起動して古い会議を画面で削除し、サーバーを止めてディレクトリを戻してから `doctor --rebuild` を実行すると、後の録音が会議として戻る。**ディレクトリは、削除できなかったときだけでなく、必ず削除の前に移す。** 移さずに削除したときの結果は内容の重なり方で変わり（Phase 2 §10.4 `set_aside`）、後の録音がすべて古い会議に登録済みの内容だと（ブラウザが同じ録音を送り直した）、古い会議の録音とみなされて一緒に消え、削除は `204` で成功する。一部だけ同じなら `500` で断られ、1 つも同じでなければ残る。rebuild は何も動かしていないので、手順を始める前なら、元の DB に戻せば元の状態に戻る。**どちらを残すかは自動で決めない**（古い行を消すと、その要約とノートも失われる）
 * 再構築した会議の状態：`meeting.json` に有効な終了時刻（`endedAtEpochMs`。SQLite INTEGER に収まる 0 以上の整数）があれば `finalized`（確定済み。serve の起動時にジョブを作る）、作成時の控えのまま（終了時刻なし）なら **`recording`** に戻す。確定前の会議を `finalized` にすると、ブラウザが持っている未送信の Chunk の PUT を 409 で断ってしまう（Recording-First）。`recording` に戻せば、Phase 1 の Recovery が残りを送って確定する。`meeting.json` が読めない（無い・壊れている）会議と、終了時刻が不正な値（範囲外・整数でない。控えが壊れた印）の会議も `recording` にする。確定したかが分からず、`finalized` にすると、まだ送信中のブラウザの Chunk を断る（録音を失う側に倒さない）。ブラウザが確定を終えていた会議は `recording` のまま止まり、文字起こしされない（既知の制限。サーバー側に確定を進める経路は無く、利用者の判断を待つ。PROGRESS「次の作業」）。確定前に取ったバックアップから戻した会議は、行が `recording` などの確定前の状態で残る。確定時の控えがあれば、既存の行も `finalized` に進め、欠けている終了時刻などを控えから補う（ブラウザは確定を終えて再送しないので、そのままでは `resume_finalized` が拾わない）
 * 逆同期：`GET /chunks` は `save_status='missing'` の Chunk を `registered=false` で返す（Phase 1 契約の `registered` フィールドの意味の範囲内）。ブラウザ側が IndexedDB の Blob から再 PUT する（client 文書 §6）
 
@@ -6450,19 +6450,19 @@ def _warn_recovery(recovery: Recovery | None, db_path: Path) -> None:
 def _warn_other_recordings(directories: list[str]) -> None:
     """会議の行と違う世代の録音が見つかったことを知らせる（§18）。どちらの録音を残すかは利用者が決めるので、取れる手段を書く。
 
-    古い会議を削除しても、録り直した録音は消えない（storage/deletion.set_aside）。行が無くなれば、rebuild が録音から会議を作り直す。
-    録り直した録音が古い会議と同じ内容を含む（ブラウザが同じ録音を送り直した）と、どちらの録音かを決められず、削除は断られる（500）。
-    そのときは、録音を recordings/ の外へ移している間に古い会議を削除させる
+    録音を recordings/ の外へ移している間に古い会議を削除させ、戻してから rebuild に会議を作り直させる。移すのは、削除に失敗したときだけでなく必ず先：
+    録り直した録音がすべて古い会議に登録済みの内容だと（ブラウザが同じ録音を送り直した）、削除は古い会議の録音とみなして一緒に消し、成功する
+    （storage/deletion.set_aside）。一部だけ同じなら断られ（500）、1 つも同じでなければ残るが、どれに当たるかは利用者には分からない
     """
     if not directories:
         return
     print(f"WARNING: these directories hold a different recording from the meeting with the same ID in the database: {', '.join(directories)}. "
           "This happens when the database was restored from a backup taken before that meeting was deleted and recorded again under the same ID. "
           "No recording was moved, merged or deleted; the restored meeting is listed, but its audio that differs from these files is reported as missing. "
-          "To recover the recording in these directories, delete the restored meeting in the app, stop the server, and run "
-          "`python -m minutes_local doctor --rebuild`. If the app cannot delete it, stop the server, move the directory out of recordings/ "
-          "(directly under <dataDir>, not under backups/ or tmp/), start the server, delete the restored meeting, stop the server, "
-          "move the directory back, and run the same command. "
+          "To recover the recording in these directories, stop the server, move the directory out of recordings/ "
+          "(directly under <dataDir>, not under backups/ or tmp/), start the server, delete the restored meeting in the app, stop the server, "
+          "move the directory back, and run `python -m minutes_local doctor --rebuild`. Always move the directory before deleting the meeting: "
+          "if both recordings contain the same audio, deleting the meeting can delete this recording too. "
           "To go back instead, stop the server and put the original database files back.",
           file=sys.stderr)
 
@@ -9440,8 +9440,9 @@ def _recorded_files(settings: Settings) -> dict[str, bytes]:
 
 
 async def _database_lost_after_the_meeting_was_recorded_again(client3: httpx.AsyncClient, ctx3: AppContext, settings: Settings,
-                                                              monkeypatch: pytest.MonkeyPatch, leftover: bool, freq: float = 880.0) -> tuple[str, str]:
-    """2 件の会議のバックアップの後、会議を削除し、同じ ID で 3 件の録音をして確定した後に、DB が壊れた状態。戻り値は前と後の会議の世代。
+                                                              monkeypatch: pytest.MonkeyPatch, leftover: bool, freq: float = 880.0,
+                                                              count: int = 3) -> tuple[str, str]:
+    """2 件の会議のバックアップの後、会議を削除し、同じ ID で count 件の録音をして確定した後に、DB が壊れた状態。戻り値は前と後の会議の世代。
 
     leftover：前の録音は消し終えず、.deleted に残っている（削除のコミットの後、録音を消すところで失敗した）。
     freq：後の録音の音の高さ。440 なら、初めの 2 件は前の録音と同じ内容になる（ブラウザが同じ録音を送り直した）
@@ -9462,7 +9463,7 @@ async def _database_lost_after_the_meeting_was_recorded_again(client3: httpx.Asy
             m.setattr(deletion.shutil, "rmtree", refuse)
         deleted = await client3.delete("/v1/meetings/m-1", headers={"If-Match": older})
     assert deleted.status_code == (500 if leftover else 204)
-    newer = await record(3, freq)
+    newer = await record(count, freq)
     ctx3.db.close()
     for suffix in ("-wal", "-shm"):
         settings.db_path.with_name(settings.db_path.name + suffix).unlink(missing_ok=True)
@@ -9496,7 +9497,7 @@ async def test_recovery_keeps_recordings_of_two_generations_apart(
         assert c.recovery.rebuilt.other_recordings == ["recordings/local/m-1"]
         cli._warn_recovery(c.recovery, settings.db_path)
         assert "recordings/local/m-1" in capsys.readouterr().err
-        # Act: 案内どおり、古い会議を削除してから作り直す
+        # Act: 案内と違い、ディレクトリを移さずに古い会議を削除してから作り直す（内容が 1 つも重ならなければ、録り直した録音は消えない）
         async with c.db.write() as conn:
             registered = deletion.registered_audio(conn, "m-1")
             repo.delete_meeting(conn, "m-1")
@@ -9517,16 +9518,17 @@ async def test_recovery_keeps_recordings_of_two_generations_apart(
     ctx3.db = Database(settings.db_path)                                                 # fixture の close 用
 
 
-@pytest.mark.parametrize("leftover", [True, False])
+@pytest.mark.parametrize(("leftover", "count"), [(True, 3), (False, 3), (False, 2)])
 async def test_recording_sent_again_with_the_same_audio_is_recovered_by_moving_it_aside(
         client3: httpx.AsyncClient, ctx3: AppContext, settings: Settings, stt_provider: FakeSTTProvider, llm_provider: FakeSummaryProvider,
-        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], leftover: bool) -> None:
-    """後の録音が前と同じ内容を含む（ブラウザが同じ録音を送り直した）と、古い会議の削除は、どちらの録音かを決められずに断られる。
-    案内のもう 1 つの手順（ディレクトリを recordings/ の外へ移してから削除し、戻して作り直す）で、後の録音がそろって戻る。"""
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], leftover: bool, count: int) -> None:
+    """案内の手順（ディレクトリを recordings/ の外へ移してから古い会議を削除し、戻して作り直す）で、後の録音がそろって戻る。
+    後の録音が前と同じ内容を含む（ブラウザが同じ録音を送り直した）と、移さない削除は、一部だけ同じなら断られ、すべて同じなら（count が 2）成功して
+    後の録音も消す。失敗してから移すのでは間に合わないので、案内は必ず先に移させる。"""
     from minutes_local import __main__ as cli
     from tests.conftest import _client_for
     # Arrange
-    older, newer = await _database_lost_after_the_meeting_was_recorded_again(client3, ctx3, settings, monkeypatch, leftover, freq=440.0)
+    older, newer = await _database_lost_after_the_meeting_was_recorded_again(client3, ctx3, settings, monkeypatch, leftover, freq=440.0, count=count)
     before = _recorded_files(settings)
     directory, aside = settings.recordings_dir / "local" / "m-1", settings.data_dir / "m-1.newer"
 
@@ -9539,11 +9541,16 @@ async def test_recording_sent_again_with_the_same_audio_is_recovered_by_moving_i
         settle(c)
         assert c.recovery is not None
         cli._warn_recovery(c.recovery, settings.db_path)
-        assert "If the app cannot delete it" in capsys.readouterr().err
-        # Act / Assert: 削除は断られ、何も動かない。行には、前の会議の 2 件だけがある（内容が同じなので読める）
-        refused = await api.delete("/v1/meetings/m-1", headers={"If-Match": older})
-        assert refused.status_code == 500
-        assert _recorded_files(settings) == before
+        warning = capsys.readouterr().err
+        steps = [warning.find(step) for step in ("move the directory out of recordings/", "delete the restored meeting", "move the directory back",
+                                                 "doctor --rebuild")]
+        assert -1 not in steps and steps == sorted(steps)
+        if count == 3:
+            # Act / Assert: 移さない削除は断られ、何も動かない
+            refused = await api.delete("/v1/meetings/m-1", headers={"If-Match": older})
+            assert refused.status_code == 500
+            assert _recorded_files(settings) == before
+        # Assert: 行には、前の会議の 2 件だけがある（内容が同じなので読める）
         with c.db.read() as conn:
             assert [(chunk.sequence_no, chunk.save_status) for chunk in repo.list_chunks(conn, "m-1")] == [(0, "verified"), (1, "verified")]
         # Act: 案内の手順
@@ -9559,7 +9566,7 @@ async def test_recording_sent_again_with_the_same_audio_is_recovered_by_moving_i
         assert report.other_recordings == []
         assert recovered is not None
         assert recovered.generation == newer
-        assert [(chunk.sequence_no, chunk.save_status) for chunk in recovered_chunks] == [(0, "verified"), (1, "verified"), (2, "verified")]
+        assert [(chunk.sequence_no, chunk.save_status) for chunk in recovered_chunks] == [(seq, "verified") for seq in range(count)]
         assert _recorded_files(settings) == {name: data for name, data in before.items() if not name.startswith(deletion.DELETED_DIR)}
     finally:
         await api.aclose()
