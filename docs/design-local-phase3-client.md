@@ -497,13 +497,13 @@ export class MeetingEventsClient {
         this.deps.onEvent({ type: "summary_version", version: meeting.latestSummaryVersion });
       }
       // ここまでに保留した job・jobs は、これから要求する一覧より古い（サーバーはコミットの後に流し、一覧は要求の後に読む）。一覧の後に流すと、
-      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を読めたら捨てる（読めなければ残し、従来どおり流す）
+      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を渡し終えたら捨てる（読めない・渡した先が投げたときは残し、従来どおり流す）
       const older = this.held?.length ?? 0;
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
-      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
       // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
       this.deps.onEvent({ type: "jobs", jobs: list.jobs });
+      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
