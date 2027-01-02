@@ -1838,7 +1838,7 @@ function errorMessage(error: unknown): string {
 
 # 8. SSE クライアント `src/api/events.ts`
 
-SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンが IndexedDB にある本設計（Phase 1 §4.3）では認証できないためである。自動再接続は失われるので指数バックオフで自前に持ち、接続（応答ヘッダ）の期限と無通信の監視（サーバーの keep-alive 15 秒の 3 回分）を持ち、止まった接続は中断して再接続する。購読前と切断中に取りこぼしたイベントは、初回接続と再接続の `open` のたびに `GET /meetings/{id}` と `GET /jobs` で補完する（基本設計 §14）。補完中に届いた live イベントは保留し、補完の後に届いた順で流す（接続時点の補完の値が、新しい live の値を上書きしないため）。ただし、ジョブの一覧を要求するより前に保留した `job`・`jobs` は、読んだ一覧より古いので流さずに捨てる（流すと、古い全件が、その後に作られたジョブを画面から消す）。一覧を要求した後・応答の前に届いた分は、下の規則で並べる。補完が終わらないうちに再接続したら、前の接続の保留は新しい補完を始める前に流す（捨てると補完に含まれない `progress` や、新しい補完も失敗したときの status を失う）。バックオフは応答ヘッダ（200）だけでは初期値へ戻さず、`SSE_STABLE_MS`（30 秒）切れずに続き、その間にデータ（keep-alive を含む）を 1 回以上受け取った接続の後で戻す（200 を返してすぐ切れるサーバーに 1 秒間隔で再接続し続けない）。
+SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエストヘッダを付けられず、トークンが IndexedDB にある本設計（Phase 1 §4.3）では認証できないためである。自動再接続は失われるので指数バックオフで自前に持ち、接続（応答ヘッダ）の期限と無通信の監視（サーバーの keep-alive 15 秒の 3 回分）を持ち、止まった接続は中断して再接続する。購読前と切断中に取りこぼしたイベントは、初回接続と再接続の `open` のたびに `GET /meetings/{id}` と `GET /jobs` で補完する（基本設計 §14）。補完中に届いた live イベントは保留し、補完の後に届いた順で流す（接続時点の補完の値が、新しい live の値を上書きしないため）。ただし、ジョブの一覧を要求するより前に保留した `job`・`jobs` は、読んだ一覧より古いので流さずに捨てる（流すと、古い全件が、その後に作られたジョブを画面から消す）。捨てるのは一覧を `onEvent` に渡し終えた後で、`onEvent` が投げたら捨てずに流し、補完を取り直す（先に捨てると、一覧も保留した分も画面に届かない）。一覧を要求した後・応答の前に届いた分は、下の規則で並べる。補完が終わらないうちに再接続したら、前の接続の保留は新しい補完を始める前に流す（捨てると補完に含まれない `progress` や、新しい補完も失敗したときの status を失う）。バックオフは応答ヘッダ（200）だけでは初期値へ戻さず、`SSE_STABLE_MS`（30 秒）切れずに続き、その間にデータ（keep-alive を含む）を 1 回以上受け取った接続の後で戻す（200 を返してすぐ切れるサーバーに 1 秒間隔で再接続し続けない）。
 
 **一覧の要求と重なったジョブのイベント（規則。実装の方法は決めていない）**
 
@@ -1852,7 +1852,7 @@ SSE は `fetch` + `ReadableStream` で読む。`EventSource` はリクエスト�
 
 実装の候補：
 
-- (a) 要求の間に `jobs` を受けたら、その一覧も、保留した `job`・`jobs` も流さず、一覧を取り直す。保留した分は取り直しの要求より前に届いているので、取り直した一覧より古い。ブラウザだけで済む。取り直しの上限と、超えたときの扱いを決める。
+- (a) 要求の間に `job` か `jobs` を受けたら、その一覧も、保留した `job`・`jobs` も流さず、一覧を取り直す。保留した分は取り直しの要求より前に届いているので、取り直した一覧より古い。`job` だけのときも取り直す：`job` が伝えたジョブがその後に消え、一覧はそれを反映しているのに、消えたことを伝える全件が一覧の応答より後に届く・届かないことがある。一覧の後に `job` を流すと、消えたジョブが戻る（規則 3）。ブラウザだけで済む。処理中は `job` が続けて届くので、取り直しの上限と、超えたときの扱いを決める。
 - (b) サーバーが、発番済みの最大の `creation_seq`（残っている行の最大ではない）を、行と同じトランザクションで読み、全件と一覧の両方に付ける。番号は使い回さないので、片方に載っていない行は、その番号が片方の値以下なら消えた、超えていれば後から作られた、と行ごとに決まる。イベントと `GET /jobs` の形が変わる。
 
 下のコード（`backfill`）は、まだこの規則を満たさない：要求の後に届いた分を、前後を見ずに一覧の後に流す。作り直した merge の `job` が後から届けば画面に戻るが、その配信が失敗していると、次の更新かつなぎ直しまで出ない。実装するときは、上の 1〜3 をそれぞれテストで確かめる。
@@ -1984,13 +1984,13 @@ export class MeetingEventsClient {
         this.deps.onEvent({ type: "summary_version", version: meeting.latestSummaryVersion });
       }
       // ここまでに保留した job・jobs は、これから要求する一覧より古い（サーバーはコミットの後に流し、一覧は要求の後に読む）。一覧の後に流すと、
-      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を読めたら捨てる（読めなければ残し、従来どおり流す）
+      // 古い全件が、その後に作られたジョブを消し、古い行が、その後に消えたジョブを戻す。一覧を渡し終えたら捨てる（読めない・渡した先が投げたときは残し、従来どおり流す）
       const older = this.held?.length ?? 0;
       const list = await this.deps.fetchJobs();
       if (generation !== this.generation) return;
-      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
       // 会議のジョブの全件なので、1 件ずつではなくまとめて流し、手元のジョブを置き換えさせる。切断中に作り直されて消えた id を残さない
       this.deps.onEvent({ type: "jobs", jobs: list.jobs });
+      this.held = (this.held ?? []).filter((data, i) => i >= older || !isJobPayload(data));
     } catch (error) {
       if (generation !== this.generation) return;
       // 先に失敗を記録する。onError 自体が投げても、下の保留の解放と取り直しの予約を飛ばさない
@@ -4840,6 +4840,50 @@ describe("MeetingEventsClient", () => {
     const ids = received.flatMap((e): Array<string | string[]> => (e.type === "jobs" ? [e.jobs.map((j) => j.jobId)] : e.type === "job" ? [e.job.jobId] : e.type === "progress" ? ["progress"] : []));
     expect(ids).toEqual([["j1", "j2"], "progress", "j3"]);
     client.close();
+  });
+
+  it("一覧を渡した onEvent が投げたら、その前に保留した job・jobs を捨てずに流し、補完を取り直す", async () => {
+    vi.useFakeTimers();
+    try {
+      // Arrange: 会議の補完を待つ間に job と jobs が届く。読んだ一覧は、最初の 1 回だけ画面に反映できない
+      let es: FakeEventSource | null = null;
+      let calls = 0;
+      let resolveFirst: (m: MeetingDetailResponse) => void = () => undefined;
+      const received: string[][] = [];
+      const errors: Error[] = [];
+      const row = (id: string): Record<string, unknown> => ({ ...serverJobRow, id });
+      const client = new MeetingEventsClient({
+        baseUrl: "http://127.0.0.1:43117",
+        token: "tok",
+        createEventSource: () => (es = new FakeEventSource()),
+        fetchJobs: async () => emptyJobs,
+        fetchMeeting: () => (++calls === 1 ? new Promise((resolve) => { resolveFirst = resolve; }) : Promise.resolve(meetingDetail)),
+        onEvent: (e) => {
+          if (e.type === "jobs" && e.jobs.length === 0 && calls === 1) throw new Error("callback bug");
+          if (e.type === "jobs") received.push(e.jobs.map((j) => j.jobId));
+          if (e.type === "job") received.push([e.job.jobId]);
+        },
+        onError: (e) => errors.push(e),
+      }, "m");
+      client.connect();
+      const source = es as unknown as FakeEventSource;
+      source.emit("open");
+      source.emit("jobs", JSON.stringify({ type: "jobs", jobs: [row("j1"), row("j2")] }));
+      source.emit("job", JSON.stringify({ type: "job", job: row("j3") }));
+      // Act
+      resolveFirst(meetingDetail);
+      await vi.advanceTimersByTimeAsync(0);
+      // Assert: 一覧は反映されていないので、保留した分が手元にある最新
+      expect(errors.map((e) => e.message)).toEqual(["callback bug"]);
+      expect(received).toEqual([["j1", "j2"], ["j3"]]);
+      // Act / Assert: 取り直した一覧で置き換わる
+      await vi.advanceTimersByTimeAsync(BACKFILL_RETRY_DELAYS_MS[0]);
+      expect(calls).toBe(2);
+      expect(received.at(-1)).toEqual([]);
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("前の接続の補完中に保留した live イベントは、再接続後の補完の前に流し、後には流さない", async () => {
